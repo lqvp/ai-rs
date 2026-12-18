@@ -4,16 +4,20 @@ pub mod core;
 pub mod dice;
 pub mod fortune;
 pub mod ping;
+pub mod poll;
+pub mod server;
+pub mod time_signal;
 pub mod timer;
 pub mod util;
 pub mod vocabulary;
+pub mod welcome;
 
 use ai_core::Module;
 use std::sync::Arc;
 
 /// 搭載モジュールの一覧。登録順 = 反応優先度かつ初期化順 (TS 版 registry.ts 互換)。
 pub fn create_modules() -> Vec<Arc<dyn Module>> {
-    // TS 版の配列順を維持しながら移植する。未移植分はコメントで位置を示す:
+    // TS 版の配列順を維持しながら移植する:
     // core, aichat, misskey-actions, reminder, reaction-config, talk,
     // check-custom-emojis, emoji, emoji-react, fortune, guessing-game,
     // kazutori, reversi, timer, dice, ping, welcome, server, follow,
@@ -25,5 +29,9 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         timer::TimerModule::new(),
         dice::DiceModule::new(),
         ping::PingModule::new(),
+        welcome::WelcomeModule::new(),
+        server::ServerModule::new(),
+        poll::PollModule::new(),
+        time_signal::TimeSignalModule::new(),
     ]
 }
