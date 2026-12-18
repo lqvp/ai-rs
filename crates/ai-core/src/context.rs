@@ -1,0 +1,162 @@
+//! ModuleContext: モジュールがランタイムへアクセスするためのハンドル。
+//!
+//! - モジュール単位の子 CancellationToken を持ち、ここ経由で登録したタスクは
+//!   dispose 時に自動停止する (設計書 §3.3 規約)
+
+use crate::capability::CapabilityRegistry;
+use ai_config::Config;
+use ai_misskey::{ApiClient, StreamingClient};
+use ai_store::Store;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// ランタイム共有状態。モジュールはこれを `ModuleContext` 経由で使う。
+pub struct Runtime {
+    pub config: Arc<Config>,
+    pub store: Store,
+    pub api: ApiClient,
+    pub stream: Arc<StreamingClient>,
+    pub capabilities: CapabilityRegistry,
+    pub serifs: crate::serifs::Serifs,
+    shutdown: CancellationToken,
+}
+
+impl Runtime {
+    pub fn new(
+        config: Arc<Config>,
+        store: Store,
+        api: ApiClient,
+        stream: Arc<StreamingClient>,
+        serifs: crate::serifs::Serifs,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            store,
+            api,
+            stream,
+            capabilities: CapabilityRegistry::new(),
+            serifs,
+            shutdown,
+        })
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+}
+
+/// モジュールに渡すコンテキスト。clone しても同じモジュールを指す。
+#[derive(Clone)]
+pub struct ModuleContext {
+    pub runtime: Arc<Runtime>,
+    module_name: &'static str,
+    cancellation: CancellationToken,
+}
+
+impl ModuleContext {
+    pub fn new(runtime: Arc<Runtime>, module_name: &'static str) -> Self {
+        Self {
+            runtime,
+            module_name,
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    pub fn module_name(&self) -> &'static str {
+        self.module_name
+    }
+
+    /// このモジュールの登録タスクをすべて停止する (dispose 時に呼ばれる)。
+    pub fn cancel_tasks(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
+    /// 一定間隔でタスクを実行する。前回実行が終わるまで次を実行しない (TS 版 `every` 互換)。
+    /// モジュールのキャンセルトークンで自動停止する。
+    pub fn every<F, Fut>(&self, interval: Duration, task: F)
+    where
+        F: Fn(ModuleContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let cancel = self.cancellation.clone();
+        let shutdown = self.runtime.shutdown.clone();
+        let ctx = self.clone();
+        let task = Arc::new(task);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let task = Arc::clone(&task);
+                        let ctx = ctx.clone();
+                        // 前回の実行完了を待ってから次を回すため同じループ内で await する
+                        task(ctx).await;
+                    }
+                    _ = cancel.cancelled() => break,
+                    _ = shutdown.cancelled() => break,
+                }
+            }
+        });
+    }
+
+    /// 一度だけ実行するタイマー (TS 版 `later` 互換)。
+    pub fn later<F, Fut>(&self, delay: Duration, task: F)
+    where
+        F: FnOnce(ModuleContext) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let cancel = self.cancellation.clone();
+        let shutdown = self.runtime.shutdown.clone();
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => task(ctx).await,
+                _ = cancel.cancelled() => {},
+                _ = shutdown.cancelled() => {},
+            }
+        });
+    }
+
+    /// 汎用タスクの spawn。モジュールのキャンセルに連動して中断される。
+    pub fn spawn<Fut>(&self, future: Fut)
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let cancel = self.cancellation.clone();
+        let shutdown = self.runtime.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = shutdown.cancelled() => {},
+                _ = future => {},
+            }
+        });
+    }
+
+    /// モジュールデータの読み込み。
+    pub async fn get_data<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+    ) -> Result<Option<T>, ai_store::StoreError> {
+        self.runtime
+            .store
+            .get_module_data::<T>(self.module_name)
+            .await
+    }
+
+    /// モジュールデータの保存。
+    pub async fn set_data<T: serde::Serialize + Send + 'static>(
+        &self,
+        data: &T,
+    ) -> Result<(), ai_store::StoreError> {
+        self.runtime
+            .store
+            .set_module_data(self.module_name, data)
+            .await
+    }
+}

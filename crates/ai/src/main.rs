@@ -1,0 +1,204 @@
+//! ai: バイナリ crate。bootstrap と graceful shutdown。
+
+use ai_core::{Bot, Message, Runtime, Serifs};
+use ai_misskey::{ApiClient, StreamingClient};
+use ai_store::migrate;
+use anyhow::{Context as _, Result};
+use secrecy::ExposeSecret;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    info!("ai-rs starting...");
+
+    // 設定読み込み (AI_CONFIG 環境変数対応)
+    let config = ai_config::load().context("failed to load config")?;
+    let config = Arc::new(config);
+    info!(host = %config.server.host, "config loaded");
+
+    // memory ディレクトリの確保
+    let memory_dir = PathBuf::from(&config.bot.memory_dir);
+    std::fs::create_dir_all(&memory_dir)
+        .with_context(|| format!("failed to create memory dir {}", memory_dir.display()))?;
+
+    // SQLite オープン + memory.json マイグレーション
+    let db_path = memory_dir.join("memory.sqlite3");
+    let store_handle = ai_store::open(&db_path).context("failed to open sqlite")?;
+    let store = store_handle.store.clone();
+
+    let legacy_json = memory_dir.join("memory.json");
+    if legacy_json.exists() {
+        let migrated = store.get_meta(migrate::MIGRATED_FLAG).await.ok().flatten();
+        if migrated.is_none() {
+            info!(path = %legacy_json.display(), "migrating memory.json to sqlite");
+            let path = legacy_json.clone();
+            let result = store
+                .exec(move |conn| {
+                    let summary = migrate::import_memory_json(conn, &path)?;
+                    tracing::info!(
+                        friends = summary.friends,
+                        contexts = summary.contexts,
+                        timers = summary.timers,
+                        module_data = summary.module_data,
+                        "memory.json migration complete"
+                    );
+                    Ok(())
+                })
+                .await;
+            if let Err(e) = result {
+                // 移行失敗しても起動は継続し、元ファイルは残す (設計書 §7.2)
+                error!(error = %e, "memory.json migration failed; continuing without it");
+            }
+        }
+    }
+
+    // Misskey クライアント
+    let user_agent = config
+        .bot
+        .user_agent
+        .as_ref()
+        .and_then(|ua| ua.http.clone());
+    let api = ApiClient::new(
+        &config.server.api_url(),
+        secrecy::SecretString::from(config.bot.token.expose_secret().to_string()),
+        user_agent.as_deref(),
+    )?
+    .with_posting_policy(
+        config.posting.force_non_public,
+        config.posting.default_visibility.clone(),
+    );
+
+    // 起動時の自分確認
+    let me = match api.me().await {
+        Ok(me) => {
+            info!(username = %me.username, "authenticated");
+            Some(me)
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to fetch own account; continuing anyway");
+            None
+        }
+    };
+
+    let ws_ua = config
+        .bot
+        .user_agent
+        .as_ref()
+        .and_then(|ua| ua.websocket.clone());
+    let _ = ws_ua; // streaming の UA カスタマイズは tokio-tungstenite 接続時に対応予定
+    let stream =
+        StreamingClient::connect(&config.server.ws_url(), config.bot.token.expose_secret());
+
+    let serifs = Serifs::load(&config.bot.memory_dir);
+
+    let shutdown = CancellationToken::new();
+    let runtime = Runtime::new(
+        Arc::clone(&config),
+        store.clone(),
+        api,
+        Arc::clone(&stream),
+        serifs,
+        shutdown.clone(),
+    );
+
+    // モジュール登録 (順序 = 優先度)
+    let mut bot = Bot::new(Arc::clone(&runtime), shutdown.clone());
+    for module in ai_modules::create_modules() {
+        bot.register(module);
+    }
+    bot.install_all().await;
+    bot.start_persistent_timers().await;
+    let bot = Arc::new(bot);
+
+    // main チャンネルの購読: mention / reply をパイプラインへ流す
+    let bot_for_events = Arc::clone(&bot);
+    let self_id = me.as_ref().map(|m| m.id.clone());
+    tokio::spawn({
+        let stream = Arc::clone(&stream);
+        let shutdown = shutdown.clone();
+        async move {
+            let mut main_rx = stream.use_shared_connection("main").await;
+            loop {
+                tokio::select! {
+                    Some(event) = main_rx.recv() => {
+                        match event.event_type.as_str() {
+                            "mention" | "reply" => {
+                                let Some(msg) = note_to_message(&event.body, self_id.as_deref()) else {
+                                    continue;
+                                };
+                                let bot = Arc::clone(&bot_for_events);
+                                tokio::spawn(async move {
+                                    bot.handle_mention(&msg).await;
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = shutdown.cancelled() => break,
+                    else => break,
+                }
+            }
+        }
+    });
+
+    // graceful shutdown (SIGTERM / SIGINT)
+    let shutdown_signal = shutdown.clone();
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        info!("shutdown signal received");
+        shutdown_signal.cancel();
+    });
+
+    // シャットダウン完了を待つ
+    shutdown.cancelled().await;
+    info!("shutting down: disposing modules...");
+    bot.shutdown().await;
+
+    // ストアスレッドの停止
+    store_handle.shutdown().await;
+    info!("bye");
+    Ok(())
+}
+
+async fn wait_for_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
+}
+
+/// streaming の note イベントを Message に変換する。
+/// 自分自身の投稿や bot からの投稿は除外する。
+fn note_to_message(body: &serde_json::Value, self_id: Option<&str>) -> Option<Message> {
+    let note: ai_misskey::Note = serde_json::from_value(body.clone()).ok()?;
+    let user = note.user.clone()?;
+    if user.is_bot {
+        return None;
+    }
+    if Some(user.id.as_str()) == self_id {
+        return None;
+    }
+    Some(Message {
+        id: note.id,
+        user_id: user.id,
+        username: user.username,
+        host: user.host,
+        text: note.text,
+        is_chat: false,
+        reply_id: note.reply_id,
+        visibility: note.visibility,
+        raw: body.clone(),
+    })
+}

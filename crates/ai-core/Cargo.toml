@@ -1,0 +1,25 @@
+[package]
+name = "ai-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ai-misskey = { path = "../ai-misskey" }
+ai-store = { path = "../ai-store" }
+ai-config = { path = "../ai-config" }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tokio-util.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+toml.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+tempfile = "3"

@@ -1,0 +1,238 @@
+//! Bot ランタイム: モジュールレジストリ・メンションパイプライン・永続タイマー。
+//! 設計書 §3.3。モジュール登録順 = 反応優先度かつ初期化順 (TS 互換)。
+
+use crate::context::{ModuleContext, Runtime};
+use crate::module::{ContextResult, MentionResult, Module};
+use ai_store::models::{ContextDoc, TimerDoc};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+pub struct Bot {
+    runtime: Arc<Runtime>,
+    /// 登録順 = 優先度。TS 版 registry.ts の順序を保存する。
+    modules: Vec<(Arc<dyn Module>, ModuleContext)>,
+    shutdown: CancellationToken,
+}
+
+impl Bot {
+    pub fn new(runtime: Arc<Runtime>, shutdown: CancellationToken) -> Self {
+        Self {
+            runtime,
+            modules: Vec::new(),
+            shutdown,
+        }
+    }
+
+    /// モジュールを登録する。順序が反応優先度になる。
+    pub fn register(&mut self, module: Arc<dyn Module>) {
+        let ctx = ModuleContext::new(Arc::clone(&self.runtime), module.name());
+        self.modules.push((module, ctx));
+    }
+
+    /// 全モジュールを登録順に install する。
+    pub async fn install_all(&self) {
+        for (module, ctx) in &self.modules {
+            match module.install(ctx).await {
+                Ok(crate::module::InstallOutcome::Active) => {
+                    info!(module = module.name(), "module installed");
+                }
+                Ok(crate::module::InstallOutcome::Disabled) => {
+                    info!(module = module.name(), "module disabled");
+                }
+                Err(e) => {
+                    // 1 モジュールの失敗で全体を止めない (TS 版の installState='failed' 相当)
+                    error!(module = module.name(), error = %e, "module install failed");
+                }
+            }
+        }
+    }
+
+    /// メンションパイプライン。設計書 §3.3 の順序:
+    /// 1. コンテキスト一致の確認 → 2. モジュール順に mention → 3. fallback → 4. reaction
+    pub async fn handle_mention(&self, msg: &crate::module::Message) {
+        // 1. コンテキスト (返信待ち) 一致の確認
+        if let Some((module, ctx, key, data)) = self.match_context(msg).await {
+            match module
+                .on_context_reply(&ctx, key.as_deref(), msg, data.as_ref())
+                .await
+            {
+                Ok(ContextResult::Handled) => return,
+                Ok(ContextResult::Pass) => {}
+                Err(e) => error!(module = module.name(), error = %e, "context hook failed"),
+            }
+        }
+
+        // 2. モジュールを優先度順に呼ぶ
+        for (module, ctx) in &self.modules {
+            match module.on_mention(ctx, msg).await {
+                Ok(MentionResult::Handled { reaction, .. }) => {
+                    if let Some(reaction) = reaction {
+                        self.react(&msg.id, &reaction).await;
+                    }
+                    return;
+                }
+                Ok(MentionResult::Pass) => {}
+                Err(e) => error!(module = module.name(), error = %e, "mention hook failed"),
+            }
+        }
+
+        // 3. fallback (aichat が主な受け手)
+        for (module, ctx) in &self.modules {
+            match module.on_fallback_mention(ctx, msg).await {
+                Ok(MentionResult::Handled { reaction, .. }) => {
+                    if let Some(reaction) = reaction {
+                        self.react(&msg.id, &reaction).await;
+                    }
+                    return;
+                }
+                Ok(MentionResult::Pass) => {}
+                Err(e) => error!(module = module.name(), error = %e, "fallback hook failed"),
+            }
+        }
+    }
+
+    async fn match_context(
+        &self,
+        msg: &crate::module::Message,
+    ) -> Option<(
+        Arc<dyn Module>,
+        ModuleContext,
+        Option<String>,
+        Option<serde_json::Value>,
+    )> {
+        // 返信の場合はその参照先、なければ自分自身のノート id で検索
+        let target_id = msg.reply_id.clone().unwrap_or_else(|| msg.id.clone());
+        let found = self
+            .runtime
+            .store
+            .find_contexts(&target_id, msg.is_chat)
+            .await
+            .ok()?;
+
+        for doc in found {
+            if let Some((module, ctx)) = self.modules.iter().find(|(m, _)| m.name() == doc.module) {
+                return Some((Arc::clone(module), ctx.clone(), doc.key, doc.data));
+            }
+        }
+        None
+    }
+
+    /// 返信待ちコンテキストを登録 (永続化)。
+    pub async fn subscribe_reply(
+        &self,
+        module: &str,
+        key: Option<String>,
+        is_chat: bool,
+        target_id: &str,
+        data: Option<serde_json::Value>,
+        ttl: Option<std::time::Duration>,
+    ) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let doc = ContextDoc {
+            module: module.to_string(),
+            key,
+            is_chat,
+            target_id: target_id.to_string(),
+            data,
+            created_at: now,
+            expires_at: ttl.map(|d| now + d.as_millis() as i64),
+        };
+        if let Err(e) = self.runtime.store.save_context(&doc).await {
+            warn!(error = %e, "failed to save context");
+        }
+    }
+
+    /// 永続タイマーの復元と発火ループ。
+    pub async fn start_persistent_timers(&self) {
+        // 期限切れ contexts の掃除 (設計書 §7.1 TTL)
+        let store = self.runtime.store.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let _ = store
+            .exec(move |conn| {
+                conn.execute(
+                    "DELETE FROM contexts WHERE expires_at IS NOT NULL AND expires_at < ?1",
+                    [now],
+                )?;
+                Ok(())
+            })
+            .await;
+
+        let shutdown = self.shutdown.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let modules: Vec<(Arc<dyn Module>, ModuleContext)> = self
+            .modules
+            .iter()
+            .map(|(m, c)| (Arc::clone(m), c.clone()))
+            .collect();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        let Ok(due) = runtime.store.due_timers(now).await else { continue };
+                        for timer in due {
+                            let _ = runtime.store.delete_timer(&timer.id).await;
+                            if let Some((module, ctx)) = modules.iter().find(|(m, _)| m.name() == timer.module) {
+                                let module = Arc::clone(module);
+                                let ctx = ctx.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) = module.on_timeout(&ctx, timer.data.as_ref()).await {
+                                        error!(module = module.name(), error = %e, "timeout callback failed");
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    _ = shutdown.cancelled() => break,
+                }
+            }
+        });
+    }
+
+    /// 永続タイマーを登録する (TS 版 `setTimeoutWithPersistence` 相当)。
+    pub async fn set_timeout_with_persistence(
+        &self,
+        module: &str,
+        delay: std::time::Duration,
+        data: Option<serde_json::Value>,
+    ) {
+        let fire_at = chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
+        let id = format!("{}-{}", module, uuid_like());
+        let doc = TimerDoc {
+            id,
+            module: module.to_string(),
+            fire_at,
+            data,
+        };
+        if let Err(e) = self.runtime.store.insert_timer(&doc).await {
+            warn!(error = %e, "failed to persist timer");
+        }
+    }
+
+    async fn react(&self, note_id: &str, reaction: &str) {
+        let reaction = ai_misskey::Reaction::parse(reaction);
+        if let Err(e) = self.runtime.api.create_reaction(note_id, &reaction).await {
+            warn!(error = %e, "failed to react");
+        }
+    }
+
+    /// graceful shutdown: 全モジュールの dispose とタスク停止。
+    pub async fn shutdown(&self) {
+        for (module, ctx) in &self.modules {
+            ctx.cancel_tasks();
+            if let Err(e) = module.dispose().await {
+                warn!(module = module.name(), error = %e, "dispose failed");
+            }
+        }
+    }
+}
+
+fn uuid_like() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    (0..32)
+        .map(|_| format!("{:x}", rng.random_range(0..16u8)))
+        .collect()
+}

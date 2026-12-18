@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+Cargo.lock.bk
+/data
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+config.toml
+memory.json
+aichat-*.json
+.env

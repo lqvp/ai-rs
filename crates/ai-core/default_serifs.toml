@@ -1,0 +1,11 @@
+# デフォルトせりふ (外部 serifs.toml でキー単位オーバーライド可能)
+# `{name}` はプレースホルダ。Phase 0 時点では core/ping 周辺のみ。
+
+[core]
+yesOrNo = "「はい」か「いいえ」しかわからないんです..."
+san = "さん付けした方がいいですか？"
+setNameOk = "わかりました。これからは{name}とお呼びしますね！"
+hello = "こんにちは♪"
+
+[ping]
+pong = "PONG!"

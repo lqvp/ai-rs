@@ -1,0 +1,24 @@
+[package]
+name = "ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ai"
+path = "src/main.rs"
+
+[dependencies]
+ai-core = { path = "../ai-core" }
+ai-config = { path = "../ai-config" }
+ai-store = { path = "../ai-store" }
+ai-misskey = { path = "../ai-misskey" }
+ai-modules = { path = "../ai-modules" }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+secrecy.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
