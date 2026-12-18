@@ -168,7 +168,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FeaturesConfig {
-    #[serde(default)]
+    /// TS 版は `=== false` のときだけ無効化される (未定義なら有効) ため default true。
+    #[serde(default = "default_true")]
     pub noting: bool,
     #[serde(default)]
     pub keyword: bool,

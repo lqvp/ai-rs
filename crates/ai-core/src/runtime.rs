@@ -164,6 +164,25 @@ impl Bot {
 
     /// 永続タイマーの復元と発火ループ。
     pub async fn start_persistent_timers(&self) {
+        // 稼働記録: 5 分毎に last_waking_at を書き込む (TS 版 logWaking 相当)。
+        // sleep-report はこの値と起動時刻の差分をスリープ時間として報告する。
+        {
+            let store = self.runtime.store.clone();
+            let shutdown = self.runtime.shutdown_token();
+            tokio::spawn(async move {
+                loop {
+                    let now = chrono::Utc::now().timestamp_millis().to_string();
+                    if let Err(e) = store.set_meta("last_waking_at", &now).await {
+                        tracing::warn!(error = %e, "failed to write last_waking_at");
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+                        _ = shutdown.cancelled() => break,
+                    }
+                }
+            });
+        }
+
         // 期限切れ contexts の掃除 (設計書 §7.1 TTL)
         let store = self.runtime.store.clone();
         let now = chrono::Utc::now().timestamp_millis();

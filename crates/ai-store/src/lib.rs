@@ -410,6 +410,29 @@ impl Store {
         .await
     }
 
+    /// 誕生日が `-MM-DD` で終わる friend を引く (TS 版 findBornOn)。
+    /// Misskey の誕生日は `YYYY-MM-DD` 形式で user_json に入っている。
+    pub async fn find_friends_born_on(
+        &self,
+        month_day: &str,
+    ) -> Result<Vec<FriendDoc>, StoreError> {
+        let pattern = format!("%-{month_day}\"%");
+        self.query(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json,
+                        today_love_increments, last_love_incremented_at, transfer_code, reversi_strength
+                 FROM friends WHERE user_json LIKE ?1",
+            )?;
+            let mut rows = stmt.query([pattern])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(friend_doc_from_row(row)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// 転送コードで friend を引く (transferMemory 用)。
     pub async fn find_friend_by_transfer_code(
         &self,
