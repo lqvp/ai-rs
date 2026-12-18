@@ -59,7 +59,7 @@ impl Module for PingModule {
             .created_at
             .as_deref()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|created| chrono::Utc::now().timestamp_millis() - created.timestamp_millis())
+            .map(|created| created.timestamp_millis() - chrono::Utc::now().timestamp_millis())
             .unwrap_or(0);
 
         // 詳細レイテンシ返信 (少し遅延させる TS 版の挙動は簡略化して即時)

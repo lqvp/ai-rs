@@ -164,8 +164,7 @@ impl ApiClient {
                 &serde_json::json!({"noteId": note_id}),
                 false,
             )
-            .await
-            .unwrap_or(serde_json::Value::Null);
+            .await?;
         Ok(())
     }
 
@@ -180,8 +179,7 @@ impl ApiClient {
                 &serde_json::json!({"noteId": note_id, "reaction": reaction.to_api_string()}),
                 false,
             )
-            .await
-            .unwrap_or(serde_json::Value::Null);
+            .await?;
         Ok(())
     }
 
@@ -192,8 +190,7 @@ impl ApiClient {
                 &serde_json::json!({"noteId": note_id}),
                 false,
             )
-            .await
-            .unwrap_or(serde_json::Value::Null);
+            .await?;
         Ok(())
     }
 
@@ -217,8 +214,7 @@ impl ApiClient {
                 &serde_json::json!({"userId": user_id}),
                 false,
             )
-            .await
-            .unwrap_or(serde_json::Value::Null);
+            .await?;
         Ok(())
     }
 
@@ -229,8 +225,7 @@ impl ApiClient {
                 &serde_json::json!({"userId": user_id}),
                 false,
             )
-            .await
-            .unwrap_or(serde_json::Value::Null);
+            .await?;
         Ok(())
     }
 
