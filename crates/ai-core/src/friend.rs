@@ -74,6 +74,11 @@ impl Friend {
                     let map = doc
                         .per_modules_data
                         .get_or_insert_with(|| serde_json::json!({}));
+                    // 旧データがオブジェクトでない場合は初期化する
+                    // (配列や文字列へのインデックス代入はパニックになる)
+                    if !map.is_object() {
+                        *map = serde_json::json!({});
+                    }
                     if map.get(&module_for_closure).is_none() {
                         map[&module_for_closure] = serde_json::json!({});
                     }
@@ -108,6 +113,9 @@ impl Friend {
                 let map = doc
                     .per_modules_data
                     .get_or_insert_with(|| serde_json::json!({}));
+                if !map.is_object() {
+                    *map = serde_json::json!({});
+                }
                 map[module_owned] = data;
                 doc.per_modules_data.clone()
             })

@@ -82,6 +82,9 @@ pub enum StoreError {
     ThreadGone,
     #[error("{0}")]
     Other(String),
+    /// コマンドがパニックした (スレッドは生きている)
+    #[error("store command panicked: {0}")]
+    Panicked(String),
 }
 
 type BoxedTask = Box<dyn FnOnce(&Connection) -> Result<(), StoreError> + Send>;
@@ -174,7 +177,14 @@ fn spawn(conn: Connection) -> Result<StoreHandle, StoreError> {
         while let Some((command, respond)) = rx.blocking_recv() {
             match command {
                 Command::Exec(task) => {
-                    let result = task(&conn);
+                    // 1 件のコマンドのパニックでスレッドごと死ぬと永続化が
+                    // 全面停止するため、個別に catch してエラーとして返す
+                    // (Devin Review 指摘: 旧データの型不一致で全面停止)。
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&conn)))
+                            .unwrap_or_else(|_| {
+                                Err(StoreError::Panicked("store command panicked".to_string()))
+                            });
                     if let Some(tx) = respond {
                         let _ = tx.send(result);
                     }
