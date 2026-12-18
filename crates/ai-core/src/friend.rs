@@ -1,0 +1,295 @@
+//! Friend — TS 版 `src/friend.ts` の移植。
+//! 親愛度 (love) のレート制限・perModulesData・転送コードのロジックを持つ。
+//!
+//! store の FriendDoc はデータの入れ物で、こちらは振る舞いを実装する。
+
+use ai_store::models::FriendDoc;
+use ai_store::{Store, StoreError};
+
+/// TS 版の getDate() 相当: 親愛度レート制限の日付キー (Asia/Tokyo の YYYY-MM-DD)。
+fn today_date_key() -> String {
+    // ai-core は chrono-tz に依存したくないため、UTC+9 固定で計算する
+    // (JST はサマータイムなしで常に UTC+9)
+    let jst = chrono::Utc::now() + chrono::Duration::hours(9);
+    jst.format("%Y-%m-%d").to_string()
+}
+
+/// Friend ドキュメントと store への参照を束ねた操作オブジェクト。
+/// 各メソッドは doc を更新して即座に永続化する (TS 版の save() 呼び出しと同じ)。
+pub struct Friend {
+    pub doc: FriendDoc,
+    store: Store,
+}
+
+impl Friend {
+    pub fn new(doc: FriendDoc, store: Store) -> Self {
+        Self { doc, store }
+    }
+
+    /// user_id からロード。未登録なら None。
+    pub async fn load(store: &Store, user_id: &str) -> Result<Option<Self>, StoreError> {
+        Ok(store
+            .get_friend(user_id)
+            .await?
+            .map(|doc| Self::new(doc, store.clone())))
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.doc.user_id
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.doc.name.as_deref()
+    }
+
+    pub fn love(&self) -> i64 {
+        self.doc.love
+    }
+
+    pub fn married(&self) -> bool {
+        self.doc.married
+    }
+
+    pub async fn save(&self) -> Result<(), StoreError> {
+        self.store.save_friend(&self.doc).await
+    }
+
+    /// モジュール毎のデータを取得 (なければ作って永続化)。
+    pub async fn get_per_modules_data(
+        &mut self,
+        module: &str,
+    ) -> Result<serde_json::Value, StoreError> {
+        let needs_save = match &self.doc.per_modules_data {
+            None => true,
+            Some(m) => m.get(module).is_none(),
+        };
+        if needs_save {
+            let map = self
+                .doc
+                .per_modules_data
+                .get_or_insert_with(|| serde_json::json!({}));
+            if map.get(module).is_none() {
+                map[module] = serde_json::json!({});
+            }
+            self.save().await?;
+        }
+        Ok(self
+            .doc
+            .per_modules_data
+            .as_ref()
+            .and_then(|m| m.get(module).cloned())
+            .unwrap_or_else(|| serde_json::json!({})))
+    }
+
+    pub async fn set_per_modules_data(
+        &mut self,
+        module: &str,
+        data: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let map = self
+            .doc
+            .per_modules_data
+            .get_or_insert_with(|| serde_json::json!({}));
+        map[module] = data;
+        self.save().await
+    }
+
+    /// 親愛度を上げる。1 日 3 まで、上限 100 (TS 版 incLove)。
+    pub async fn inc_love(&mut self, amount: i64) -> Result<(), StoreError> {
+        let today = today_date_key();
+
+        if self.doc.last_love_incremented_at.as_deref() != Some(&today) {
+            self.doc.today_love_increments = 0;
+        }
+
+        // 1 日に上げられる親愛度は最大 3
+        if self.doc.last_love_incremented_at.as_deref() == Some(&today)
+            && self.doc.today_love_increments >= 3
+        {
+            return Ok(());
+        }
+
+        self.doc.love += amount;
+        if self.doc.love > 100 {
+            self.doc.love = 100;
+        }
+
+        self.doc.last_love_incremented_at = Some(today);
+        self.doc.today_love_increments += amount;
+        self.save().await?;
+        tracing::info!("💗 {} +{}", self.doc.user_id, amount);
+        Ok(())
+    }
+
+    /// 親愛度を下げる。MAX なら下げない、下限 -30、マイナスで名前を忘れる (TS 版 decLove)。
+    pub async fn dec_love(&mut self, amount: i64) -> Result<(), StoreError> {
+        if self.doc.love == 100 {
+            return Ok(());
+        }
+        self.doc.love -= amount;
+        if self.doc.love < -30 {
+            self.doc.love = -30;
+        }
+        if self.doc.love < 0 {
+            self.doc.name = None;
+        }
+        self.save().await?;
+        tracing::info!("💢 {} -{}", self.doc.user_id, amount);
+        Ok(())
+    }
+
+    pub async fn force_set_love(&mut self, amount: i64) -> Result<(), StoreError> {
+        self.doc.love = amount.clamp(-30, 100);
+        self.save().await
+    }
+
+    pub async fn update_name(&mut self, name: &str) -> Result<(), StoreError> {
+        self.doc.name = Some(name.to_string());
+        self.save().await
+    }
+
+    pub async fn update_reversi_strength(
+        &mut self,
+        strength: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.doc.reversi_strength = strength.map(|s| s.clamp(0, 5));
+        self.save().await
+    }
+
+    /// 転送コード発行 (TS 版 generateTransferCode)。暗号学的乱数。
+    pub async fn generate_transfer_code(&mut self) -> Result<String, StoreError> {
+        use rand::Rng;
+        let mut rng = rand::rng();
+        let bytes: Vec<u8> = (0..16).map(|_| rng.random::<u8>()).collect();
+        let code: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        self.doc.transfer_code = Some(code.clone());
+        self.save().await?;
+        Ok(code)
+    }
+
+    /// 転送コードで記憶を引き継ぐ (TS 版 transferMemory)。合言葉は使い捨て。
+    pub async fn transfer_memory(&mut self, code: &str) -> Result<bool, StoreError> {
+        let Some(mut src) = self.store.find_friend_by_transfer_code(code).await? else {
+            return Ok(false);
+        };
+
+        self.doc.name = src.name.clone();
+        self.doc.love = src.love;
+        self.doc.married = src.married;
+        self.doc.per_modules_data = src.per_modules_data.clone();
+
+        // 合言葉は使い捨て: 転送元・転送先の双方で無効化
+        src.transfer_code = None;
+        self.doc.transfer_code = None;
+        self.store.save_friend(&src).await?;
+        self.save().await?;
+
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_store::models::FriendUser;
+
+    async fn setup() -> (Store, Friend) {
+        let handle = ai_store::open_in_memory().unwrap();
+        let store = handle.store;
+        store
+            .upsert_friend(&FriendUser {
+                id: "u1".to_string(),
+                username: "test".to_string(),
+                host: None,
+                name: None,
+                birthday: None,
+            })
+            .await
+            .unwrap();
+        let friend = Friend::load(&store, "u1").await.unwrap().unwrap();
+        (store, friend)
+    }
+
+    #[tokio::test]
+    async fn love_increments_limited_to_3_per_day() {
+        let (_store, mut friend) = setup().await;
+        friend.inc_love(1).await.unwrap();
+        friend.inc_love(1).await.unwrap();
+        friend.inc_love(1).await.unwrap();
+        assert_eq!(friend.love(), 3);
+        // 4 回目は無視される
+        friend.inc_love(1).await.unwrap();
+        assert_eq!(friend.love(), 3);
+    }
+
+    #[tokio::test]
+    async fn love_caps_at_100() {
+        let (_store, mut friend) = setup().await;
+        friend.force_set_love(98).await.unwrap();
+        friend.inc_love(3).await.unwrap();
+        assert_eq!(friend.love(), 100);
+    }
+
+    #[tokio::test]
+    async fn dec_love_forgets_name_when_negative() {
+        let (_store, mut friend) = setup().await;
+        friend.update_name("テスト").await.unwrap();
+        friend.dec_love(1).await.unwrap();
+        assert_eq!(friend.love(), -1);
+        assert_eq!(friend.name(), None);
+    }
+
+    #[tokio::test]
+    async fn dec_love_does_not_drop_from_max() {
+        let (_store, mut friend) = setup().await;
+        friend.force_set_love(100).await.unwrap();
+        friend.dec_love(10).await.unwrap();
+        assert_eq!(friend.love(), 100);
+    }
+
+    #[tokio::test]
+    async fn per_modules_data_roundtrip() {
+        let (_store, mut friend) = setup().await;
+        friend
+            .set_per_modules_data(
+                "valentine",
+                serde_json::json!({"lastChocolated": "2026/02/14"}),
+            )
+            .await
+            .unwrap();
+        let data = friend.get_per_modules_data("valentine").await.unwrap();
+        assert_eq!(data["lastChocolated"], "2026/02/14");
+        // 再ロードしても残っている
+        let mut reloaded = Friend::load(&_store, "u1").await.unwrap().unwrap();
+        let data = reloaded.get_per_modules_data("valentine").await.unwrap();
+        assert_eq!(data["lastChocolated"], "2026/02/14");
+    }
+
+    #[tokio::test]
+    async fn transfer_memory_moves_state_and_invalidates_code() {
+        let (store, mut friend) = setup().await;
+        friend.force_set_love(42).await.unwrap();
+        friend.update_name("転送元").await.unwrap();
+        let code = friend.generate_transfer_code().await.unwrap();
+
+        // 別ユーザーを作成
+        store
+            .upsert_friend(&FriendUser {
+                id: "u2".to_string(),
+                username: "test2".to_string(),
+                host: None,
+                name: None,
+                birthday: None,
+            })
+            .await
+            .unwrap();
+        let mut dest = Friend::load(&store, "u2").await.unwrap().unwrap();
+
+        assert!(dest.transfer_memory(&code).await.unwrap());
+        assert_eq!(dest.love(), 42);
+        assert_eq!(dest.name(), Some("転送元"));
+
+        // コードは使い捨て: 2 回目は失敗
+        assert!(!dest.transfer_memory(&code).await.unwrap());
+    }
+}

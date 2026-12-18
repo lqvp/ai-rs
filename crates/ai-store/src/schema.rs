@@ -40,7 +40,11 @@ pub fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
             married INTEGER NOT NULL DEFAULT 0,
             name TEXT,
             last_interacted_at INTEGER NOT NULL DEFAULT 0,
-            per_modules_data_json TEXT
+            per_modules_data_json TEXT,
+            today_love_increments INTEGER NOT NULL DEFAULT 0,
+            last_love_incremented_at TEXT,
+            transfer_code TEXT,
+            reversi_strength INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS module_data (
@@ -49,4 +53,24 @@ pub fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
         );
         ",
     )
+}
+
+/// PRAGMA user_version ベースの加算マイグレーション。
+/// v0 -> v1: friends に love 管理・転送・reversi のカラム追加 (既存 DB 用)
+pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 1 {
+        // ALTER TABLE はカラム存在チェックができないため、失敗は無視する
+        // (CREATE TABLE で既に存在する fresh DB と両立させる)
+        for stmt in [
+            "ALTER TABLE friends ADD COLUMN today_love_increments INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE friends ADD COLUMN last_love_incremented_at TEXT",
+            "ALTER TABLE friends ADD COLUMN transfer_code TEXT",
+            "ALTER TABLE friends ADD COLUMN reversi_strength INTEGER",
+        ] {
+            let _ = conn.execute_batch(stmt);
+        }
+        conn.pragma_update(None, "user_version", 1)?;
+    }
+    Ok(())
 }
