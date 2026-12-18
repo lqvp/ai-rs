@@ -223,8 +223,11 @@ token = "test-token"
     #[test]
     fn example_config_file_parses() {
         // CI で「サンプルがスキーマに通る」ことを担保 (設計書 §6)
-        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config.toml"))
-            .expect("example.config.toml should exist");
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../example.config.toml"
+        ))
+        .expect("example.config.toml should exist");
         let config = load_str(&raw).expect("example.config.toml must parse");
         assert_eq!(config.bot.memory_dir, "data");
         assert!(config.posting.force_non_public);
