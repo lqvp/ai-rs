@@ -1,0 +1,43 @@
+# ai-rs Configuration File
+# 不明なトップレベルセクションやキーは起動時にエラーになります。
+# 未移植モジュールのセクション (aichat 等) は中身を検証せず通します (段階的厳格化)。
+
+# 接続先のMisskeyサーバー
+[server]
+host = "https://example.com"
+# name = "Example Server"
+
+# botアカウント・永続化の基本設定
+[bot]
+token = "token" # Misskeyアクセストークン。${env:NAME} で環境変数参照も可
+names = ["藍", "三須木"]
+master = "admin"
+# masterUserId = "userId"
+memoryDir = "data"
+
+[bot.userAgent]
+http = "ai-rs/0.1.0 (+https://github.com/lqvp/ai-rs)"
+websocket = "ai-rs/0.1.0 (+https://github.com/lqvp/ai-rs)"
+
+# 投稿設定
+[posting]
+forceNonPublic = true
+defaultVisibility = "public"
+
+# フォロー設定
+[follow]
+allowedHosts = []
+excludeInstances = []
+
+# 基本機能の有効/無効
+[features]
+noting = true
+keyword = true
+chart = true
+reversi = true
+timeSignal = true
+serverMonitoring = true
+checkEmojis = true
+checkEmojisAtOnce = true
+maze = true
+poll = true
