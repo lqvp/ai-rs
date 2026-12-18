@@ -55,6 +55,14 @@ pub mod models {
         pub last_interacted_at: i64,
         #[serde(default)]
         pub per_modules_data: Option<serde_json::Value>,
+        #[serde(default)]
+        pub today_love_increments: i64,
+        #[serde(default)]
+        pub last_love_incremented_at: Option<String>,
+        #[serde(default)]
+        pub transfer_code: Option<String>,
+        #[serde(default)]
+        pub reversi_strength: Option<i64>,
     }
 }
 
@@ -137,6 +145,7 @@ pub fn open(path: &Path) -> Result<StoreHandle, StoreError> {
     let conn = Connection::open(path)?;
     apply_pragmas(&conn)?;
     schema::create_tables(&conn)?;
+    schema::migrate(&conn)?;
     spawn(conn)
 }
 
@@ -145,6 +154,7 @@ pub fn open_in_memory() -> Result<StoreHandle, StoreError> {
     let conn = Connection::open_in_memory()?;
     apply_pragmas(&conn)?;
     schema::create_tables(&conn)?;
+    schema::migrate(&conn)?;
     spawn(conn)
 }
 
@@ -325,24 +335,98 @@ impl Store {
         let user_id = user_id.to_string();
         self.query(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json
+                "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json,
+                        today_love_increments, last_love_incremented_at, transfer_code, reversi_strength
                  FROM friends WHERE user_id = ?1",
             )?;
             let mut rows = stmt.query([user_id])?;
             let Some(row) = rows.next()? else {
                 return Ok(None);
             };
-            let user_json: String = row.get(1)?;
-            let per_modules: Option<String> = row.get(6)?;
-            Ok(Some(FriendDoc {
-                user_id: row.get(0)?,
-                user: serde_json::from_str(&user_json)?,
-                love: row.get(2)?,
-                married: row.get::<_, i64>(3)? != 0,
-                name: row.get(4)?,
-                last_interacted_at: row.get(5)?,
-                per_modules_data: per_modules.and_then(|j| serde_json::from_str(&j).ok()),
-            }))
+            Ok(Some(friend_doc_from_row(row)?))
+        })
+        .await
+    }
+
+    /// FriendDoc の全フィールドを保存する (TS 版 friends.save 相当)。
+    pub async fn save_friend(&self, doc: &FriendDoc) -> Result<(), StoreError> {
+        let doc = doc.clone();
+        self.exec(move |conn| {
+            let user_json = serde_json::to_string(&doc.user)?;
+            let per_modules = doc
+                .per_modules_data
+                .as_ref()
+                .map(serde_json::Value::to_string);
+            conn.execute(
+                "INSERT INTO friends (user_id, user_json, love, married, name, last_interacted_at,
+                                      per_modules_data_json, today_love_increments,
+                                      last_love_incremented_at, transfer_code, reversi_strength)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   user_json = excluded.user_json,
+                   love = excluded.love,
+                   married = excluded.married,
+                   name = excluded.name,
+                   last_interacted_at = excluded.last_interacted_at,
+                   per_modules_data_json = excluded.per_modules_data_json,
+                   today_love_increments = excluded.today_love_increments,
+                   last_love_incremented_at = excluded.last_love_incremented_at,
+                   transfer_code = excluded.transfer_code,
+                   reversi_strength = excluded.reversi_strength",
+                rusqlite::params![
+                    doc.user_id,
+                    user_json,
+                    doc.love,
+                    doc.married as i64,
+                    doc.name,
+                    doc.last_interacted_at,
+                    per_modules,
+                    doc.today_love_increments,
+                    doc.last_love_incremented_at,
+                    doc.transfer_code,
+                    doc.reversi_strength,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 全 friend を列挙する (バレンタイン・誕生日巡回用)。
+    pub async fn list_friends(&self) -> Result<Vec<FriendDoc>, StoreError> {
+        self.query(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json,
+                        today_love_increments, last_love_incremented_at, transfer_code, reversi_strength
+                 FROM friends",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(friend_doc_from_row(row)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 転送コードで friend を引く (transferMemory 用)。
+    pub async fn find_friend_by_transfer_code(
+        &self,
+        code: &str,
+    ) -> Result<Option<FriendDoc>, StoreError> {
+        let code = code.to_string();
+        self.query(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json,
+                        today_love_increments, last_love_incremented_at, transfer_code, reversi_strength
+                 FROM friends WHERE transfer_code = ?1",
+            )?;
+            let mut rows = stmt.query([code])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            Ok(Some(friend_doc_from_row(row)?))
         })
         .await
     }
@@ -451,4 +535,24 @@ impl Store {
         })
         .await
     }
+}
+
+fn friend_doc_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FriendDoc> {
+    let user_json: String = row.get(1)?;
+    let per_modules: Option<String> = row.get(6)?;
+    Ok(FriendDoc {
+        user_id: row.get(0)?,
+        user: serde_json::from_str(&user_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        love: row.get(2)?,
+        married: row.get::<_, i64>(3)? != 0,
+        name: row.get(4)?,
+        last_interacted_at: row.get(5)?,
+        per_modules_data: per_modules.and_then(|j| serde_json::from_str(&j).ok()),
+        today_love_increments: row.get(7)?,
+        last_love_incremented_at: row.get(8)?,
+        transfer_code: row.get(9)?,
+        reversi_strength: row.get(10)?,
+    })
 }
