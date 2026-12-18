@@ -165,7 +165,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FeaturesConfig {
     #[serde(default)]
@@ -189,6 +189,26 @@ pub struct FeaturesConfig {
     pub maze: bool,
     #[serde(default)]
     pub poll: bool,
+}
+
+/// セクションごと省略された場合の既定値。各フィールドの serde default と
+/// 一致させる必要がある (derive だと bool が全部 false になり、
+/// `=== false` 型の TS 仕様と逆転する)。
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            noting: false,
+            keyword: false,
+            chart: false,
+            reversi: false,
+            time_signal: true,
+            server_monitoring: false,
+            check_emojis: false,
+            check_emojis_at_once: false,
+            maze: false,
+            poll: false,
+        }
+    }
 }
 
 #[cfg(test)]

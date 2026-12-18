@@ -4,6 +4,7 @@
 use crate::context::{ModuleContext, Runtime};
 use crate::module::{ContextResult, MentionResult, Module};
 use ai_store::models::{ContextDoc, TimerDoc};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -11,7 +12,10 @@ use tracing::{error, info, warn};
 pub struct Bot {
     runtime: Arc<Runtime>,
     /// 登録順 = 優先度。TS 版 registry.ts の順序を保存する。
-    modules: Vec<(Arc<dyn Module>, ModuleContext)>,
+    /// 三要素目は install が Active になったか。TS 版で install() が false を
+    /// 返したモジュールは一切呼ばれないため、Active のものだけに
+    /// フックとタイマーを配信する。
+    modules: Vec<(Arc<dyn Module>, ModuleContext, AtomicBool)>,
     shutdown: CancellationToken,
 }
 
@@ -27,14 +31,16 @@ impl Bot {
     /// モジュールを登録する。順序が反応優先度になる。
     pub fn register(&mut self, module: Arc<dyn Module>) {
         let ctx = ModuleContext::new(Arc::clone(&self.runtime), module.name());
-        self.modules.push((module, ctx));
+        // 未 install 状態は inactive 扱い (install_all 完了後にのみ配信される)
+        self.modules.push((module, ctx, AtomicBool::new(false)));
     }
 
     /// 全モジュールを登録順に install する。
     pub async fn install_all(&self) {
-        for (module, ctx) in &self.modules {
+        for (module, ctx, active) in &self.modules {
             match module.install(ctx).await {
                 Ok(crate::module::InstallOutcome::Active) => {
+                    active.store(true, Ordering::Relaxed);
                     info!(module = module.name(), "module installed");
                 }
                 Ok(crate::module::InstallOutcome::Disabled) => {
@@ -46,6 +52,16 @@ impl Bot {
                 }
             }
         }
+    }
+
+    /// install が Active だったモジュールだけを返す (TS 版は install=false の
+    /// モジュールがそもそも登録されないのと同等)。
+    fn active_modules(
+        &self,
+    ) -> impl Iterator<Item = &(Arc<dyn Module>, ModuleContext, AtomicBool)> {
+        self.modules
+            .iter()
+            .filter(|entry| entry.2.load(Ordering::Relaxed))
     }
 
     /// メンションパイプライン。設計書 §3.3 の順序:
@@ -64,7 +80,7 @@ impl Bot {
         }
 
         // 2. モジュールを優先度順に呼ぶ
-        for (module, ctx) in &self.modules {
+        for (module, ctx, _) in self.active_modules() {
             match module.on_mention(ctx, msg).await {
                 Ok(MentionResult::Handled { reaction, .. }) => {
                     if let Some(reaction) = reaction {
@@ -78,7 +94,7 @@ impl Bot {
         }
 
         // 3. fallback (aichat が主な受け手)
-        for (module, ctx) in &self.modules {
+        for (module, ctx, _) in self.active_modules() {
             match module.on_fallback_mention(ctx, msg).await {
                 Ok(MentionResult::Handled { reaction, .. }) => {
                     if let Some(reaction) = reaction {
@@ -111,7 +127,10 @@ impl Bot {
             .ok()?;
 
         for doc in found {
-            if let Some((module, ctx)) = self.modules.iter().find(|(m, _)| m.name() == doc.module) {
+            if let Some((module, ctx, _)) = self
+                .active_modules()
+                .find(|(m, _, _)| m.name() == doc.module)
+            {
                 return Some((Arc::clone(module), ctx.clone(), doc.key, doc.data));
             }
         }
@@ -160,10 +179,13 @@ impl Bot {
 
         let shutdown = self.shutdown.clone();
         let runtime = Arc::clone(&self.runtime);
+        // Active なモジュールだけをスナップショットする
+        // (無効化されたモジュールはタイマーを登録しないし、無効化前の
+        // 永続化タイマーも発火させない — TS 版は install=false で
+        // timeoutCallback 自体が登録されないのと同等)
         let modules: Vec<(Arc<dyn Module>, ModuleContext)> = self
-            .modules
-            .iter()
-            .map(|(m, c)| (Arc::clone(m), c.clone()))
+            .active_modules()
+            .map(|(m, c, _)| (Arc::clone(m), c.clone()))
             .collect();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -220,7 +242,7 @@ impl Bot {
 
     /// graceful shutdown: 全モジュールの dispose とタスク停止。
     pub async fn shutdown(&self) {
-        for (module, ctx) in &self.modules {
+        for (module, ctx, _) in self.active_modules() {
             ctx.cancel_tasks();
             if let Err(e) = module.dispose().await {
                 warn!(module = module.name(), error = %e, "dispose failed");
