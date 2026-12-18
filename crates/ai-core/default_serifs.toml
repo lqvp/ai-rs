@@ -9,3 +9,11 @@ hello = "こんにちは♪"
 
 [ping]
 pong = "PONG!"
+
+[dice]
+done = "{res} です！"
+
+[timer]
+set = "わかりました！"
+invalid = "うーん...？"
+tooLong = "長すぎます…"

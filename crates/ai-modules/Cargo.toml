@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ai-core = { path = "../ai-core" }
+ai-config = { path = "../ai-config" }
 ai-misskey = { path = "../ai-misskey" }
 ai-store = { path = "../ai-store" }
 serde.workspace = true
@@ -15,6 +16,8 @@ anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 chrono.workspace = true
+chrono-tz = "0.10"
+rand.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
