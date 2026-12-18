@@ -146,6 +146,7 @@ impl TimerModule {
                     "userId": msg.user_id,
                     "time": spec.label,
                     "visibility": msg.visibility,
+                    "visibleUserIds": msg.visible_user_ids,
                 })),
             )
             .await;
@@ -237,6 +238,7 @@ impl Module for TimerModule {
             TimerParse::NoMatch => Ok(MentionResult::Pass),
             TimerParse::Invalid => {
                 // tooLong か invalid か: 合計msを計算して判定 (TS 版と同じロジック)
+                #[allow(clippy::type_complexity)]
                 let extract = |unit: &str| -> u64 {
                     let mut total = None;
                     let bytes = text.as_bytes();
@@ -269,27 +271,16 @@ impl Module for TimerModule {
                     "timer.invalid"
                 };
                 let serif = ctx.runtime.serifs.get(serif_key, &[]);
-                ctx.runtime
-                    .api
-                    .create_note(ai_misskey::CreateNote {
-                        text: Some(serif),
-                        reply_id: Some(msg.id.clone()),
-                        ..Default::default()
-                    })
-                    .await?;
+                crate::util::reply_note(ctx, msg, serif, None).await?;
                 Ok(MentionResult::handled())
             }
             TimerParse::Spec(spec) => {
-                let serif = ctx.runtime.serifs.get("timer.set", &[]);
-                ctx.runtime
-                    .api
-                    .create_note(ai_misskey::CreateNote {
-                        text: Some(serif),
-                        reply_id: Some(msg.id.clone()),
-                        ..Default::default()
-                    })
-                    .await?;
+                // 先に永続化してから返信する (Devin Review 指摘):
+                // 返信成功後に保存が失敗すると「設定したのに復元されない」状態になるため。
+                // なお TS 版は reply が非同期で scheduleTimer が同期なので実質同じ順序。
                 self.schedule_timer(ctx, &spec, msg).await;
+                let serif = ctx.runtime.serifs.get("timer.set", &[]);
+                crate::util::reply_note(ctx, msg, serif, None).await?;
                 Ok(MentionResult::handled())
             }
         }
@@ -312,6 +303,15 @@ impl Module for TimerModule {
             .get("visibility")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let visible_user_ids: Vec<String> = data
+            .get("visibleUserIds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let friend_name = ctx
             .runtime
@@ -329,12 +329,20 @@ impl Module for TimerModule {
         if is_chat {
             ctx.runtime.api.create_chat_message(user_id, &text).await?;
         } else {
+            let mut extra = serde_json::Map::new();
+            if !visible_user_ids.is_empty() {
+                extra.insert(
+                    "visibleUserIds".to_string(),
+                    serde_json::json!(visible_user_ids),
+                );
+            }
             ctx.runtime
                 .api
                 .create_note(ai_misskey::CreateNote {
                     text: Some(text),
                     reply_id: Some(msg_id.to_string()),
                     visibility,
+                    extra,
                     ..Default::default()
                 })
                 .await?;

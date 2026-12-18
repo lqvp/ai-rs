@@ -123,6 +123,18 @@ async fn main() -> Result<()> {
     // main チャンネルの購読: mention / reply をパイプラインへ流す
     let bot_for_events = Arc::clone(&bot);
     let self_id = me.as_ref().map(|m| m.id.clone());
+    // TS 版の二重処理防止に使うボットの username とローカルホスト名。
+    // username は me API の実アカウントから、ホストは config の server.host URL から取る。
+    let bot_username = me.as_ref().map(|m| m.username.clone()).unwrap_or_default();
+    let server_host = config
+        .server
+        .host
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
     tokio::spawn({
         let stream = Arc::clone(&stream);
         let shutdown = shutdown.clone();
@@ -131,17 +143,35 @@ async fn main() -> Result<()> {
             loop {
                 tokio::select! {
                     Some(event) = main_rx.recv() => {
-                        match event.event_type.as_str() {
-                            "mention" | "reply" => {
+                        if matches!(event.event_type.as_str(), "mention" | "reply") {
+                            {
+                                let kind = event.event_type.as_str();
+                                // TS 版 handleIncomingNote の二重処理防止:
+                                // - mention イベント: 先頭メンションが必須 (requireMention)
+                                // - reply イベント: 先頭メンションがあるなら mention 側で処理されるので無視
                                 let Some(msg) = note_to_message(&event.body, self_id.as_deref()) else {
                                     continue;
                                 };
+                                let leading = msg.text.as_deref().is_some_and(|text| {
+                                    ai_core::mentions::has_leading_mention_of(
+                                        text,
+                                        &bot_username,
+                                        &server_host,
+                                    )
+                                });
+                                let accept = if kind == "mention" {
+                                    leading
+                                } else {
+                                    !leading
+                                };
+                                if !accept {
+                                    continue;
+                                }
                                 let bot = Arc::clone(&bot_for_events);
                                 tokio::spawn(async move {
                                     bot.handle_mention(&msg).await;
                                 });
                             }
-                            _ => {}
                         }
                     }
                     _ = shutdown.cancelled() => break,
@@ -199,6 +229,7 @@ fn note_to_message(body: &serde_json::Value, self_id: Option<&str>) -> Option<Me
         is_chat: false,
         reply_id: note.reply_id,
         visibility: note.visibility,
+        visible_user_ids: note.visible_user_ids,
         raw: body.clone(),
     })
 }

@@ -169,10 +169,8 @@ impl Module for FortuneModule {
         }
 
         // TS 版 msg.includes(['占', 'うらな', '運勢', 'おみくじ'])
-        if !["占", "うらな", "運勢", "おみくじ"]
-            .iter()
-            .any(|k| text.contains(k))
-        {
+        // 半角→全角・カタカナ→ひらがなの正規化つき (TS 版 utils/includes 互換)
+        if !crate::util::msg_includes(text, &["占", "うらな", "運勢", "おみくじ"]) {
             return Ok(MentionResult::Pass);
         }
 
@@ -187,15 +185,7 @@ impl Module for FortuneModule {
             .and_then(|f| f.name);
 
         let result = draw_fortune(&msg.user_id, friend_name.as_deref());
-        ctx.runtime
-            .api
-            .create_note(ai_misskey::CreateNote {
-                text: Some(result.text),
-                cw: Some(result.cw),
-                reply_id: Some(msg.id.clone()),
-                ..Default::default()
-            })
-            .await?;
+        crate::util::reply_note(ctx, msg, result.text, Some(result.cw)).await?;
 
         Ok(MentionResult::handled())
     }

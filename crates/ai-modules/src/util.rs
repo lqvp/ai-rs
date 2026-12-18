@@ -85,8 +85,17 @@ pub fn extracted_text(text: &str) -> String {
 }
 
 /// TS 版 `capabilities/mode.ts` の isOrchestratorEnabled 相当。
-/// aichat セクションは未移植のため loose な toml::Value から読む。
-pub fn is_orchestrator_enabled(config: &ai_config::Config) -> bool {
+///
+/// **Phase 7 (aichat 移植) までは常に false を返す**: aichat モジュールが
+/// 存在しない状態で orchestrator 有効な設定を読み込むと、メンションが
+/// どのモジュールにも処理されなくなるため (Devin Review 指摘)。
+/// aichat 移植時に `is_orchestrator_enabled_inner` を呼ぶ形に戻す。
+pub fn is_orchestrator_enabled(_config: &ai_config::Config) -> bool {
+    false
+}
+
+#[allow(dead_code)]
+fn is_orchestrator_enabled_inner(config: &ai_config::Config) -> bool {
     let Some(aichat) = &config.aichat else {
         return false;
     };
@@ -145,6 +154,46 @@ pub fn passes_orchestrator_gate(
         return false;
     }
     true
+}
+
+/// メンションへの返信投稿。TS 版 Message.reply の visibility 継承ルール:
+/// 返信は元ノートの visibility / visibleUserIds を継承する
+/// (specified など公開範囲が狭いノートへの返信が届かない事故を防ぐ)。
+pub async fn reply_note(
+    ctx: &ai_core::ModuleContext,
+    msg: &ai_core::Message,
+    text: String,
+    cw: Option<String>,
+) -> Result<ai_misskey::Note, ai_misskey::ApiError> {
+    let visible_user_ids = if msg.visible_user_ids.is_empty() {
+        None
+    } else {
+        Some(msg.visible_user_ids.clone())
+    };
+    let mut extra = serde_json::Map::new();
+    if let Some(ids) = visible_user_ids {
+        extra.insert(
+            "visibleUserIds".to_string(),
+            serde_json::Value::Array(ids.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+    ctx.runtime
+        .api
+        .create_note(ai_misskey::CreateNote {
+            text: Some(text),
+            cw,
+            reply_id: Some(msg.id.clone()),
+            visibility: msg.visibility.clone(),
+            extra,
+            ..Default::default()
+        })
+        .await
+}
+
+/// 正規化つき includes (TS 版 msg.includes 相当)。
+/// 半角→全角・カタカナ→ひらがな・小文字化してから部分一致する。
+pub fn msg_includes(text: &str, words: &[&str]) -> bool {
+    ai_core::text::includes_normalized(text, words)
 }
 
 #[cfg(test)]

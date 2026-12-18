@@ -41,15 +41,7 @@ impl Module for PingModule {
         let start = Instant::now();
 
         // 1. 自分のノート作成 → Misskey 内部処理 + HTTPS RTT
-        let posted = ctx
-            .runtime
-            .api
-            .create_note(ai_misskey::CreateNote {
-                text: Some("🏓 PONG!".to_string()),
-                reply_id: Some(msg.id.clone()),
-                ..Default::default()
-            })
-            .await?;
+        let posted = crate::util::reply_note(ctx, msg, "🏓 PONG!".to_string(), None).await?;
 
         let total_ms = start.elapsed().as_secs_f64() * 1000.0;
 

@@ -35,6 +35,8 @@ pub struct Note {
     pub user_id: String,
     #[serde(default)]
     pub visibility: Option<String>,
+    #[serde(default, rename = "visibleUserIds")]
+    pub visible_user_ids: Vec<String>,
     #[serde(default, rename = "replyId")]
     pub reply_id: Option<String>,
     #[serde(default, rename = "renoteId")]

@@ -61,6 +61,8 @@ pub struct Message {
     pub is_chat: bool,
     pub reply_id: Option<String>,
     pub visibility: Option<String>,
+    /// specified visibility の宛先 (返信継承用)。TS 版 note.visibleUserIds 相当。
+    pub visible_user_ids: Vec<String>,
     /// メンション本文からメンション記法を除いたテキスト (TS 版の text 相当の加工は呼び出し側で)
     pub raw: Value,
 }

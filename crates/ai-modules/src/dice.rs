@@ -211,14 +211,7 @@ impl Module for DiceModule {
             .runtime
             .serifs
             .get("dice.done", &[("res", joined.as_str())]);
-        ctx.runtime
-            .api
-            .create_note(ai_misskey::CreateNote {
-                text: Some(done),
-                reply_id: Some(msg.id.clone()),
-                ..Default::default()
-            })
-            .await?;
+        crate::util::reply_note(ctx, msg, done, None).await?;
 
         Ok(MentionResult::handled())
     }
