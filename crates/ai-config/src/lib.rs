@@ -198,7 +198,8 @@ pub struct FeaturesConfig {
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self {
-            noting: false,
+            // serde 側の default_true (TS `=== false` 型の無効化条件) と一致させる
+            noting: true,
             keyword: false,
             chart: false,
             reversi: false,

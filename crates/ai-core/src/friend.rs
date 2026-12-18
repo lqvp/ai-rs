@@ -55,6 +55,8 @@ impl Friend {
     }
 
     /// モジュール毎のデータを取得 (なければ作って永続化)。
+    /// 作成を伴う場合はストアスレッド上で不可分に行い、
+    /// スナップショット保存による他フィールドの巻き戻しを防ぐ。
     pub async fn get_per_modules_data(
         &mut self,
         module: &str,
@@ -64,14 +66,23 @@ impl Friend {
             Some(m) => m.get(module).is_none(),
         };
         if needs_save {
-            let map = self
-                .doc
-                .per_modules_data
-                .get_or_insert_with(|| serde_json::json!({}));
-            if map.get(module).is_none() {
-                map[module] = serde_json::json!({});
+            let module_owned = module.to_string();
+            let module_for_closure = module_owned.clone();
+            let updated = self
+                .store
+                .update_friend(&self.doc.user_id, move |doc| {
+                    let map = doc
+                        .per_modules_data
+                        .get_or_insert_with(|| serde_json::json!({}));
+                    if map.get(&module_for_closure).is_none() {
+                        map[&module_for_closure] = serde_json::json!({});
+                    }
+                    doc.per_modules_data.clone()
+                })
+                .await?;
+            if let Some(per_modules) = updated {
+                self.doc.per_modules_data = per_modules;
             }
-            self.save().await?;
         }
         Ok(self
             .doc
@@ -81,17 +92,30 @@ impl Friend {
             .unwrap_or_else(|| serde_json::json!({})))
     }
 
+    /// ストアスレッド上で最新の doc に対して不可分にマージする。
+    /// ローカルスナップショットを丸ごと保存すると、並行して更新された
+    /// 呼び名・親愛度を巻き戻してしまうため (TS 版は LokiJS の共有参照で
+    /// この問題が起きない)。
     pub async fn set_per_modules_data(
         &mut self,
         module: &str,
         data: serde_json::Value,
     ) -> Result<(), StoreError> {
-        let map = self
-            .doc
-            .per_modules_data
-            .get_or_insert_with(|| serde_json::json!({}));
-        map[module] = data;
-        self.save().await
+        let module_owned = module.to_string();
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                let map = doc
+                    .per_modules_data
+                    .get_or_insert_with(|| serde_json::json!({}));
+                map[module_owned] = data;
+                doc.per_modules_data.clone()
+            })
+            .await?;
+        if let Some(per_modules) = updated {
+            self.doc.per_modules_data = per_modules;
+        }
+        Ok(())
     }
 
     /// 親愛度を上げる。1 日 3 まで、上限 100 (TS 版 incLove)。

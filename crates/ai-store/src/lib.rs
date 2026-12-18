@@ -351,45 +351,7 @@ impl Store {
     /// FriendDoc の全フィールドを保存する (TS 版 friends.save 相当)。
     pub async fn save_friend(&self, doc: &FriendDoc) -> Result<(), StoreError> {
         let doc = doc.clone();
-        self.exec(move |conn| {
-            let user_json = serde_json::to_string(&doc.user)?;
-            let per_modules = doc
-                .per_modules_data
-                .as_ref()
-                .map(serde_json::Value::to_string);
-            conn.execute(
-                "INSERT INTO friends (user_id, user_json, love, married, name, last_interacted_at,
-                                      per_modules_data_json, today_love_increments,
-                                      last_love_incremented_at, transfer_code, reversi_strength)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(user_id) DO UPDATE SET
-                   user_json = excluded.user_json,
-                   love = excluded.love,
-                   married = excluded.married,
-                   name = excluded.name,
-                   last_interacted_at = excluded.last_interacted_at,
-                   per_modules_data_json = excluded.per_modules_data_json,
-                   today_love_increments = excluded.today_love_increments,
-                   last_love_incremented_at = excluded.last_love_incremented_at,
-                   transfer_code = excluded.transfer_code,
-                   reversi_strength = excluded.reversi_strength",
-                rusqlite::params![
-                    doc.user_id,
-                    user_json,
-                    doc.love,
-                    doc.married as i64,
-                    doc.name,
-                    doc.last_interacted_at,
-                    per_modules,
-                    doc.today_love_increments,
-                    doc.last_love_incremented_at,
-                    doc.transfer_code,
-                    doc.reversi_strength,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.exec(move |conn| save_friend_doc(conn, &doc)).await
     }
 
     /// 全 friend を列挙する (バレンタイン・誕生日巡回用)。
@@ -406,6 +368,27 @@ impl Store {
                 out.push(friend_doc_from_row(row)?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// friend の read-modify-write をストアスレッド上で不可分に行う。
+    /// 全書き込みが単一スレッドに直列化されているため、ここでの
+    /// 読み出し→変更→保存は他の書き込みと競合しない
+    /// (スナップショット保存による呼び名等の巻き戻しを防ぐ)。
+    pub async fn update_friend<R, F>(&self, user_id: &str, f: F) -> Result<Option<R>, StoreError>
+    where
+        F: FnOnce(&mut FriendDoc) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let user_id = user_id.to_string();
+        self.query(move |conn| {
+            let Some(mut doc) = load_friend_doc(conn, &user_id)? else {
+                return Ok(None);
+            };
+            let result = f(&mut doc);
+            save_friend_doc(conn, &doc)?;
+            Ok(Some(result))
         })
         .await
     }
@@ -558,6 +541,60 @@ impl Store {
         })
         .await
     }
+}
+
+/// コネクション上で friend を1件読む (store スレッド内の合成操作向け)。
+fn load_friend_doc(conn: &Connection, user_id: &str) -> Result<Option<FriendDoc>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json,
+                today_love_increments, last_love_incremented_at, transfer_code, reversi_strength
+         FROM friends WHERE user_id = ?1",
+    )?;
+    let mut rows = stmt.query([user_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(friend_doc_from_row(row)?))
+}
+
+/// コネクション上で FriendDoc の全フィールドを保存する。
+fn save_friend_doc(conn: &Connection, doc: &FriendDoc) -> Result<(), StoreError> {
+    let user_json = serde_json::to_string(&doc.user)?;
+    let per_modules = doc
+        .per_modules_data
+        .as_ref()
+        .map(serde_json::Value::to_string);
+    conn.execute(
+        "INSERT INTO friends (user_id, user_json, love, married, name, last_interacted_at,
+                              per_modules_data_json, today_love_increments,
+                              last_love_incremented_at, transfer_code, reversi_strength)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(user_id) DO UPDATE SET
+           user_json = excluded.user_json,
+           love = excluded.love,
+           married = excluded.married,
+           name = excluded.name,
+           last_interacted_at = excluded.last_interacted_at,
+           per_modules_data_json = excluded.per_modules_data_json,
+           today_love_increments = excluded.today_love_increments,
+           last_love_incremented_at = excluded.last_love_incremented_at,
+           transfer_code = excluded.transfer_code,
+           reversi_strength = excluded.reversi_strength",
+        rusqlite::params![
+            doc.user_id,
+            user_json,
+            doc.love,
+            doc.married as i64,
+            doc.name,
+            doc.last_interacted_at,
+            per_modules,
+            doc.today_love_increments,
+            doc.last_love_incremented_at,
+            doc.transfer_code,
+            doc.reversi_strength,
+        ],
+    )?;
+    Ok(())
 }
 
 fn friend_doc_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FriendDoc> {

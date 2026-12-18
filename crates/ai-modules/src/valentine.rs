@@ -73,8 +73,13 @@ impl Module for ValentineModule {
     }
 
     async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        // TS 版は immediate: true で即時実行も行う
-        Self::crawl(ctx).await;
+        // TS 版は immediate: true で即時実行するが await はしない。
+        // install をブロックすると起動中のメンション購読開始が遅れるため
+        // 別タスクで実行する (Devin Review 指摘)。
+        let first_ctx = ctx.clone();
+        ctx.spawn(async move {
+            ValentineModule::crawl(&first_ctx).await;
+        });
         ctx.every(std::time::Duration::from_secs(180), |task_ctx| async move {
             ValentineModule::crawl(&task_ctx).await;
         });
