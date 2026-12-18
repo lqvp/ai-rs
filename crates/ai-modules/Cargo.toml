@@ -17,6 +17,8 @@ tokio.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
+emojis = "0.9"
+unicode-segmentation = "1"
 rand.workspace = true
 
 [dev-dependencies]
