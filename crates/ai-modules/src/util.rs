@@ -68,6 +68,80 @@ pub fn today_key() -> String {
         .to_string()
 }
 
+/// Asia/Tokyo での現在の年月日時分秒曜日。
+pub struct ZonedParts {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// 0 (日) - 6 (土)
+    pub weekday: u32,
+}
+
+pub fn zoned_parts() -> ZonedParts {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
+    ZonedParts {
+        year: now.year(),
+        month: now.month(),
+        day: now.day(),
+        hour: now.hour(),
+        minute: now.minute(),
+        second: now.second(),
+        weekday: now.weekday().num_days_from_sunday(),
+    }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// TS 版 daysLeftInYear: 当年の残り日数 (当日を含む、TS 挙動に合わせる)。
+pub fn days_left_in_year() -> i64 {
+    let parts = zoned_parts();
+    let total: i64 = if is_leap_year(parts.year) { 366 } else { 365 };
+    let jan1 = chrono::NaiveDate::from_ymd_opt(parts.year, 1, 1).unwrap();
+    let today = chrono::NaiveDate::from_ymd_opt(parts.year, parts.month, parts.day).unwrap();
+    let day_of_year = (today - jan1).num_days();
+    total - day_of_year
+}
+
+const WEEKDAYS_JA: &[&str] = &["日", "月", "火", "水", "木", "金", "土"];
+
+/// TS 版 formatJapaneseDate: `2026年 12月 19日 (金)` 形式。
+pub fn format_japanese_date() -> String {
+    let p = zoned_parts();
+    format!(
+        "{}年 {}月 {}日 ({})",
+        p.year, p.month, p.day, WEEKDAYS_JA[p.weekday as usize]
+    )
+}
+
+/// TS 版 msUntilNextHour: Asia/Tokyo で次に `hour` 時 0 分になるまでのミリ秒。
+pub fn ms_until_next_hour(hour: u32) -> u64 {
+    use chrono::{Duration, NaiveTime};
+    let now_utc = chrono::Utc::now();
+    let now = now_utc.with_timezone(&chrono_tz::Asia::Tokyo);
+    let today = now.date_naive();
+    let target_time = NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+    // 既に過ぎていれば翌日
+    let target_date = if now.time() >= target_time {
+        today + Duration::days(1)
+    } else {
+        today
+    };
+    // ターゲットを JST の日時として UTC に変換
+    let target_jst = target_date
+        .and_time(target_time)
+        .and_local_timezone(chrono_tz::Asia::Tokyo)
+        .single()
+        .unwrap();
+    let diff = target_jst.with_timezone(&chrono::Utc) - now_utc;
+    diff.num_milliseconds().max(0) as u64
+}
+
 /// TS 版 Message.extractedText の近似: メンションとハッシュタグを除いた本文。
 /// オーケストレーターの canonical コマンド判定に使う。
 pub fn extracted_text(text: &str) -> String {

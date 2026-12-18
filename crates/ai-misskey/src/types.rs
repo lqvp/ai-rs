@@ -55,6 +55,8 @@ pub struct Note {
     pub mentions: Vec<String>,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub poll: Option<NotePoll>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,6 +160,20 @@ pub struct CreatePoll {
     pub multiple: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotePoll {
+    #[serde(default)]
+    pub choices: Vec<PollChoice>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PollChoice {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub votes: i64,
+}
+
 /// リアクション文字列の 3 形式 (設計書 §5.1)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reaction {
@@ -182,14 +198,19 @@ impl Reaction {
     /// 受信した文字列からパースする。
     pub fn parse(s: &str) -> Reaction {
         if let Some(inner) = s.strip_prefix(':').and_then(|s| s.strip_suffix(':')) {
-            if let Some((name, host)) = inner.split_once('@') {
-                if host == "." || host.is_empty() {
-                    return Reaction::LocalCustom(name.to_string());
+            match inner.split_once('@') {
+                // `:name@host:` — ホスト指定あり (`.` と空はローカル)
+                Some((name, host)) => {
+                    if host == "." || host.is_empty() {
+                        return Reaction::LocalCustom(name.to_string());
+                    }
+                    return Reaction::RemoteCustom {
+                        name: name.to_string(),
+                        host: host.to_string(),
+                    };
                 }
-                return Reaction::RemoteCustom {
-                    name: name.to_string(),
-                    host: host.to_string(),
-                };
+                // `:name:` — ホスト省略はローカルカスタム絵文字
+                None => return Reaction::LocalCustom(inner.to_string()),
             }
         }
         Reaction::Unicode(s.to_string())
@@ -204,6 +225,7 @@ mod tests {
     fn reaction_roundtrip() {
         assert_eq!(Reaction::parse("👍").to_api_string(), "👍");
         assert_eq!(Reaction::parse(":test@.:").to_api_string(), ":test@.:");
+        assert_eq!(Reaction::parse(":test:").to_api_string(), ":test@.:");
         assert_eq!(
             Reaction::parse(":test@example.com:").to_api_string(),
             ":test@example.com:"
