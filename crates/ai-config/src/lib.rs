@@ -58,7 +58,7 @@ pub fn load_str(raw: &str) -> Result<Config, ConfigError> {
 
 /// トップレベルスキーマ。セクション名は厳格、中身は移植済みのものだけ厳格。
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
     pub server: ServerConfig,
     pub bot: BotConfig,
@@ -87,7 +87,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ServerConfig {
     /// 例: "https://misskey.example.com"
     pub host: String,
@@ -115,7 +115,7 @@ impl ServerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BotConfig {
     pub token: SecretString,
     #[serde(default)]
@@ -135,7 +135,7 @@ fn default_memory_dir() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct UserAgentConfig {
     #[serde(default)]
     pub http: Option<String>,
@@ -144,7 +144,7 @@ pub struct UserAgentConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PostingConfig {
     #[serde(default)]
     pub force_non_public: bool,
@@ -153,7 +153,7 @@ pub struct PostingConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FollowConfig {
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
@@ -162,7 +162,7 @@ pub struct FollowConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FeaturesConfig {
     #[serde(default)]
     pub noting: bool,
@@ -218,6 +218,17 @@ token = "test-token"
         let with_aichat = with_aichat.replace("anything Goes", "\"anything Goes\"");
         let config = load_str(&with_aichat).unwrap();
         assert!(config.aichat.is_some());
+    }
+
+    #[test]
+    fn example_config_file_parses() {
+        // CI で「サンプルがスキーマに通る」ことを担保 (設計書 §6)
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config.toml"))
+            .expect("example.config.toml should exist");
+        let config = load_str(&raw).expect("example.config.toml must parse");
+        assert_eq!(config.bot.memory_dir, "data");
+        assert!(config.posting.force_non_public);
+        assert!(config.features.time_signal);
     }
 
     #[test]
