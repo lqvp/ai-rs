@@ -161,6 +161,10 @@ pub struct FollowConfig {
     pub exclude_instances: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FeaturesConfig {
@@ -172,7 +176,8 @@ pub struct FeaturesConfig {
     pub chart: bool,
     #[serde(default)]
     pub reversi: bool,
-    #[serde(default)]
+    /// TS 版は `=== false` のときだけ無効化される (未定義なら有効) ため default true。
+    #[serde(default = "default_true")]
     pub time_signal: bool,
     #[serde(default)]
     pub server_monitoring: bool,
