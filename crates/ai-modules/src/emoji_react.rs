@@ -94,6 +94,10 @@ impl Module for EmojiReactModule {
                 let Some(user_id) = body.get("userId").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                // 自分の投稿は除外 (TS 版 `note.userId === this.ai.account.id`)
+                if Some(user_id) == task_ctx.runtime.self_user_id.as_deref() {
+                    continue;
+                }
                 let Some(note_id) = body.get("id").and_then(|v| v.as_str()) else {
                     continue;
                 };

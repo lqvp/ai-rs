@@ -19,6 +19,9 @@ pub struct Runtime {
     pub stream: Arc<StreamingClient>,
     pub capabilities: CapabilityRegistry,
     pub serifs: crate::serifs::Serifs,
+    /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
+    /// me() のリトライ成功が起動前提なので常に存在する。
+    pub self_user_id: Option<String>,
     shutdown: CancellationToken,
 }
 
@@ -59,6 +62,7 @@ impl Runtime {
             stream,
             capabilities: CapabilityRegistry::new(),
             serifs,
+            self_user_id: None,
             shutdown,
         })
     }

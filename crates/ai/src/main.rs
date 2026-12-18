@@ -115,7 +115,7 @@ async fn main() -> Result<()> {
     let serifs = Serifs::load(&config.bot.memory_dir);
 
     let shutdown = CancellationToken::new();
-    let runtime = Runtime::new(
+    let mut runtime = Runtime::new(
         Arc::clone(&config),
         store.clone(),
         api,
@@ -123,6 +123,14 @@ async fn main() -> Result<()> {
         serifs,
         shutdown.clone(),
     );
+    if let Some(self_id) = me.as_ref().map(|m| m.id.clone()) {
+        // Runtime::new は Arc を返すのでフィールドは Arc 化前に差し込めない。
+        // self_user_id は起動時一度だけ書く単純な初期化データのため
+        // ここで書き換える (以降は読み取り専用)。
+        Arc::get_mut(&mut runtime)
+            .expect("runtime not yet shared")
+            .self_user_id = Some(self_id);
+    }
 
     // モジュール登録 (順序 = 優先度)
     let mut bot = Bot::new(Arc::clone(&runtime), shutdown.clone());
