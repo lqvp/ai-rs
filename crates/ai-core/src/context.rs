@@ -23,6 +23,27 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// 永続タイマーを登録する (TS 版 `setTimeoutWithPersistence` 相当)。
+    /// モジュールから `ctx.runtime.set_timeout_with_persistence(...)` で呼ぶ。
+    pub async fn set_timeout_with_persistence(
+        &self,
+        module: &str,
+        delay: std::time::Duration,
+        data: Option<serde_json::Value>,
+    ) {
+        let fire_at = chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
+        let id = format!("{}-{}", module, random_hex32());
+        let doc = ai_store::models::TimerDoc {
+            id,
+            module: module.to_string(),
+            fire_at,
+            data,
+        };
+        if let Err(e) = self.store.insert_timer(&doc).await {
+            tracing::warn!(error = %e, "failed to persist timer");
+        }
+    }
+
     pub fn new(
         config: Arc<Config>,
         store: Store,
@@ -159,4 +180,12 @@ impl ModuleContext {
             .set_module_data(self.module_name, data)
             .await
     }
+}
+
+fn random_hex32() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    (0..32)
+        .map(|_| format!("{:x}", rng.random_range(0..16u8)))
+        .collect()
 }

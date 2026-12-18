@@ -2,9 +2,11 @@
 
 pub mod capability;
 pub mod context;
+pub mod mentions;
 pub mod module;
 pub mod runtime;
 pub mod serifs;
+pub mod text;
 
 pub use capability::{
     Capability, CapabilityExecutionContext, CapabilityRegistry, CapabilityResult, CapabilityRisk,
