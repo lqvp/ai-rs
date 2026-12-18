@@ -78,15 +78,28 @@ async fn main() -> Result<()> {
         config.posting.default_visibility.clone(),
     );
 
-    // 起動時の自分確認
-    let me = match api.me().await {
-        Ok(me) => {
-            info!(username = %me.username, "authenticated");
-            Some(me)
-        }
-        Err(e) => {
-            warn!(error = %e, "failed to fetch own account; continuing anyway");
-            None
+    // 起動時の自分確認。アカウントが取れないとメンション照合も投稿も
+    // 一切機能しないため、backoff 付きでリトライし、尽きれば終了する
+    // (TS 版は unhandled rejection でプロセスが落ちるのと同等の fail-fast)。
+    let me = {
+        let mut attempt = 0u32;
+        loop {
+            match api.me().await {
+                Ok(me) => {
+                    info!(username = %me.username, "authenticated");
+                    break Some(me);
+                }
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 5 {
+                        tracing::error!(error = %e, "failed to fetch own account after retries; exiting");
+                        std::process::exit(1);
+                    }
+                    let delay = std::time::Duration::from_secs(2u64.pow(attempt));
+                    warn!(error = %e, attempt, "failed to fetch own account; retrying");
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
     };
 

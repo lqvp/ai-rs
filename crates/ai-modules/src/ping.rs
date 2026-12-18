@@ -58,19 +58,12 @@ impl Module for PingModule {
         let reply = format!(
             "⏱️ **詳細レイテンシ**\n総時間: {total_ms:.2} ms\nサーバー時刻差: {server_diff} ms"
         );
-        let note_id = msg.id.clone();
+        // 詳細返信も visibility を継承する必要があるため、
+        // メッセージの必要部分をコピーして reply_note を使う
+        let detail_msg = msg.clone();
         let task_ctx = ctx.clone();
         ctx.spawn(async move {
-            if let Err(e) = task_ctx
-                .runtime
-                .api
-                .create_note(ai_misskey::CreateNote {
-                    text: Some(reply),
-                    reply_id: Some(note_id.clone()),
-                    ..Default::default()
-                })
-                .await
-            {
+            if let Err(e) = crate::util::reply_note(&task_ctx, &detail_msg, reply, None).await {
                 tracing::warn!(error = %e, "failed to reply ping details");
             }
         });
