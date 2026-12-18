@@ -1,14 +1,18 @@
 //! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
 
+pub mod birthday;
 pub mod core;
 pub mod dice;
 pub mod fortune;
+pub mod noting;
 pub mod ping;
 pub mod poll;
 pub mod server;
+pub mod sleep_report;
 pub mod time_signal;
 pub mod timer;
 pub mod util;
+pub mod valentine;
 pub mod vocabulary;
 pub mod welcome;
 
@@ -31,6 +35,10 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         ping::PingModule::new(),
         welcome::WelcomeModule::new(),
         server::ServerModule::new(),
+        birthday::BirthdayModule::new(),
+        valentine::ValentineModule::new(),
+        sleep_report::SleepReportModule::new(),
+        noting::NotingModule::new(),
         poll::PollModule::new(),
         time_signal::TimeSignalModule::new(),
     ]

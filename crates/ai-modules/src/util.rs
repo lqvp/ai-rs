@@ -94,6 +94,12 @@ pub fn zoned_parts() -> ZonedParts {
     }
 }
 
+/// TS 版 monthDayKey: `MM-DD` 形式 (誕生日比較用)。
+pub fn month_day_key() -> String {
+    let p = zoned_parts();
+    format!("{:02}-{:02}", p.month, p.day)
+}
+
 pub fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
