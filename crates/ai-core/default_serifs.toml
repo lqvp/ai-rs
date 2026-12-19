@@ -211,3 +211,12 @@ oteNormal = "くぅん... 私わんちゃんじゃないですよ...？"
 oteLove1 = "わん！"
 oteLove2 = "わんわん♪"
 shutdown = "私まだ眠くないですよ...？"
+
+[follow.success]
+follow = "✅ {user}をフォローしました"
+unfollow = "✅ {user}のフォロー解除しました"
+
+[follow.error]
+userNotFound = "⚠️ ユーザー {user} が見つかりません"
+apiFailed = "❌ {user}の{action}に失敗しました"
+permissionDenied = "どなたさまですか？"
