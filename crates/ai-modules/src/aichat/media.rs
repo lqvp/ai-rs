@@ -39,7 +39,6 @@ fn detect_image_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 struct ImageFileInfo {
-    declared_type: String,
     original_url: Option<String>,
     thumbnail_url: Option<String>,
 }
@@ -51,7 +50,6 @@ fn pick_image_file_info(file: &serde_json::Value) -> Option<ImageFileInfo> {
         return None;
     }
     Some(ImageFileInfo {
-        declared_type: declared,
         original_url: file
             .get("url")
             .and_then(|v| v.as_str())
