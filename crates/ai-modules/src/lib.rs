@@ -5,6 +5,7 @@ pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
+pub mod emoji;
 pub mod emoji_react;
 pub mod follow;
 pub mod fortune;
@@ -45,6 +46,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         core::CoreModule::new(),
         reaction_config::ReactionConfigModule::new(),
         check_custom_emojis::CheckCustomEmojisModule::new(),
+        emoji::EmojiModule::new(),
         emoji_react::EmojiReactModule::new(),
         guessing_game::GuessingGameModule::new(),
         kazutori::KazutoriModule::new(),
