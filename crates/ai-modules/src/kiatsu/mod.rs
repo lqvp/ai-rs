@@ -62,6 +62,9 @@ struct KiatsuData {
     posts_today: Option<i64>,
     #[serde(rename = "postsTodayKey", default)]
     posts_today_key: Option<String>,
+    /// 表示用地点名 (座標を漏らさない — wander/会話ツール向け)
+    #[serde(rename = "locationName", default)]
+    location_name: Option<String>,
     /// wander 等の跨モジュール参照用サマリー (TS getCurrentPressureSummary parity)
     #[serde(rename = "latestDelta3h", default)]
     latest_delta3h: Option<f64>,
@@ -74,6 +77,8 @@ struct KiatsuData {
 /// 跨モジュール参照用の気圧サマリー (aichat wander から読む)
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct KiatsuPressureSummary {
+    #[serde(rename = "locationName", default)]
+    pub location_name: Option<String>,
     #[serde(rename = "latestDelta3h", default)]
     pub latest_delta3h: Option<f64>,
     #[serde(rename = "observedAtLocal", default)]
@@ -552,7 +557,8 @@ async fn record_post(ctx: &ModuleContext, st: &mut KiatsuState) {
 
 async fn persist_state(ctx: &ModuleContext, st: &KiatsuState) {
     let data = KiatsuData {
-        spot: display_location_name(ctx),
+        spot: Some(spot_key(ctx)),
+        location_name: display_location_name(ctx),
         threshold_hpa: Some(alert_options(ctx).threshold_hpa),
         saved_at_ms: st.last_alert_evaluated_at_ms,
         alerting: Some(st.alert_state.alerting),

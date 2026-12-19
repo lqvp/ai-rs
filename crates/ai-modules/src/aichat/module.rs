@@ -27,6 +27,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+/// 設定済み masterUserId とローカルユーザーIDの厳密一致 (TS parity)。
+/// username フォールバックは高権限操作には使わない
+fn is_verified_master_user_id(config: &ai_config::Config, msg: &Message) -> bool {
+    let Some(configured) = config.bot.master_user_id.as_ref() else {
+        return false;
+    };
+    let configured = configured.trim();
+    !configured.is_empty() && msg.host.is_none() && msg.user_id == configured
+}
+
 /// config の aichat/llm セクションアクセス用ヘルパー (toml::Value 経由)
 fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::Value> {
     let parts: Vec<&str> = path.split('.').collect();
@@ -76,6 +86,9 @@ pub struct AichatState {
     pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
     pub safety_controller: Arc<AutonomySafetyController>,
     pub turn_controller: SessionTurnController,
+    /// misskey write 操作の確認待ち (TS pending-confirmations parity)
+    pub pending_confirmations:
+        std::sync::Arc<crate::misskey_actions::pending_confirmations::PendingConfirmations>,
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
     pub in_flight_notes: std::sync::Arc<InFlightNotes>,
@@ -1042,7 +1055,7 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
             return None;
         }
         Some(serde_json::json!({
-            "locationName": s.spot,
+            "locationName": s.location_name,
             "delta3h": s.latest_delta3h,
             "alerting": s.alerting.unwrap_or(false),
             "observedAtLocal": s.observed_at_local,
@@ -1775,7 +1788,14 @@ impl Module for AichatModule {
                 })
                 .unwrap_or_default();
 
+        let pending_confirmations = std::sync::Arc::new(
+            crate::misskey_actions::pending_confirmations::PendingConfirmations::new(),
+        );
         // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
+        let server_host = url::Url::parse(&ctx.runtime.config.server.host)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_else(|| ctx.runtime.config.server.host.clone());
         crate::capabilities::register_all_capabilities(
             ctx.runtime.clone(),
             ctx.runtime
@@ -1785,6 +1805,9 @@ impl Module for AichatModule {
                 .and_then(|w| w.get("place"))
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
                 .unwrap_or_else(|| "東京都".to_string()),
+            server_host,
+            ctx.runtime.self_user_id.clone().unwrap_or_default(),
+            pending_confirmations.clone(),
         )
         .await;
 
@@ -1832,7 +1855,7 @@ impl Module for AichatModule {
             },
             safety_controller: Arc::new(AutonomySafetyController::new()),
             turn_controller: SessionTurnController::new(),
-
+            pending_confirmations: pending_confirmations.clone(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
             session_locks: Arc::new(SessionLocks::new()),
             reply_markers: Arc::new(super::reaction_followup::UserReplyMarkers::new()),
@@ -3198,6 +3221,86 @@ impl AichatModule {
             && has_explicit_memory_reference
             && !has_third_party_context;
 
+        // 確認待ち Misskey 操作の消費 (TS handleConfirmedMisskeyAction parity) —
+        // 厳密 master の「実行」/「キャンセル」で保留操作を確定実行/破棄する
+        if is_verified_master_user_id(&ctx.runtime.config, msg) {
+            let pending_store = {
+                let guard = self.state.lock().await;
+                guard.as_ref().map(|st| st.pending_confirmations.clone())
+            };
+            if let Some(store) = pending_store {
+                let normalized = crate::util::extracted_text(msg.text.as_deref().unwrap_or(""));
+                let trimmed = normalized.trim();
+                if trimmed
+                    == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
+                    || trimmed
+                        == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
+                {
+                    let decision = store
+                        .consume(&msg.user_id, trimmed, msg.reply_id.as_deref(), !msg.is_chat)
+                        .await;
+                    if let Some((confirmed, pending)) = decision {
+                        if !confirmed {
+                            let _ = crate::util::reply_note(
+                                ctx,
+                                msg,
+                                "確認待ちだったMisskey操作をキャンセルしました。".to_string(),
+                                None,
+                            )
+                            .await;
+                            return Ok(MentionResult::handled_with_reaction(
+                                super::constants::FALLBACK_REACTION,
+                            ));
+                        }
+                        // 確定実行 — isConfirmedWriteAction で直接実行させる
+                        let base_ctx = ai_core::capability::CapabilityExecutionContext {
+                            is_master: true,
+                            is_verified_master_user_id: true,
+                            has_third_party_context,
+                            is_confirmed_write_action: true,
+                            user_id: msg.user_id.clone(),
+                            friend_name: None,
+                            is_chat: msg.is_chat,
+                            msg_id: msg.id.clone(),
+                            visibility: msg.visibility.clone(),
+                            visible_user_ids: msg.visible_user_ids.clone(),
+                        };
+                        let max_actions = pending.items.len().max(2);
+                        let runtime = ai_core::capability::CapabilityRuntime::new(
+                            ctx.runtime.capabilities.clone(),
+                            base_ctx,
+                            Some(max_actions),
+                            None,
+                        );
+                        let mut summaries: Vec<String> = Vec::new();
+                        for item in &pending.items {
+                            let args_str = serde_json::to_string(&item.args).unwrap_or_default();
+                            let result = runtime.execute(&item.capability_name, &args_str).await;
+                            // 結果JSON から summary を取り出す。parse 失敗時は生テキスト
+                            let summary = serde_json::from_str::<serde_json::Value>(&result)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("summary")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or(result);
+                            summaries.push(summary);
+                        }
+                        let body = format!(
+                            "「{}」を受け付けたため、確認済みのMisskey操作を実行しました。\n{}",
+                            crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT,
+                            summaries.join("\n")
+                        );
+                        let _ = crate::util::reply_note(ctx, msg, body, None).await;
+                        return Ok(MentionResult::handled_with_reaction(
+                            super::constants::FALLBACK_REACTION,
+                        ));
+                    }
+                }
+            }
+        }
+
         // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
         // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
         let capability_state = {
@@ -3208,7 +3311,10 @@ impl AichatModule {
                 {
                     let base_ctx = ai_core::capability::CapabilityExecutionContext {
                         is_master,
-                        is_verified_master_user_id: is_master,
+                        is_verified_master_user_id: is_verified_master_user_id(
+                            &ctx.runtime.config,
+                            msg,
+                        ),
                         has_third_party_context,
                         is_confirmed_write_action: false,
                         user_id: msg.user_id.clone(),
@@ -3224,7 +3330,8 @@ impl AichatModule {
                             .unwrap_or(2) as usize;
                     // 第三者文脈+非検証master では read-only capability のみ公開
                     // (TS openai.ts:403-406 parity — write系は確認フロー経由のみ)
-                    let allowed_risks = if has_third_party_context && !is_master {
+                    let verified_master = is_verified_master_user_id(&ctx.runtime.config, msg);
+                    let allowed_risks = if has_third_party_context && !verified_master {
                         Some(vec![ai_core::capability::CapabilityRisk::Read])
                     } else {
                         None
@@ -3733,7 +3840,14 @@ impl AichatModule {
             }
         }
         if !suffix_parts.is_empty() {
-            outgoing_text = format!("{}\n{}", outgoing_text, suffix_parts.join("\n"));
+            let suffix = suffix_parts.join("\n");
+            // 投稿上限 (3000字) を出典追記で超えないよう本文側を切り詰める
+            const NOTE_TEXT_CAP: usize = 3000;
+            let budget = NOTE_TEXT_CAP.saturating_sub(suffix.chars().count() + 1);
+            if outgoing_text.chars().count() > budget {
+                outgoing_text = outgoing_text.chars().take(budget).collect();
+            }
+            outgoing_text = format!("{}\n{}", outgoing_text, suffix);
         }
 
         // 返信投稿

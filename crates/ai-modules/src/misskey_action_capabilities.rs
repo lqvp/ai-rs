@@ -3,7 +3,7 @@
 //! 第三者コンテキスト時は確認フロー (needs_confirmation) 経由のみ実行できる。
 
 use ai_core::capability::{
-    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityStatus, CapabilityRisk,
+    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk, CapabilityStatus,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -39,7 +39,8 @@ fn optional_note_id(args: &serde_json::Value, key: &str, server_host: &str) -> O
             }
             let path = url.path().trim_end_matches('/');
             if let Some(id) = path.strip_prefix("/notes/") {
-                if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric())
+                {
                     return Some(id.to_string());
                 }
             }
@@ -50,7 +51,10 @@ fn optional_note_id(args: &serde_json::Value, key: &str, server_host: &str) -> O
 
 enum UserTarget {
     Id(String),
-    Acct { username: String, host: Option<String> },
+    Acct {
+        username: String,
+        host: Option<String>,
+    },
 }
 
 /// ユーザー指定の正規化 (TS normalizeUserTarget parity)
@@ -82,14 +86,18 @@ fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String>
     }
     if username.is_empty()
         || username.len() > 64
-        || !username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Err("username が不正です。".to_string());
     }
     if let Some(h) = &host {
         if h.is_empty()
             || h.len() > 253
-            || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
         {
             return Err("host が不正です。".to_string());
         }
@@ -100,7 +108,9 @@ fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String>
 fn target_dedupe_key(args: &serde_json::Value) -> serde_json::Value {
     match normalize_user_target(args) {
         Ok(UserTarget::Id(id)) => json!({"kind": "id", "userId": id}),
-        Ok(UserTarget::Acct { username, host }) => json!({"kind": "acct", "username": username, "host": host}),
+        Ok(UserTarget::Acct { username, host }) => {
+            json!({"kind": "acct", "username": username, "host": host})
+        }
         Err(_) => args.clone(),
     }
 }
@@ -307,10 +317,26 @@ impl FollowUserCapability {
             Ok(u) => u,
             Err(e) => return Ok(error_result(e)),
         };
-        let user_id = user.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        let endpoint = if self.follow { "following/create" } else { "following/delete" };
-        let action = if self.follow { "フォロー" } else { "フォロー解除" };
-        match self.deps.api_post(endpoint, &json!({"userId": user_id})).await {
+        let user_id = user
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let endpoint = if self.follow {
+            "following/create"
+        } else {
+            "following/delete"
+        };
+        let action = if self.follow {
+            "フォロー"
+        } else {
+            "フォロー解除"
+        };
+        match self
+            .deps
+            .api_post(endpoint, &json!({"userId": user_id}))
+            .await
+        {
             Ok(_) => {
                 let mut r = CapabilityResult::ok(format!(
                     "{}を{}しました。",
@@ -333,7 +359,11 @@ impl FollowUserCapability {
 #[async_trait]
 impl Capability for FollowUserCapability {
     fn name(&self) -> &'static str {
-        if self.follow { "misskey_follow_user" } else { "misskey_unfollow_user" }
+        if self.follow {
+            "misskey_follow_user"
+        } else {
+            "misskey_unfollow_user"
+        }
     }
     fn module_name(&self) -> &'static str {
         "misskey-actions"
@@ -356,7 +386,10 @@ impl Capability for FollowUserCapability {
     }
     fn examples(&self) -> Vec<String> {
         if self.follow {
-            vec!["@_kokt@simkey.net をフォローして".to_string(), "このユーザーをフォローして".to_string()]
+            vec![
+                "@_kokt@simkey.net をフォローして".to_string(),
+                "このユーザーをフォローして".to_string(),
+            ]
         } else {
             vec!["@_kokt@simkey.net のフォローを解除して".to_string()]
         }
@@ -430,7 +463,10 @@ impl CreateNoteCapability {
                 "renoteId が不正です。ノートIDまたは /notes/... URLを指定してください。",
             ));
         }
-        let local_only = args.get("localOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+        let local_only = args
+            .get("localOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let mut params = json!({"text": text});
         if let Some(v) = &visibility {
@@ -497,9 +533,17 @@ impl DeleteNoteCapability {
             return Ok(error_result("noteId を指定してください。"));
         };
         // 所有確認 (TS ensureOwnedNote parity)
-        let note = match self.deps.api_post("notes/show", &json!({"noteId": note_id})).await {
+        let note = match self
+            .deps
+            .api_post("notes/show", &json!({"noteId": note_id}))
+            .await
+        {
             Ok(n) => n,
-            Err(e) => return Ok(error_result(format!("ノート {note_id} の取得に失敗しました: {e}"))),
+            Err(e) => {
+                return Ok(error_result(format!(
+                    "ノート {note_id} の取得に失敗しました: {e}"
+                )))
+            }
         };
         if note.get("id").and_then(|v| v.as_str()).is_none() {
             return Ok(error_result(format!("ノート {note_id} が見つかりません。")));
@@ -508,13 +552,19 @@ impl DeleteNoteCapability {
         if owner != self.deps.bot_user_id {
             return Ok(error_result("bot自身が作成したノートだけを削除できます。"));
         }
-        match self.deps.api_post("notes/delete", &json!({"noteId": note_id})).await {
+        match self
+            .deps
+            .api_post("notes/delete", &json!({"noteId": note_id}))
+            .await
+        {
             Ok(_) => {
                 let mut r = CapabilityResult::ok(format!("ノート {note_id} を削除しました。"));
                 r.data = Some(json!({"noteId": note_id}));
                 Ok(r)
             }
-            Err(e) => Ok(error_result(format!("ノート {note_id} の削除に失敗しました: {e}"))),
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} の削除に失敗しました: {e}"
+            ))),
         }
     }
 }
@@ -540,7 +590,11 @@ impl RenoteCapability {
         let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
             return Ok(error_result("noteId を指定してください。"));
         };
-        match self.deps.api_post("notes/create", &json!({"renoteId": note_id})).await {
+        match self
+            .deps
+            .api_post("notes/create", &json!({"renoteId": note_id}))
+            .await
+        {
             Ok(res) => {
                 let created_id = res
                     .get("createdNote")
@@ -555,7 +609,9 @@ impl RenoteCapability {
                 }
                 Ok(r)
             }
-            Err(e) => Ok(error_result(format!("ノート {note_id} のリノートに失敗しました: {e}"))),
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} のリノートに失敗しました: {e}"
+            ))),
         }
     }
 }
@@ -579,9 +635,14 @@ impl UnrenoteCapability {
         let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
             return Ok(error_result("noteId を指定してください。"));
         };
-        match self.deps.api_post("notes/unrenote", &json!({"noteId": note_id})).await {
+        match self
+            .deps
+            .api_post("notes/unrenote", &json!({"noteId": note_id}))
+            .await
+        {
             Ok(_) => {
-                let mut r = CapabilityResult::ok(format!("ノート {note_id} のリノートを取り消しました。"));
+                let mut r =
+                    CapabilityResult::ok(format!("ノート {note_id} のリノートを取り消しました。"));
                 r.data = Some(json!({"noteId": note_id}));
                 Ok(r)
             }
@@ -625,7 +686,10 @@ impl ReactCapability {
         };
         match self
             .deps
-            .api_post("notes/reactions/create", &json!({"noteId": note_id, "reaction": reaction}))
+            .api_post(
+                "notes/reactions/create",
+                &json!({"noteId": note_id, "reaction": reaction}),
+            )
             .await
         {
             Ok(_) => {

@@ -371,7 +371,10 @@ impl Capability for KiatsuCapability {
                 "最新の気圧データを取得できませんでした。",
             ));
         }
-        let loc = s.spot.clone().unwrap_or_else(|| "設定地点".to_string());
+        let loc = s
+            .location_name
+            .clone()
+            .unwrap_or_else(|| "設定地点".to_string());
         let delta_text = format!("{}{:.1}hPa", if delta >= 0.0 { "+" } else { "" }, delta);
         let alert_text = if s.alerting.unwrap_or(false) {
             "低気圧注意・急降下中"
@@ -386,7 +389,7 @@ impl Capability for KiatsuCapability {
             "{loc}の直近3時間気圧変化は {delta_text}（{alert_text}、観測: {observed}）です。"
         ));
         r.data = Some(serde_json::json!({
-            "locationName": s.spot,
+            "locationName": s.location_name,
             "delta3h": delta,
             "alerting": s.alerting.unwrap_or(false),
             "observedAtLocal": s.observed_at_local,
@@ -401,6 +404,11 @@ impl Capability for KiatsuCapability {
 pub async fn register_all_capabilities(
     runtime: std::sync::Arc<ai_core::context::Runtime>,
     default_weather_place: String,
+    server_host: String,
+    bot_user_id: String,
+    pending_confirmations: std::sync::Arc<
+        crate::misskey_actions::pending_confirmations::PendingConfirmations,
+    >,
 ) {
     use std::sync::Arc;
     let registry = &runtime.capabilities;
@@ -420,5 +428,44 @@ pub async fn register_all_capabilities(
         .register(Arc::new(WeatherCapability {
             default_place: default_weather_place,
         }))
+        .await;
+
+    // misskey-actions write capability 群 (TS misskey-actions/index.ts parity)
+    use crate::misskey_action_capabilities as mac;
+    let deps = mac::MisskeyActionDeps {
+        api: runtime.api.clone(),
+        server_host: server_host.clone(),
+        pending: pending_confirmations,
+        bot_user_id,
+    };
+    registry
+        .register(Arc::new(mac::FollowUserCapability {
+            deps: deps.clone(),
+            follow: true,
+        }))
+        .await;
+    registry
+        .register(Arc::new(mac::FollowUserCapability {
+            deps: deps.clone(),
+            follow: false,
+        }))
+        .await;
+    registry
+        .register(Arc::new(mac::CreateNoteCapability { deps: deps.clone() }))
+        .await;
+    registry
+        .register(Arc::new(mac::DeleteNoteCapability { deps: deps.clone() }))
+        .await;
+    registry
+        .register(Arc::new(mac::RenoteCapability { deps: deps.clone() }))
+        .await;
+    registry
+        .register(Arc::new(mac::UnrenoteCapability { deps: deps.clone() }))
+        .await;
+    registry
+        .register(Arc::new(mac::ReactCapability { deps: deps.clone() }))
+        .await;
+    registry
+        .register(Arc::new(mac::UnreactCapability { deps }))
         .await;
 }
