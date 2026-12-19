@@ -1579,11 +1579,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                         if let Some(st) = guard.as_ref() {
                             if let Some(store) = &st.memory_store {
                                 let now = chrono::Utc::now().timestamp_millis();
-                                let post_visibility =
-                                    cfg_path(&ctx.runtime.config, "posting.defaultVisibility")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("public")
-                                        .to_string();
+                                // 実際に投稿されたノートの visibility を使う —
+                                // followers 限定等なら公開記憶に残さない
+                                let post_visibility = result
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|n| n.visibility.clone())
+                                    .unwrap_or_else(|| "private".to_string());
                                 if let Some(entry) =
                                     super::memory::observation::create_bot_action_observation(
                                         "wander_post",
@@ -2356,6 +2358,86 @@ impl Module for AichatModule {
         if self.with_state(|_| ()).await.is_none() {
             return Ok(ContextResult::Pass);
         }
+        // memory/engagement コマンド (TS contextHook parity —
+        // 返信継続でも記憶コマンドと応答停止/再開を処理する)
+        {
+            let cmd_text = msg.text.clone().unwrap_or_default();
+            let normalized = normalized_command_text(&crate::util::extracted_text(&cmd_text));
+            if is_opt_out_command(&normalized) || is_opt_in_command(&normalized) {
+                let opted_out = is_opt_out_command(&normalized);
+                {
+                    let guard = self.state.lock().await;
+                    if let Some(state) = guard.as_ref() {
+                        let user_ref = super::affinity_store::AffinityUserRef {
+                            id: Some(msg.user_id.clone()),
+                            username: msg.username.clone(),
+                            host: msg.host.clone(),
+                            is_bot: false,
+                        };
+                        state
+                            .affinity_store
+                            .set_opted_out(&user_ref, opted_out, None)
+                            .await;
+                    }
+                }
+                let _ = crate::util::reply_note(
+                    ctx,
+                    msg,
+                    if opted_out {
+                        "藍チャットからの応答を停止しました。再開する場合は「aichat再開」と送ってください。".to_string()
+                    } else {
+                        "藍チャットからの応答を再開しました。".to_string()
+                    },
+                    None,
+                )
+                .await;
+                return Ok(ContextResult::handled());
+            }
+            let memory_components = {
+                let guard = self.state.lock().await;
+                guard.as_ref().and_then(|st| {
+                    st.memory_store
+                        .clone()
+                        .map(|ms| (ms, st.affinity_store.clone()))
+                })
+            };
+            if let Some((memory_store, affinity_store)) = memory_components {
+                if let Some(command) =
+                    super::memory::memory_commands::detect_memory_command(&normalized)
+                {
+                    let action = super::memory::memory_commands::handle_memory_command(
+                        &memory_store,
+                        &msg.user_id,
+                        &command,
+                    )
+                    .await;
+                    use super::memory::memory_commands::MemoryCommandAction;
+                    let reply_text = match action {
+                        MemoryCommandAction::Reply(text) => Some(text),
+                        MemoryCommandAction::ResumeAndReply(text) => Some(text),
+                        MemoryCommandAction::ForgetAndReply => {
+                            let archived = memory_store.archive_user_entries(&msg.user_id).await;
+                            memory_store.set_memory_opt_out(&msg.user_id, true).await;
+                            let user_ref = super::affinity_store::AffinityUserRef {
+                                id: Some(msg.user_id.clone()),
+                                username: msg.username.clone(),
+                                host: msg.host.clone(),
+                                is_bot: false,
+                            };
+                            affinity_store.clear_notes(&user_ref).await;
+                            Some(super::memory::memory_commands::forget_confirm_reply(
+                                archived,
+                            ))
+                        }
+                    };
+                    if let Some(text) = reply_text {
+                        let _ = crate::util::reply_note(ctx, msg, text, None).await;
+                        return Ok(ContextResult::handled());
+                    }
+                }
+            }
+        }
+
         // ユーザー返信マーカー (TS parity — 追いリプ抑制用)
         if !msg.is_chat {
             if let Some(reply_id) = &msg.reply_id {
