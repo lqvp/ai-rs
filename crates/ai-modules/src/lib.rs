@@ -15,6 +15,7 @@ pub mod info;
 pub mod kazutori;
 pub mod keyword;
 pub mod maze;
+pub mod misskey_actions;
 pub mod noting;
 pub mod ping;
 pub mod poll;
@@ -46,6 +47,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     vec![
         core::CoreModule::new(),
         aichat::module::AichatModule::new(),
+        misskey_actions::MisskeyActionsModule::new(),
         reminder::ReminderModule::new(),
         reaction_config::ReactionConfigModule::new(),
         talk::TalkModule::new(),
