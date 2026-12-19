@@ -2386,6 +2386,29 @@ impl AichatModule {
         } else {
             false
         };
+        // 生成中ターンの中断 (TS tryAbortGenerating parity) —
+        // 新着発言で生成中なら中断してマージ再生成へ進む
+        let turn_key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
+        let abort_gate_window = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0);
+        let abort_gate_enabled = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+            && abort_gate_window > 0;
+        if interrupted_by_active_turn && abort_gate_enabled {
+            let max_abort_retries =
+                cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.maxAbortRetries")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(3) as u32;
+            if self.turn_controller.get_phase(&turn_key).await
+                == super::turn_controller::TurnPhase::Generating
+            {
+                self.turn_controller
+                    .try_abort_generating(&turn_key, max_abort_retries)
+                    .await;
+            }
+        }
         let lock_arc = if let Some((locks, key)) = session_lock {
             Some(locks.get_lock(&key).await)
         } else {
@@ -3020,7 +3043,9 @@ impl AichatModule {
                 Box::new(closure_inner)
             });
 
-        let result = gen_text_by_openai_detailed(
+        // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
+        let cancel_token = self.turn_controller.begin_generation(&turn_key).await;
+        let gen_future = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
             &files,
@@ -3036,8 +3061,28 @@ impl AichatModule {
                 None
             },
             &private_memory_sink,
-        )
-        .await;
+        );
+        let gen_result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => None,
+            r = gen_future => Some(r),
+        };
+        let Some(result) = gen_result else {
+            // 中断された (TS TurnSupersededError parity) —
+            // ユーザー入力は既に履歴へ記録済みなので、後続ターンが
+            // それを踏まえて再生成する。投稿せず静かに終了する
+            self.turn_controller
+                .finish_generation(&turn_key, false)
+                .await;
+            let call = super::step2_audit::build_presence_api_call(ctx.runtime.api.clone());
+            presence_signaler
+                .clear_presence_reaction(&msg.id, &call)
+                .await;
+            return Ok(MentionResult::handled());
+        };
+        self.turn_controller
+            .finish_generation(&turn_key, true)
+            .await;
 
         if result.error {
             let call = super::step2_audit::build_presence_api_call(ctx.runtime.api.clone());
