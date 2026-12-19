@@ -3,6 +3,8 @@
 //! 長期記憶・自律行動 (wander/auto-note)・会話パイプライン。
 
 pub mod affinity_store;
+pub mod auto_note;
+pub mod autonomous_bus;
 pub mod constants;
 pub mod conversation_horizon;
 pub mod emoji_catalog;
@@ -10,6 +12,7 @@ pub mod engagement;
 pub mod guardrails;
 pub mod history_repository;
 pub mod interaction_auditor;
+pub mod keyword_composition;
 pub mod json_file_store;
 pub mod llm_usage_guard;
 pub mod mcp_tools;
