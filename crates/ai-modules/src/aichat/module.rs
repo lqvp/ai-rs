@@ -1050,7 +1050,8 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         .flatten();
     let kiatsu_context = kiatsu_summary.and_then(|s| {
         let observed_ms = s.observed_at_ms?;
-        let fresh = chrono::Utc::now().timestamp_millis() - observed_ms < 6 * 3_600_000;
+        let diff = chrono::Utc::now().timestamp_millis() - observed_ms;
+        let fresh = (0..6 * 3_600_000).contains(&diff);
         if !fresh || s.latest_delta3h.is_none() {
             return None;
         }

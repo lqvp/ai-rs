@@ -364,7 +364,11 @@ impl Capability for KiatsuCapability {
         // 鮮度チェック (TS isSnapshotFresh parity — 6時間以内)
         let fresh = s
             .observed_at_ms
-            .map(|ms| chrono::Utc::now().timestamp_millis() - ms < 6 * 3_600_000)
+            .map(|ms| {
+                let diff = chrono::Utc::now().timestamp_millis() - ms;
+                // 未来日時は負値になり常に fresh 扱いになるため両側を検査する
+                (0..6 * 3_600_000).contains(&diff)
+            })
             .unwrap_or(false);
         if !fresh {
             return Ok(CapabilityResult::error(
