@@ -62,6 +62,7 @@ pub struct AichatState {
     pub playbook_loader: PlaybookLoader,
     pub emoji_catalog: EmojiCatalog,
     pub wander_store: WanderStore,
+    pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
     pub safety_controller: AutonomySafetyController,
     pub turn_controller: SessionTurnController,
     pub presence_signaler: Arc<PresenceSignaler>,
@@ -173,6 +174,18 @@ impl Module for AichatModule {
                 nsfw_categories,
             ),
             wander_store: WanderStore::new(PathBuf::from(&memory_dir).join("aichat-wander.json")),
+            memory_store: {
+                let memory_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if memory_enabled {
+                    Some(super::memory::memory_store::AichatMemoryStore::new(
+                        PathBuf::from(&memory_dir).join("aichat-memory.json"),
+                    ))
+                } else {
+                    None
+                }
+            },
             safety_controller: AutonomySafetyController::new(),
             turn_controller: SessionTurnController::new(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
@@ -443,6 +456,61 @@ impl AichatModule {
         let is_master = msg.host.is_none() && msg.username == master_name;
         let is_direct_mention = exist.from_mention && exist.is_fallback_mention != Some(true);
 
+        // affinity/memory コンテキストの構築 (TS ChatHandler parity)
+        let raw_text = msg.text.clone().unwrap_or_default();
+        let query_hint: String = raw_text.chars().take(200).collect();
+        let (affinity_context, memory_context) = {
+            let guard = self.state.lock().await;
+            let mut affinity_text = String::new();
+            let mut memory_text = String::new();
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                let entry = state
+                    .affinity_store
+                    .get_entry(&user_ref, is_master, None)
+                    .await;
+                let ignore_threshold =
+                    cfg_path(&ctx.runtime.config, "aichat.affinity.ignoreThreshold")
+                        .and_then(|v| v.as_integer())
+                        .unwrap_or(-30);
+                affinity_text = super::affinity_store::format_affinity_prompt_context(
+                    &entry,
+                    is_master,
+                    ignore_threshold,
+                );
+                if let Some(store) = &state.memory_store {
+                    memory_text = super::memory::memory_context::build_memory_prompt_context(
+                        store,
+                        &super::memory::memory_context::BuildMemoryContextOptions {
+                            user_id: msg.user_id.clone(),
+                            query_text: query_hint.clone(),
+                            max_user_entries: cfg_path(
+                                &ctx.runtime.config,
+                                "aichat.memory.maxInjectedUserEntries",
+                            )
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(4) as usize,
+                            max_observations: cfg_path(
+                                &ctx.runtime.config,
+                                "aichat.memory.maxInjectedObservations",
+                            )
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(2) as usize,
+                            include_private: msg.is_chat,
+                            now: now_ms,
+                        },
+                    )
+                    .await;
+                }
+            }
+            (affinity_text, memory_text)
+        };
+
         let prep = prepare_chat_turn(
             &mut exist,
             None,
@@ -457,8 +525,8 @@ impl AichatModule {
             enable_horizon_guidance,
             None,
             &playbook_text,
-            "",
-            "",
+            &affinity_context,
+            &memory_context,
             &llm_cfg,
             &api_key,
             "",
