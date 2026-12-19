@@ -167,15 +167,9 @@ pub fn extracted_text(text: &str) -> String {
 /// TS 版 `capabilities/mode.ts` の isOrchestratorEnabled 相当。
 ///
 /// **Phase 7 (aichat 移植) までは常に false を返す**: aichat モジュールが
-/// 存在しない状態で orchestrator 有効な設定を読み込むと、メンションが
-/// どのモジュールにも処理されなくなるため (Devin Review 指摘)。
-/// aichat 移植時に `is_orchestrator_enabled_inner` を呼ぶ形に戻す。
-pub fn is_orchestrator_enabled(_config: &ai_config::Config) -> bool {
-    false
-}
-
-#[allow(dead_code)]
-fn is_orchestrator_enabled_inner(config: &ai_config::Config) -> bool {
+/// TS capabilities/mode.ts parity — orchestrator.enabled + aichat有効 +
+/// OpenAI互換プロバイダ設定の3条件。
+pub fn is_orchestrator_enabled(config: &ai_config::Config) -> bool {
     let Some(aichat) = &config.aichat else {
         return false;
     };

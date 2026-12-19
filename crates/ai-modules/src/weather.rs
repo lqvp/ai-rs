@@ -685,13 +685,33 @@ impl Module for WeatherModule {
         let Some(text) = &msg.text else {
             return Ok(MentionResult::Pass);
         };
-        // TS parity の非 canonical パターン (orchestrator 未実装のため
-        // 常にこちらを使う): 天気予報|天気|てんき + optional 日付 + optional 地名
-        let re = regex::Regex::new(
+        // オーケストレーターゲート (TS parity) — full mode では mention 応答しない。
+        // orchestrator 有効時は anchored canonical パターンのみ受理する
+        let canonical_re = regex::Regex::new(
+            r"^(?:天気予報|天気|てんき)(?:[\s　]+(今日|明日|明後日|あした|あさって))?(?:[\s　]+([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}a-zA-Z0-9]+))?$",
+        )
+        .unwrap();
+        let extracted = crate::util::extracted_text(text);
+        let canonical_caps = canonical_re.captures(extracted.trim());
+        if !crate::util::passes_orchestrator_gate(
+            &ctx.runtime.config,
+            &extracted,
+            canonical_caps.is_some(),
+        ) {
+            return Ok(MentionResult::Pass);
+        }
+        let loose_re = regex::Regex::new(
             r"(?:天気予報|天気|てんき)[\s　]*(今日|明日|明後日|あした|あさって)?[\s　]*([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}a-zA-Z0-9]+)?",
         )
         .unwrap();
-        let Some(caps) = re.captures(text) else {
+        // orchestrator 有効時は canonical、無効時は loose (TS parity)
+        let use_canonical = crate::util::is_orchestrator_enabled(&ctx.runtime.config);
+        let caps = if use_canonical {
+            canonical_caps
+        } else {
+            loose_re.captures(text)
+        };
+        let Some(caps) = caps else {
             return Ok(MentionResult::Pass);
         };
 
