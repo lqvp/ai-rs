@@ -283,11 +283,34 @@ impl WebToolContext {
                 .map(|s| s.to_string())
                 .collect()
         } else if split_numbered_entries {
-            // 番号付きエントリ境界で分割 (TS parity)
-            let re =
-                regex::Regex::new(r"\n\n(?=(?:\[\d+\] |Interesting finds:|Interesting news:))")
-                    .unwrap();
-            re.split(content).map(|s| s.to_string()).collect()
+            // 番号付きエントリ境界で分割 (TS parity — \n\n(?=boundary) と同等)。
+            // Rust regex は lookahead 非対応のため、空行区切りチャンクの先頭が
+            // 境界パターンに合致する場所で新パートを開始する
+            let boundary = regex::Regex::new(r"^(?:\[\d+\] |Interesting finds:|Interesting news:)").unwrap();
+            let chunks: Vec<&str> = content.split("\n\n").collect();
+            let mut parts: Vec<String> = Vec::new();
+            let mut current = String::new();
+            for chunk in &chunks {
+                if boundary.is_match(chunk) && !current.is_empty() {
+                    parts.push(current.clone());
+                    current = String::new();
+                }
+                if !current.is_empty() {
+                    current.push_str("\n\n");
+                }
+                current.push_str(chunk);
+            }
+            if !current.is_empty() {
+                parts.push(current);
+            }
+            if parts.is_empty() {
+                vec![content.to_string()]
+            } else {
+                parts
+            }
+        } else {
+                parts
+            }
         } else {
             vec![content.to_string()]
         };
