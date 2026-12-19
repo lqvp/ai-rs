@@ -20,7 +20,11 @@ fn scheduled_time_for_day_start(day_start: i64, random: f64) -> i64 {
 }
 
 /// 作文プロンプトの構築 (TS buildKeywordCompositionPrompt parity)
-pub fn build_keyword_composition_prompt(template: &str, keywords: &[String], ai_name: &str) -> String {
+pub fn build_keyword_composition_prompt(
+    template: &str,
+    keywords: &[String],
+    ai_name: &str,
+) -> String {
     template
         .replace("{{aiName}}", ai_name)
         .replace(
@@ -70,10 +74,7 @@ pub fn evaluate_composition_timing(
     let next_scheduled = scheduled_time_for_day_start(today_start + DAY_MS, random);
     let since_ms = last_composition_at.unwrap_or(now_ms - DAY_MS);
     (
-        CompositionDecision::Post {
-            since_ms,
-            now_ms,
-        },
+        CompositionDecision::Post { since_ms, now_ms },
         Some(next_scheduled),
     )
 }

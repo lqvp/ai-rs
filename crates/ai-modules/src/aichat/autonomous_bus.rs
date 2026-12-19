@@ -56,12 +56,20 @@ pub struct EventFollowUpStore {
 impl EventFollowUpStore {
     pub fn new(file_path: PathBuf) -> Self {
         Self {
-            store: Arc::new(JsonFileStore::new(file_path, create_default_state, normalize_state, false)),
+            store: Arc::new(JsonFileStore::new(
+                file_path,
+                create_default_state,
+                normalize_state,
+                false,
+            )),
         }
     }
 
     pub async fn load(&self) -> EventFollowUpState {
-        self.store.load().await.unwrap_or_else(|_| create_default_state())
+        self.store
+            .load()
+            .await
+            .unwrap_or_else(|_| create_default_state())
     }
 
     /// 消化記録 (TS markConsumed parity)
@@ -134,9 +142,18 @@ pub fn is_eligible_event_memory(
 }
 
 /// ユーザー/日次のフォロー制限チェック (TS parity)
-pub fn can_follow_up_user(state: &EventFollowUpState, user_id: &str, now_ms: i64, config: &EventFollowUpConfig) -> bool {
+pub fn can_follow_up_user(
+    state: &EventFollowUpState,
+    user_id: &str,
+    now_ms: i64,
+    config: &EventFollowUpConfig,
+) -> bool {
     let today = today_key();
-    let daily_count = if state.day == today { state.daily_count } else { 0 };
+    let daily_count = if state.day == today {
+        state.daily_count
+    } else {
+        0
+    };
     if daily_count >= config.max_per_day {
         return false;
     }
