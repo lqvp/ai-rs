@@ -293,6 +293,7 @@ pub async fn gen_text_by_openai_detailed(
     provider: &OpenaiProviderContext<'_>,
     memory_executor: Option<&ToolExecutor>,
     misskey_executor: Option<&ToolExecutor>,
+    private_memory_sink: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 ) -> ProviderDetailedResponse {
     let settings = resolve_openai_settings(ctx);
     let _ = &settings;
@@ -394,12 +395,16 @@ pub async fn gen_text_by_openai_detailed(
         soft_max_rounds
     };
 
-    let private_memory_contents: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> =
-        std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let private_memory_contents = std::sync::Arc::clone(private_memory_sink);
 
     let build_success_response = |text: String| -> ProviderDetailedResponse {
         // TS parity — 非チャット公開返信での private memory 漏えい検査
-        let contents = private_memory_contents.blocking_lock().clone();
+        // async コンテキスト内での blocking_lock は panic するため try_lock。
+        // 取得できない場合は空として扱う (executor 側の書き込みは await 完了後なので競合しない)
+        let contents = private_memory_contents
+            .try_lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let stripped = strip_thinking_tags(&text);
         let leaks = !provider.is_chat && contains_private_memory_leak(&stripped, &contents);
         success_response(if leaks {

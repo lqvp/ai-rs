@@ -126,6 +126,59 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         return;
     }
 
+    // ガードレール設定 (TS wander.ts parity — kill switch / dry_run / budgets / circuit breaker)
+    let guardrail_config = super::guardrails::provenance_gate::AutonomyGuardrailConfig {
+        dry_run: cfg_path(&ctx.runtime.config, "aichat.guardrails.dryRun")
+            .and_then(|v| v.as_bool()),
+        features: cfg_path(&ctx.runtime.config, "aichat.guardrails.features")
+            .and_then(|v| v.as_table())
+            .map(|t| {
+                t.iter()
+                    .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+                    .collect()
+            }),
+        max_autonomous_actions_per_hour: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.maxAutonomousActionsPerHour",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        max_autonomous_actions_per_day: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.maxAutonomousActionsPerDay",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        max_autonomous_per_user_per_day: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.maxAutonomousPerUserPerDay",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        circuit_breaker_trip_count: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.circuitBreakerTripCount",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        circuit_breaker_cooldown_minutes: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.circuitBreakerCooldownMinutes",
+        )
+        .and_then(|v| v.as_integer()),
+    };
+
+    // サーキットブレーカー作動中はスキップ (TS parity)
+    {
+        let guard = state_ref.lock().await;
+        if let Some(state) = guard.as_ref() {
+            if state.safety_controller.is_circuit_open(now_ms) {
+                tracing::info!("TL巡回: サーキットブレーカー作動中のためスキップします");
+                return;
+            }
+        }
+    }
+
     // タイムライン取得 (TS parity — timeline種別に応じたエンドポイント)
     let timeline_kind = cfg_path(&ctx.runtime.config, "aichat.wander.timeline")
         .and_then(|v| v.as_str())
@@ -451,11 +504,46 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     let mut recent_items: Vec<super::wander_store::WanderRecentItem> = Vec::new();
     let now_iso = chrono::Utc::now().to_rfc3339();
 
+    let reactions_feature_enabled = {
+        let guard = state_ref.lock().await;
+        guard
+            .as_ref()
+            .map(|st| {
+                st.safety_controller
+                    .is_feature_enabled("wanderReaction", &guardrail_config)
+            })
+            .unwrap_or(true)
+    };
+
     for (index, emoji) in decision.reactions.iter().take(max_reactions) {
+        if !reactions_feature_enabled {
+            break;
+        }
         let Some(candidate) = prepared.get(*index) else {
             continue;
         };
         if !candidate.can_react {
+            continue;
+        }
+        // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
+        let reaction_allowed = {
+            let guard = state_ref.lock().await;
+            guard
+                .as_ref()
+                .map(|st| {
+                    matches!(
+                        st.safety_controller.check_autonomous_action(
+                            "wanderReaction",
+                            Some(&candidate.user_id),
+                            true,
+                            &guardrail_config,
+                        ),
+                        super::guardrails::provenance_gate::AutonomyActionDecision::Allowed { .. }
+                    )
+                })
+                .unwrap_or(true)
+        };
+        if !reaction_allowed {
             continue;
         }
         let result = ctx
@@ -479,27 +567,88 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         }
     }
 
+    let reply_feature_enabled = {
+        let guard = state_ref.lock().await;
+        guard
+            .as_ref()
+            .map(|st| {
+                st.safety_controller
+                    .is_feature_enabled("wanderReply", &guardrail_config)
+            })
+            .unwrap_or(true)
+    };
+
     if let Some(reply) = &decision.reply {
         if let Some(candidate) = prepared.get(reply.index) {
-            if candidate.can_reply {
-                let result = ctx
-                    .runtime
-                    .api
-                    .create_note(ai_misskey::CreateNote {
-                        text: Some(reply.text.clone()),
-                        reply_id: Some(candidate.note_id.clone()),
-                        ..Default::default()
+            if candidate.can_reply && reply_feature_enabled {
+                // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
+                let action_decision = {
+                    let guard = state_ref.lock().await;
+                    guard
+                        .as_ref()
+                        .map(|st| {
+                            st.safety_controller.check_autonomous_action(
+                                "wanderReply",
+                                Some(&candidate.user_id),
+                                true,
+                                &guardrail_config,
+                            )
+                        })
+                        .unwrap_or(
+                            super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                                dry_run: false,
+                            },
+                        )
+                };
+                let (reply_allowed, reply_dry_run) = match &action_decision {
+                    super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                        dry_run,
+                    } => (true, *dry_run),
+                    _ => (false, false),
+                };
+                // visibility 継承 (TS parity — 対象が home なら home、public なら public)
+                let target_visibility = candidates
+                    .iter()
+                    .find(|n| {
+                        n.get("id").and_then(|i| i.as_str()) == Some(candidate.note_id.as_str())
                     })
-                    .await;
-                if result.is_ok() {
-                    acted_ids.push(candidate.note_id.clone());
-                    replied_accts.push(candidate.acct.clone());
-                    recent_items.push(super::wander_store::WanderRecentItem {
-                        at: now_iso.clone(),
-                        kind: "reply".to_string(),
-                        target_acct: Some(candidate.acct.clone()),
-                        summary: reply.text.chars().take(80).collect(),
-                    });
+                    .and_then(|n| n.get("visibility"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("public");
+                let reply_visibility = if target_visibility == "home" {
+                    "home"
+                } else {
+                    "public"
+                };
+                let append_hashtag = cfg_path(&ctx.runtime.config, "aichat.wander.appendHashtag")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let final_text = if append_hashtag {
+                    format!("{} #aichat", reply.text.trim())
+                } else {
+                    reply.text.trim().to_string()
+                };
+                if reply_allowed && !reply_dry_run {
+                    let result = ctx
+                        .runtime
+                        .api
+                        .create_note(ai_misskey::CreateNote {
+                            text: Some(final_text.clone()),
+                            reply_id: Some(candidate.note_id.clone()),
+                            visibility: Some(reply_visibility.to_string()),
+                            ..Default::default()
+                        })
+                        .await;
+                    if result.is_ok() {
+                        acted_ids.push(candidate.note_id.clone());
+                        replied_accts.push(candidate.acct.clone());
+                        recent_items.push(super::wander_store::WanderRecentItem {
+                            at: now_iso.clone(),
+                            kind: "reply".to_string(),
+                            target_acct: Some(candidate.acct.clone()),
+                            summary: reply.text.chars().take(80).collect(),
+                        });
+                    }
                 }
             }
         }
@@ -509,7 +658,17 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     if let Some(post) = &decision.post {
         let posts_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enablePosts")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && {
+                let guard = state_ref.lock().await;
+                guard
+                    .as_ref()
+                    .map(|st| {
+                        st.safety_controller
+                            .is_feature_enabled("wanderPost", &guardrail_config)
+                    })
+                    .unwrap_or(true)
+            };
         if posts_enabled {
             let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
                 choices: p.choices.clone(),
@@ -1231,14 +1390,20 @@ impl AichatModule {
                     .map(|ms| (ms, state.affinity_store.clone()))
             })
         };
+        // private memory 漏えい検査の共有シンク (TS onPrivateMemoriesRead parity)
+        let private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
         let memory_exec = memory_exec_opt
             .as_ref()
             .map(|(store, affinity)| -> ToolExecBox {
                 let store = store.clone();
                 let affinity = affinity.clone();
+                let sink = private_memory_sink.clone();
                 let closure_inner = move |name: &str, arguments: &str| {
                     let store = store.clone();
                     let affinity = affinity.clone();
+                    let sink = sink.clone();
                     let name = name.to_string();
                     let arguments = arguments.to_string();
                     let fut = async move {
@@ -1299,7 +1464,14 @@ impl AichatModule {
                             &store,
                             resolve_fut,
                             optout_fut,
-                            |_private| {},
+                            move |private_contents: Vec<String>| {
+                                // 同期コールバック — try_lock で即時記録する
+                                // (読み手は生成完了後のみロックするため実質競合しない。
+                                //  spawn だと漏えい検査との間にレースが生じる)
+                                if let Ok(mut guard) = sink.try_lock() {
+                                    guard.extend(private_contents);
+                                }
+                            },
                             now,
                         )
                         .await
@@ -1327,6 +1499,7 @@ impl AichatModule {
             } else {
                 None
             },
+            &private_memory_sink,
         )
         .await;
 
