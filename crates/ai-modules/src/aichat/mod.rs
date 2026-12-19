@@ -14,6 +14,7 @@ pub mod misskey_tools;
 pub mod openai_settings;
 pub mod prompt_builder;
 pub mod prompt_templates;
+pub mod providers;
 pub mod structured_llm;
 pub mod tool_call_parser;
 pub mod tool_context;
