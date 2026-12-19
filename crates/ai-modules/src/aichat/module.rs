@@ -3288,33 +3288,66 @@ impl AichatModule {
                             visibility: msg.visibility.clone(),
                             visible_user_ids: msg.visible_user_ids.clone(),
                         };
-                        let max_actions = pending.items.len().max(2);
+                        // TS parity: max(items数, config maxActionsPerTurn ?? 2)
+                        let configured_max =
+                            cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
+                                .and_then(|v| v.as_integer())
+                                .unwrap_or(2) as usize;
+                        let max_actions = pending.items.len().max(configured_max);
                         let runtime = ai_core::capability::CapabilityRuntime::new(
                             ctx.runtime.capabilities.clone(),
                             base_ctx,
                             Some(max_actions),
                             None,
                         );
-                        let mut summaries: Vec<String> = Vec::new();
+                        // TS parity — status/summary を JSON から取得、parse失敗時は
+                        // Error: プレフィックスを剥がした生テキスト
+                        let mut executions: Vec<(String, String)> = Vec::new();
                         for item in &pending.items {
                             let args_str = serde_json::to_string(&item.args).unwrap_or_default();
-                            let result = runtime.execute(&item.capability_name, &args_str).await;
-                            // 結果JSON から summary を取り出す。parse 失敗時は生テキスト
-                            let summary = serde_json::from_str::<serde_json::Value>(&result)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("summary")
-                                        .and_then(|s| s.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                                .unwrap_or(result);
-                            summaries.push(summary);
+                            let raw = runtime.execute(&item.capability_name, &args_str).await;
+                            let (status, summary) =
+                                match serde_json::from_str::<serde_json::Value>(&raw) {
+                                    Ok(v) => (
+                                        v.get("status")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("error")
+                                            .to_string(),
+                                        v.get("summary")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("実行結果を解釈できませんでした。")
+                                            .to_string(),
+                                    ),
+                                    Err(_) => (
+                                        "error".to_string(),
+                                        raw.strip_prefix("Error: ")
+                                            .map(|s| s.to_string())
+                                            .unwrap_or(raw),
+                                    ),
+                                };
+                            executions.push((status, summary));
                         }
-                        let body = format!(
-                            "「{}」を受け付けたため、確認済みのMisskey操作を実行しました。\n{}",
-                            crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT,
-                            summaries.join("\n")
-                        );
+                        let failure_count = executions.iter().filter(|(st, _)| st != "ok").count();
+                        // TS parity — 失敗があれば件数入りprefix、番号付き列挙
+                        let prefix = if failure_count == 0 {
+                            format!(
+                                "「{}」を受け付けたため、確認済みのMisskey操作を実行しました。",
+                                crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
+                            )
+                        } else {
+                            format!(
+                                "確認済みのMisskey操作のうち {} 件を実行し、{} 件は実行できませんでした。",
+                                executions.len() - failure_count,
+                                failure_count
+                            )
+                        };
+                        let details = executions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, summary))| format!("{}. {}", i + 1, summary))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let body = format!("{prefix}\n{details}");
                         let exec_posted = crate::util::reply_note(ctx, msg, body, None).await;
                         if !msg.is_chat {
                             if let Ok(note) = &exec_posted {
@@ -3334,9 +3367,17 @@ impl AichatModule {
                                 let _ = ctx.runtime.store.save_context(&doc).await;
                             }
                         }
-                        return Ok(MentionResult::handled_with_reaction(
-                            super::constants::FALLBACK_REACTION,
-                        ));
+                        return Ok(if failure_count == 0 {
+                            MentionResult::handled_with_reaction(
+                                super::constants::FALLBACK_REACTION,
+                            )
+                        } else {
+                            // 失敗を含む場合はリアクションなし (TS parity)
+                            MentionResult::Handled {
+                                reaction: None,
+                                immediate: false,
+                            }
+                        });
                     }
                 }
             }
