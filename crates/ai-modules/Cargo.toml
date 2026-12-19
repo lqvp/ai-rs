@@ -21,6 +21,7 @@ emojis = "0.9"
 unicode-segmentation = "1"
 rand.workspace = true
 reqwest.workspace = true
+sysinfo = "0.33"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

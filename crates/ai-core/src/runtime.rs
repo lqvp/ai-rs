@@ -4,7 +4,7 @@
 use crate::context::{ModuleContext, Runtime};
 use crate::module::{ContextResult, MentionResult, Module};
 use ai_store::models::{ContextDoc, TimerDoc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -12,10 +12,10 @@ use tracing::{error, info, warn};
 pub struct Bot {
     runtime: Arc<Runtime>,
     /// 登録順 = 優先度。TS 版 registry.ts の順序を保存する。
-    /// 三要素目は install が Active になったか。TS 版で install() が false を
-    /// 返したモジュールは一切呼ばれないため、Active のものだけに
+    /// 三要素目は install 状態 (TS 版 getInstallState 相当):
+    /// 0=notRun, 1=active, 2=disabled, 3=failed。active なものだけに
     /// フックとタイマーを配信する。
-    modules: Vec<(Arc<dyn Module>, ModuleContext, AtomicBool)>,
+    modules: Vec<(Arc<dyn Module>, ModuleContext, AtomicU8)>,
     shutdown: CancellationToken,
 }
 
@@ -32,36 +32,64 @@ impl Bot {
     pub fn register(&mut self, module: Arc<dyn Module>) {
         let ctx = ModuleContext::new(Arc::clone(&self.runtime), module.name());
         // 未 install 状態は inactive 扱い (install_all 完了後にのみ配信される)
-        self.modules.push((module, ctx, AtomicBool::new(false)));
+        self.modules.push((module, ctx, AtomicU8::new(0)));
     }
 
     /// 全モジュールを登録順に install する。
     pub async fn install_all(&self) {
-        for (module, ctx, active) in &self.modules {
+        // 登録時点では全件 notRun で初期化 (info が参照する)
+        {
+            let mut states = self.runtime.module_states.lock().unwrap();
+            states.clear();
+            for (module, _, _) in &self.modules {
+                states.push((module.name().to_string(), 0));
+            }
+        }
+        for (module, ctx, state) in &self.modules {
             match module.install(ctx).await {
                 Ok(crate::module::InstallOutcome::Active) => {
-                    active.store(true, Ordering::Relaxed);
+                    state.store(1, Ordering::Relaxed);
                     info!(module = module.name(), "module installed");
                 }
                 Ok(crate::module::InstallOutcome::Disabled) => {
+                    state.store(2, Ordering::Relaxed);
                     info!(module = module.name(), "module disabled");
                 }
                 Err(e) => {
                     // 1 モジュールの失敗で全体を止めない (TS 版の installState='failed' 相当)
+                    state.store(3, Ordering::Relaxed);
                     error!(module = module.name(), error = %e, "module install failed");
                 }
+            }
+            let v = state.load(Ordering::Relaxed);
+            if let Some(entry) = self
+                .runtime
+                .module_states
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|(n, _)| n == module.name())
+            {
+                entry.1 = v;
             }
         }
     }
 
     /// install が Active だったモジュールだけを返す (TS 版は install=false の
     /// モジュールがそもそも登録されないのと同等)。
-    fn active_modules(
-        &self,
-    ) -> impl Iterator<Item = &(Arc<dyn Module>, ModuleContext, AtomicBool)> {
+    fn active_modules(&self) -> impl Iterator<Item = &(Arc<dyn Module>, ModuleContext, AtomicU8)> {
         self.modules
             .iter()
-            .filter(|entry| entry.2.load(Ordering::Relaxed))
+            .filter(|entry| entry.2.load(Ordering::Relaxed) == 1)
+    }
+
+    /// 全モジュールの install 状態を返す (info モジュール用)。
+    /// (name, state) — state は 0=notRun, 1=active, 2=disabled, 3=failed。
+    pub fn module_states(&self) -> Vec<(&'static str, u8)> {
+        self.modules
+            .iter()
+            .map(|(m, _, s)| (m.name(), s.load(Ordering::Relaxed)))
+            .collect()
     }
 
     /// メンションパイプライン。設計書 §3.3 の順序:
