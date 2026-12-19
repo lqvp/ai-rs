@@ -130,9 +130,6 @@ impl Capability for FortuneCapability {
     }
 }
 
-/// kiatsu_status — 気圧状態 (TS kiatsu/index.ts parity)。
-/// 定期監視が module data に永続化した最新スナップショットを返す
-
 /// weather_get_forecast — 天気予報 (TS weather/index.ts parity)
 pub struct WeatherCapability {
     pub default_place: String,
@@ -226,6 +223,8 @@ impl Capability for WeatherCapability {
     }
 }
 
+/// kiatsu_status — 気圧状態 (TS kiatsu/index.ts parity)。
+/// 定期監視が module data に永続化した最新スナップショットを返す
 pub struct KiatsuCapability {
     pub store: std::sync::Arc<ai_store::Store>,
 }
@@ -315,5 +314,10 @@ pub async fn register_all_capabilities(
     registry.register(Arc::new(FortuneCapability)).await;
     registry
         .register(Arc::new(KiatsuCapability { store }))
+        .await;
+    registry
+        .register(Arc::new(WeatherCapability {
+            default_place: default_weather_place,
+        }))
         .await;
 }
