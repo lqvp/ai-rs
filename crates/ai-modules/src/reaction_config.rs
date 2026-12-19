@@ -49,10 +49,24 @@ impl Module for ReactionConfigModule {
 
         let extracted = crate::util::extracted_text(text).to_lowercase();
 
-        // friend をロード (未登録なら作る? TS 版は msg.friend が必ずある)
-        let Some(mut friend) = ai_core::Friend::load(&ctx.runtime.store, &msg.user_id).await?
-        else {
-            return Ok(MentionResult::Pass);
+        // friend をロード。TS 版はメッセージ受信時に friend が作られるため
+        // msg.friend が必ず存在する。未登録ならここで作成する (Devin Review 指摘:
+        // 新規利用者が reaction off できない問題)。
+        let mut friend = match ai_core::Friend::load(&ctx.runtime.store, &msg.user_id).await? {
+            Some(f) => f,
+            None => {
+                ai_core::Friend::create(
+                    &ctx.runtime.store,
+                    ai_store::models::FriendUser {
+                        id: msg.user_id.clone(),
+                        username: msg.username.clone(),
+                        host: msg.host.clone(),
+                        name: None,
+                        birthday: None,
+                    },
+                )
+                .await?
+            }
         };
 
         // 状態確認
