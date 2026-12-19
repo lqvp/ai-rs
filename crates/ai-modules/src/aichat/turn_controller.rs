@@ -91,7 +91,10 @@ impl SessionTurnController {
 
     pub async fn get_phase(&self, session_key: &str) -> TurnPhase {
         let slots = self.slots.lock().await;
-        slots.get(session_key).map(|s| s.generation_phase).unwrap_or(TurnPhase::Idle)
+        slots
+            .get(session_key)
+            .map(|s| s.generation_phase)
+            .unwrap_or(TurnPhase::Idle)
     }
 
     /// GENERATING 中のセッションを中断する (TS tryAbortGenerating parity)
@@ -134,13 +137,15 @@ impl SessionTurnController {
             .await
             .insert(session_key.to_string(), token.clone());
         let mut slots = self.slots.lock().await;
-        let slot = slots.entry(session_key.to_string()).or_insert(SessionTurnSlot {
-            generation_phase: TurnPhase::Idle,
-            collecting: false,
-            first_enqueued_at: now_ms(),
-            abort_count: 0,
-            generation_epoch: 0,
-        });
+        let slot = slots
+            .entry(session_key.to_string())
+            .or_insert(SessionTurnSlot {
+                generation_phase: TurnPhase::Idle,
+                collecting: false,
+                first_enqueued_at: now_ms(),
+                abort_count: 0,
+                generation_epoch: 0,
+            });
         slot.generation_phase = TurnPhase::Generating;
         slot.generation_epoch += 1;
         token
@@ -180,12 +185,14 @@ impl SessionTurnController {
         let (tx, rx) = oneshot::channel::<bool>();
         let delay = {
             let mut inner = state.inner.lock().await;
-            let entry = inner.entry(session_key.to_string()).or_insert_with(|| PendingCoalesce {
-                messages: Vec::new(),
-                first_enqueued_at: now_ms(),
-                supersede_tx: Vec::new(),
-                generation: 0,
-            });
+            let entry = inner
+                .entry(session_key.to_string())
+                .or_insert_with(|| PendingCoalesce {
+                    messages: Vec::new(),
+                    first_enqueued_at: now_ms(),
+                    supersede_tx: Vec::new(),
+                    generation: 0,
+                });
             entry.generation += 1;
             let generation = entry.generation;
             // 前の waiter を supersede (TS parity — 新着は古い待機を null で解消)
@@ -195,9 +202,12 @@ impl SessionTurnController {
             entry.supersede_tx.push(tx);
             entry.messages.push(msg.clone());
             let elapsed = now_ms() - entry.first_enqueued_at;
-            let remaining_cap = cfg.coalesce_max_wait_ms.saturating_sub(elapsed.max(0) as u64);
+            let remaining_cap = cfg
+                .coalesce_max_wait_ms
+                .saturating_sub(elapsed.max(0) as u64);
             compute_dynamic_delay(&msg.text(), cfg.coalesce_window_ms).min(remaining_cap.max(1));
-            let d = compute_dynamic_delay(&msg.text(), cfg.coalesce_window_ms).min(remaining_cap.max(1));
+            let d = compute_dynamic_delay(&msg.text(), cfg.coalesce_window_ms)
+                .min(remaining_cap.max(1));
             // デバウンスタスクを (再)起動
             let state2 = state.clone();
             let key = session_key.to_string();
