@@ -1,6 +1,11 @@
 //! モジュール capability の実装群 (TS 版各モジュールの getModuleCapabilities parity)。
 //! aichat のオーケストレーターが LLM ツールとして公開する。
 
+/// TS typeof number parity — 小数表記の整数も読む共通ヘルパー
+fn arg_u64(args: &serde_json::Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(|v| v.as_f64()).map(|f| f as u64)
+}
+
 use ai_core::capability::{
     Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk,
 };
@@ -51,8 +56,8 @@ impl Capability for DiceCapability {
         _ctx: &CapabilityExecutionContext,
         args: serde_json::Value,
     ) -> anyhow::Result<CapabilityResult> {
-        let times = args.get("times").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-        let sides = args.get("sides").and_then(|v| v.as_u64()).unwrap_or(6) as u32;
+        let times = arg_u64(&args, "times").unwrap_or(1) as u32;
+        let sides = arg_u64(&args, "sides").unwrap_or(6) as u32;
         if !(1..=10).contains(&times) || !(2..=1000).contains(&sides) {
             return Ok(CapabilityResult::error(
                 "ダイスの指定が不正です。timesは1〜10、sidesは2〜1000です。",
@@ -170,12 +175,7 @@ impl Capability for TimerCapability {
     fn dedupe_key(&self, args: &serde_json::Value) -> serde_json::Value {
         // durationMs 正規化 (TS getDedupeKey parity)
         // TS typeof args.x === 'number' parity — 0.0 のような小数表記も整数として読む
-        let num = |k: &str| {
-            args.get(k)
-                .and_then(|v| v.as_f64())
-                .map(|f| f as u64)
-                .unwrap_or(0)
-        };
+        let num = |k: &str| arg_u64(args, k).unwrap_or(0);
         match crate::timer::create_timer_spec(num("seconds"), num("minutes"), num("hours")) {
             Some(spec) => serde_json::json!({"durationMs": spec.ms}),
             None => args.clone(),
@@ -186,12 +186,7 @@ impl Capability for TimerCapability {
         ctx: &CapabilityExecutionContext,
         args: serde_json::Value,
     ) -> anyhow::Result<CapabilityResult> {
-        let num = |k: &str| {
-            args.get(k)
-                .and_then(|v| v.as_f64())
-                .map(|f| f as u64)
-                .unwrap_or(0)
-        };
+        let num = |k: &str| arg_u64(&args, k).unwrap_or(0);
         let Some(spec) =
             crate::timer::create_timer_spec(num("seconds"), num("minutes"), num("hours"))
         else {
