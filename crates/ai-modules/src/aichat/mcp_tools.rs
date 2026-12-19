@@ -25,7 +25,12 @@ fn now_ms() -> i64 {
 
 fn truncate(value: &str, max: usize) -> String {
     if value.len() > max {
-        format!("{}...", &value[..max])
+        // UTF-8 文字境界で切る (バイト切断はパニックする)
+        let mut end = max;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &value[..end])
     } else {
         value.to_string()
     }
@@ -338,8 +343,19 @@ impl StdioMcpClient {
                 return Ok(());
             }
         }
+        // 環境変数は最小限だけ渡す (SEC — Misskey トークン等が
+        // 外部 MCP サーバーへ漏れるのを防ぐ。TS より厳しい hardening)
         let child = tokio::process::Command::new(&self.command)
             .args(&self.args)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+            )
+            .env(
+                "HOME",
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
+            )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -941,12 +957,43 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_client_smoke() {
-        // 疑似 MCP サーバー (python) との stdio 通信スモークテスト
-        let client =
-            StdioMcpClient::new("python3".to_string(), vec!["/tmp/fake_mcp.py".to_string()]);
-        if !std::path::Path::new("/tmp/fake_mcp.py").exists() {
-            return; // 環境になければスキップ
-        }
+        // 疑似 MCP サーバーをテスト固有の一時ディレクトリに生成して実行
+        // (共有 /tmp の固定パスは他ユーザーのコード実行リスクがあるため使わない)
+        let dir = std::env::temp_dir().join(format!("mcp-smoke-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let server_path = dir.join("fake_mcp.py");
+        std::fs::write(
+            &server_path,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if "id" not in req:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "echo", "description": "echo test", "inputSchema": {"type": "object"}}]}}
+    elif method == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "echo-ok"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    sys.stdout.write(json.dumps(resp) + "
+")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write fake server");
+        let client = StdioMcpClient::new(
+            "python3".to_string(),
+            vec![server_path.to_string_lossy().to_string()],
+        );
         client.initialize().await.expect("initialize");
         let tools = client.list_tools().await.expect("list_tools");
         assert!(tools

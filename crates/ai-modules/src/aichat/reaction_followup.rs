@@ -171,7 +171,10 @@ pub fn passes_notification_gate(
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_follow_up(
     ctx: &ai_core::context::ModuleContext,
-    state: &crate::aichat::module::AichatState,
+    history_repo: &super::history_repository::ChatHistoryRepository,
+    playbook_loader: &super::playbook::PlaybookLoader,
+    llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
+    safety_controller: &super::guardrails::provenance_gate::AutonomySafetyController,
     session_id: &str,
     note_id: &str,
     note_text: &str,
@@ -188,11 +191,10 @@ pub async fn execute_follow_up(
     use super::types::ChatHistoryItem;
 
     // セッション検証 (TS parity — 最新投稿へのリアクションのみ・followUpUsed なし)
-    let session = state
-        .history
+    let session = history_repo
         .find_by_session_id(session_id)
         .await
-        .or(state.history.find_by_post_id(note_id).await);
+        .or(history_repo.find_by_post_id(note_id).await);
     let Some(session) = session else {
         return false;
     };
@@ -208,7 +210,7 @@ pub async fn execute_follow_up(
     }
 
     // LLM 判定 (TS parity — playbook + テンプレ + JSON出力)
-    let playbook_text = state.playbook_loader.load();
+    let playbook_text = playbook_loader.load();
     let task_instructions =
         super::prompt_templates::default_template("reaction-followup").unwrap_or("");
     let system_prompt = format!(
@@ -250,8 +252,7 @@ pub async fn execute_follow_up(
         temperature: None,
         json_mode: None,
     };
-    let Some(json) =
-        super::structured_llm::call_structured_json(ctx, &state.llm_guard, &options).await
+    let Some(json) = super::structured_llm::call_structured_json(ctx, llm_guard, &options).await
     else {
         return false;
     };
@@ -261,11 +262,10 @@ pub async fn execute_follow_up(
     };
 
     // 再検証 (TS parity — LLM 応答待ちの間に状態が変わっていないか)
-    let fresh = state
-        .history
+    let fresh = history_repo
         .find_by_session_id(session_id)
         .await
-        .or(state.history.find_by_post_id(note_id).await);
+        .or(history_repo.find_by_post_id(note_id).await);
     let Some(fresh) = fresh else {
         return false;
     };
@@ -300,7 +300,7 @@ pub async fn execute_follow_up(
     };
 
     // ガードレール (TS parity)
-    let d = state.safety_controller.check_autonomous_action(
+    let d = safety_controller.check_autonomous_action(
         "reactionFollowUp",
         Some(reactor_id),
         true,
@@ -331,15 +331,46 @@ pub async fn execute_follow_up(
         return false;
     };
 
-    // followUpUsed フラグ + クールダウン記録 + 返信 subscribe (TS parity)
+    // 履歴更新 (TS parity — followUpUsed + postId/latestPostId/postIds/
+    // snapshots/expiresAt/history すべて更新し、追いリプ本文も履歴に残す)
     let mut updated = fresh.clone();
-    updated.follow_up_used = Some(true);
-    updated.latest_post_id = Some(created.id.clone());
-    if let Some(ids) = updated.post_ids.as_mut() {
-        ids.push(created.id.clone());
+    let mut next_history: Vec<super::types::ChatHistoryItem> =
+        fresh.history.clone().unwrap_or_default();
+    next_history.push(super::types::ChatHistoryItem {
+        role: "model".to_string(),
+        content: body.to_string(),
+        speaker_user_id: None,
+        context_only: None,
+        at: Some(now_ms),
+        system_note: None,
+    });
+    while next_history.len() > super::constants::DEFAULT_MAX_HISTORY_LENGTH {
+        next_history.remove(0);
     }
+    let mut post_ids: Vec<String> = fresh
+        .post_ids
+        .clone()
+        .unwrap_or_else(|| vec![fresh.post_id.clone()]);
+    post_ids.push(created.id.clone());
+    while post_ids.len() > 3 {
+        post_ids.remove(0);
+    }
+    let mut snapshots = std::collections::HashMap::new();
+    for pid in &post_ids {
+        if let Some(snap) = fresh.history_snapshots.as_ref().and_then(|sn| sn.get(pid)) {
+            snapshots.insert(pid.clone(), snap.clone());
+        }
+    }
+    snapshots.insert(created.id.clone(), next_history.clone());
+    updated.follow_up_used = Some(true);
+    updated.post_id = created.id.clone();
+    updated.latest_post_id = Some(created.id.clone());
+    updated.post_ids = Some(post_ids);
+    updated.history = Some(next_history);
+    updated.history_snapshots = Some(snapshots);
     updated.updated_at = Some(now_ms);
-    state.history.update(&updated).await;
+    updated.expires_at = Some(now_ms + super::constants::TIMEOUT_TIME_MS);
+    history_repo.update(&updated).await;
     followup_store.record_follow_up_at(reactor_id, now_ms).await;
 
     let doc = ai_store::models::ContextDoc {

@@ -74,7 +74,7 @@ pub struct AichatState {
     pub emoji_catalog: EmojiCatalog,
     pub wander_store: WanderStore,
     pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
-    pub safety_controller: AutonomySafetyController,
+    pub safety_controller: Arc<AutonomySafetyController>,
     pub turn_controller: SessionTurnController,
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
@@ -343,14 +343,37 @@ async fn handle_reaction_notification(
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         let now_ms2 = chrono::Utc::now().timestamp_millis();
-        let guard = state_ref2.lock().await;
-        let Some(state) = guard.as_ref() else {
-            return;
+        // 必要なコンポーネントだけ clone してロックを即座に解放する —
+        // ロックを保持したまま LLM 呼び出しをすると、ユーザーの返信マーカー
+        // 記録 (on_context_reply) がブロックされ追いリプ抑制が効かなくなる
+        let (
+            history_repo,
+            playbook_loader,
+            llm_guard,
+            safety_controller,
+            reply_markers,
+            followup_store,
+        ) = {
+            let guard = state_ref2.lock().await;
+            match guard.as_ref() {
+                Some(state) => (
+                    state.history.clone(),
+                    state.playbook_loader.clone(),
+                    state.llm_guard.clone(),
+                    state.safety_controller.clone(),
+                    state.reply_markers.clone(),
+                    state.followup_store.clone(),
+                ),
+                None => return,
+            }
         };
         let guardrail_config = build_guardrail_config(&ctx2.runtime.config);
         super::reaction_followup::execute_follow_up(
             &ctx2,
-            state,
+            &history_repo,
+            &playbook_loader,
+            &llm_guard,
+            &safety_controller,
             &session_id,
             &note_id,
             &note_text,
@@ -359,8 +382,8 @@ async fn handle_reaction_notification(
             &reactor_username,
             reactor_host.as_deref(),
             &reaction,
-            &state.reply_markers,
-            &state.followup_store,
+            &reply_markers,
+            &followup_store,
             &guardrail_config,
             now_ms2,
         )
@@ -1259,7 +1282,7 @@ impl Module for AichatModule {
                     None
                 }
             },
-            safety_controller: AutonomySafetyController::new(),
+            safety_controller: Arc::new(AutonomySafetyController::new()),
             turn_controller: SessionTurnController::new(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
             session_locks: Arc::new(SessionLocks::new()),
