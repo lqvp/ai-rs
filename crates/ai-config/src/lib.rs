@@ -84,6 +84,23 @@ pub struct Config {
     pub kiatsu: Option<toml::Value>,
     #[serde(default)]
     pub sentry: Option<toml::Value>,
+    #[serde(default)]
+    pub update_checker: UpdateCheckerConfig,
+    /// info セクション。未移植のため中身は検証しない。
+    #[serde(default)]
+    pub info: Option<toml::Value>,
+}
+
+/// update-checker モジュールの設定 (TS 版 schema.ts 相当)。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct UpdateCheckerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

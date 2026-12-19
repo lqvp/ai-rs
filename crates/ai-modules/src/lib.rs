@@ -1,10 +1,12 @@
 //! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
 
 pub mod birthday;
+pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
 pub mod emoji_react;
 pub mod fortune;
+pub mod guessing_game;
 pub mod noting;
 pub mod ping;
 pub mod poll;
@@ -13,6 +15,7 @@ pub mod server;
 pub mod sleep_report;
 pub mod time_signal;
 pub mod timer;
+pub mod update_checker;
 pub mod util;
 pub mod valentine;
 pub mod vocabulary;
@@ -32,7 +35,9 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     vec![
         core::CoreModule::new(),
         reaction_config::ReactionConfigModule::new(),
+        check_custom_emojis::CheckCustomEmojisModule::new(),
         emoji_react::EmojiReactModule::new(),
+        guessing_game::GuessingGameModule::new(),
         fortune::FortuneModule::new(),
         timer::TimerModule::new(),
         dice::DiceModule::new(),
@@ -45,5 +50,6 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         noting::NotingModule::new(),
         poll::PollModule::new(),
         time_signal::TimeSignalModule::new(),
+        update_checker::UpdateCheckerModule::new(),
     ]
 }

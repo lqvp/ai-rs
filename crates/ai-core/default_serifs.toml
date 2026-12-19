@@ -110,3 +110,21 @@ notes = [
   "じー",
   "はにゃ？",
 ]
+
+[guessingGame]
+alreadyStarted = "え、ゲームは既に始まってますよ！"
+plzDm = "メッセージでやりましょう！"
+started = "0~100の秘密の数を当ててみてください♪"
+nan = "数字でお願いします！「やめる」と言ってゲームをやめることもできますよ！"
+cancel = "わかりました～。ありがとうございました♪"
+grater = "{num}より大きいですね"
+graterAgain = "もう一度言いますが{num}より大きいですよ！"
+less = "{num}より小さいですね"
+lessAgain = "もう一度言いますが{num}より小さいですよ！"
+congrats = "正解です🎉 ({tries}回目で当てました)"
+
+[checkCustomEmojis]
+post = "{server}に{num}件の絵文字が追加されました！"
+emojiPost = ":{emoji}:\n(`{emoji}`) #AddCustomEmojis"
+postOnce = "{server}に{num}件の絵文字が追加されました！\n{text} #AddCustomEmojis"
+emojiOnce = ":{emoji}:(`{emoji}`)"

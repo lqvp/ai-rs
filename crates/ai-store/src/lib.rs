@@ -509,6 +509,20 @@ impl Store {
         .await
     }
 
+    /// key 単位で返信待ちコンテキストをすべて解除する (TS 版 unsubscribeReply 相当)。
+    pub async fn remove_contexts_by_key(&self, module: &str, key: &str) -> Result<(), StoreError> {
+        let module = module.to_string();
+        let key = key.to_string();
+        self.exec(move |conn| {
+            conn.execute(
+                "DELETE FROM contexts WHERE module = ?1 AND key = ?2",
+                rusqlite::params![module, key],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// 返信待ちコンテキストを解除する。
     pub async fn remove_context(
         &self,

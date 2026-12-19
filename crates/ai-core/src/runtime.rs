@@ -117,8 +117,16 @@ impl Bot {
         Option<String>,
         Option<serde_json::Value>,
     )> {
-        // 返信の場合はその参照先、なければ自分自身のノート id で検索
-        let target_id = msg.reply_id.clone().unwrap_or_else(|| msg.id.clone());
+        // TS 版: チャットは userId、ノートは replyId で検索する。
+        // ノートで replyId がない場合はコンテキストにヒットしない。
+        let target_id = if msg.is_chat {
+            msg.user_id.clone()
+        } else {
+            match msg.reply_id.clone() {
+                Some(id) => id,
+                None => return None,
+            }
+        };
         let found = self
             .runtime
             .store

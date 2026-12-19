@@ -121,6 +121,8 @@ pub struct ServerMeta {
     pub version: Option<String>,
     #[serde(default, rename = "maxFileSize")]
     pub max_file_size: Option<u64>,
+    #[serde(default, rename = "maxNoteTextLength")]
+    pub max_note_text_length: Option<u64>,
 }
 
 /// notes/create のパラメータ。既知フィールドは型付き、それ以外は flatten で通す。
