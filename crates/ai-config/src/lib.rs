@@ -168,7 +168,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FeaturesConfig {
-    #[serde(default)]
+    /// TS 版は `=== false` のときだけ無効化される (未定義なら有効) ため default true。
+    #[serde(default = "default_true")]
     pub noting: bool,
     #[serde(default)]
     pub keyword: bool,
@@ -197,7 +198,8 @@ pub struct FeaturesConfig {
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self {
-            noting: false,
+            // serde 側の default_true (TS `=== false` 型の無効化条件) と一致させる
+            noting: true,
             keyword: false,
             chart: false,
             reversi: false,

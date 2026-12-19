@@ -3,6 +3,7 @@
 //! デフォルトは埋め込み TOML (`include_str!`)、外部 TOML があればキー単位でマージ。
 //! TS 版の `serifs.ts` はネストした関数群だが、Rust 版はフラットなキー空間
 //! (例: `core.yesOrNo`) のテンプレート文字列として管理する。
+//! 配列はバリエーション群として保持し、`get_array` でランダム選択する。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,30 +13,40 @@ const DEFAULT_SERIFS: &str = include_str!("../default_serifs.toml");
 #[derive(Clone)]
 pub struct Serifs {
     entries: HashMap<String, String>,
+    arrays: HashMap<String, Vec<String>>,
 }
 
 impl Serifs {
     pub fn load(memory_dir: &str) -> Self {
-        let mut entries = Self::parse(DEFAULT_SERIFS).unwrap_or_default();
+        let (mut entries, mut arrays) = Self::parse(DEFAULT_SERIFS);
 
         // 外部オーバーライド: memory_dir/serifs.toml があればキー単位でマージ
         let override_path = Path::new(memory_dir).join("serifs.toml");
         if let Ok(raw) = std::fs::read_to_string(&override_path) {
-            if let Some(overrides) = Self::parse(&raw) {
-                for (key, value) in overrides {
-                    entries.insert(key, value);
-                }
-                tracing::info!(path = %override_path.display(), "loaded serif overrides");
+            let (oe, oa) = Self::parse(&raw);
+            for (key, value) in oe {
+                entries.insert(key, value);
             }
+            for (key, value) in oa {
+                arrays.insert(key, value);
+            }
+            tracing::info!(path = %override_path.display(), "loaded serif overrides");
         }
-        Self { entries }
+        Self { entries, arrays }
     }
 
-    fn parse(raw: &str) -> Option<HashMap<String, String>> {
-        let value: toml::Value = toml::from_str(raw).ok()?;
-        let mut out = HashMap::new();
-        flatten(&value, "", &mut out);
-        Some(out)
+    fn parse(raw: &str) -> (HashMap<String, String>, HashMap<String, Vec<String>>) {
+        let value: toml::Value = match toml::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to parse serifs toml");
+                return (HashMap::new(), HashMap::new());
+            }
+        };
+        let mut entries = HashMap::new();
+        let mut arrays = HashMap::new();
+        flatten(&value, "", &mut entries, &mut arrays);
+        (entries, arrays)
     }
 
     /// キーでせりふを取得。`vars` は `{name}` 形式のプレースホルダ置換。
@@ -54,9 +65,33 @@ impl Serifs {
         }
         out
     }
+
+    pub fn array_len(&self, key: &str) -> Option<usize> {
+        self.arrays.get(key).map(|l| l.len())
+    }
+
+    pub fn array_get(&self, key: &str, index: usize) -> Option<String> {
+        self.arrays.get(key)?.get(index).cloned()
+    }
+
+    /// 配列せりふからランダムに 1 件選ぶ (TS 版の配列ランダム選択相当)。
+    pub fn get_random(&self, key: &str) -> Option<String> {
+        use rand::Rng;
+        let list = self.arrays.get(key)?;
+        if list.is_empty() {
+            return None;
+        }
+        let mut rng = rand::rng();
+        Some(list[rng.random_range(0..list.len())].clone())
+    }
 }
 
-fn flatten(value: &toml::Value, prefix: &str, out: &mut HashMap<String, String>) {
+fn flatten(
+    value: &toml::Value,
+    prefix: &str,
+    out: &mut HashMap<String, String>,
+    arrays: &mut HashMap<String, Vec<String>>,
+) {
     if let toml::Value::Table(map) = value {
         for (key, child) in map {
             let path = if prefix.is_empty() {
@@ -69,15 +104,13 @@ fn flatten(value: &toml::Value, prefix: &str, out: &mut HashMap<String, String>)
                     out.insert(path, s.clone());
                 }
                 toml::Value::Array(items) => {
-                    // 配列は改行区切りのバリエーションとして保持 (ランダム選択は呼び出し側)
-                    let joined = items
+                    let list: Vec<String> = items
                         .iter()
-                        .filter_map(|i| i.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n---\n");
-                    out.insert(path, joined);
+                        .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                        .collect();
+                    arrays.insert(path, list);
                 }
-                other => flatten(other, &path, out),
+                other => flatten(other, &path, out, arrays),
             }
         }
     }
@@ -88,15 +121,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_interpolates() {
-        let serifs = Serifs::load("/nonexistent-dir-for-test");
-        let text = serifs.get("core.yesOrNo", &[]);
-        assert!(!text.starts_with("[core.yesOrNo]"));
+    fn default_key_exists() {
+        let serifs = Serifs::load("/nonexistent-dir");
+        assert_eq!(serifs.get("ping.pong", &[]), "PONG!");
     }
 
     #[test]
-    fn missing_key_returns_key_marker() {
-        let serifs = Serifs::load("/nonexistent-dir-for-test");
+    fn missing_key_returns_marker() {
+        let serifs = Serifs::load("/nonexistent-dir");
         assert_eq!(serifs.get("no.such.key", &[]), "[no.such.key]");
+    }
+
+    #[test]
+    fn random_array_pick() {
+        let serifs = Serifs::load("/nonexistent-dir");
+        let pick = serifs.get_random("noting.notes");
+        assert!(pick.is_some());
     }
 }
