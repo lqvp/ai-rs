@@ -5,6 +5,7 @@ pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
+pub mod earthquake_warning;
 pub mod emoji;
 pub mod emoji_react;
 pub mod follow;
@@ -73,7 +74,9 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         noting::NotingModule::new(),
         poll::PollModule::new(),
         // earthquake_warning は未マージ — マージ後にここへ挿入する
+        earthquake_warning::EarthquakeWarningModule::new(),
         kiatsu::KiatsuModule::new(),
+        // earthquake_warning/kiatsu は未マージ — マージ後にここへ挿入する
         weather::WeatherModule::new(),
         time_signal::TimeSignalModule::new(),
         info::InfoModule::new(),
