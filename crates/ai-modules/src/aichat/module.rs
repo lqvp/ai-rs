@@ -1823,7 +1823,11 @@ impl Module for AichatModule {
             turn_controller: SessionTurnController::new(),
             capability_registry: {
                 let registry = std::sync::Arc::new(ai_core::capability::CapabilityRegistry::new());
-                crate::capabilities::register_all_capabilities(&registry).await;
+                crate::capabilities::register_all_capabilities(
+                    &registry,
+                    std::sync::Arc::new(ctx.runtime.store.clone()),
+                )
+                .await;
                 registry
             },
             presence_signaler: Arc::new(PresenceSignaler::new()),
