@@ -4,6 +4,8 @@
 
 pub mod affinity_store;
 pub mod constants;
+pub mod engagement;
+pub mod history_repository;
 pub mod json_file_store;
 pub mod llm_usage_guard;
 pub mod memory;
