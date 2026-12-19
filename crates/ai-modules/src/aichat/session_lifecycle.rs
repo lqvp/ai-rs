@@ -150,6 +150,13 @@ impl SessionLocks {
         }
     }
 
+    /// 誰も保持していないロックを掃除する (セッション sweep から呼ぶ)。
+    /// strong_count == 1 はテーブルだけが参照している状態 = 使用中でない
+    pub async fn cleanup(&self) {
+        let mut locks = self.locks.lock().await;
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
     pub async fn get_lock(&self, key: &str) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks

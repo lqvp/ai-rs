@@ -957,6 +957,8 @@ impl Module for AichatModule {
                         for expired in state.history.find_expired(now_ms).await {
                             state.history.remove(&expired).await;
                         }
+                        // 使用済みロックの掃除 (強参照がテーブルのみのものを除去)
+                        state.session_locks.cleanup().await;
                     }
                 }
             }
