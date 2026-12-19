@@ -20,6 +20,7 @@ chrono-tz = "0.10"
 emojis = "0.9"
 unicode-segmentation = "1"
 rand.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
