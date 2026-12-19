@@ -790,16 +790,26 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
 
 /// master 判定の共通ヘルパー (TS isMasterUser parity — ユーザー名またはユーザーID)
 fn check_is_master(ctx: &ModuleContext, msg: &Message) -> bool {
-    let master_name = ctx.runtime.config.bot.master.clone().unwrap_or_default();
-    msg.host.is_none()
-        && (msg.username == master_name
-            || ctx
-                .runtime
-                .config
-                .bot
-                .master_user_id
-                .as_deref()
-                .is_some_and(|id| id == msg.user_id))
+    // follow.rs::is_master と同じ canonical ロジック —
+    // masterUserId が設定されていれば ID のみで判定し、なければユーザー名で判定する
+    if msg.host.is_some() {
+        return false;
+    }
+    if let Some(id) = ctx
+        .runtime
+        .config
+        .bot
+        .master_user_id
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return msg.user_id == id;
+    }
+    match &ctx.runtime.config.bot.master {
+        Some(master) => msg.username == *master,
+        None => false,
+    }
 }
 
 impl AichatModule {
