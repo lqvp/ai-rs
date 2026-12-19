@@ -1353,6 +1353,48 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                             summary: reply.text.chars().take(80).collect(),
                         });
 
+                        // bot 行動の observation memory (TS createBotActionObservation parity)
+                        {
+                            let write_enabled =
+                                cfg_path(&ctx.runtime.config, "aichat.memory.writeEnabled")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                            let retention_days = cfg_path(
+                                &ctx.runtime.config,
+                                "aichat.memory.observationRetentionDays",
+                            )
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(14);
+                            let guard = state_ref.lock().await;
+                            if write_enabled {
+                                if let Some(st) = guard.as_ref() {
+                                    if let Some(store) = &st.memory_store {
+                                        let now = chrono::Utc::now().timestamp_millis();
+                                        let note_id = if created.id.is_empty() {
+                                            candidate.note_id.clone()
+                                        } else {
+                                            created.id.clone()
+                                        };
+                                        if let Some(entry) =
+                                            super::memory::observation::create_bot_action_observation(
+                                                "wander_reply",
+                                                &reply.text,
+                                                &note_id,
+                                                now,
+                                                retention_days,
+                                                &reply_visibility,
+                                            )
+                                        {
+                                            let store = store.clone();
+                                            ctx.spawn(async move {
+                                                store.upsert_entries(vec![entry]).await;
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // イベントフォローの消化記録 (TS markConsumed parity —
                         // 同じ記憶を二度掘り返さない)
                         if let Some((memory_id, _)) = &candidate.event_follow_up {
@@ -1521,6 +1563,45 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                         target_acct: None,
                         summary: post.text.chars().take(80).collect(),
                     });
+                    // bot 行動の observation memory (TS parity)
+                    let write_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.writeEnabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let retention_days = cfg_path(
+                        &ctx.runtime.config,
+                        "aichat.memory.observationRetentionDays",
+                    )
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(14);
+                    if write_enabled {
+                        let note_id = result.as_ref().map(|n| n.id.clone()).unwrap_or_default();
+                        let guard = state_ref.lock().await;
+                        if let Some(st) = guard.as_ref() {
+                            if let Some(store) = &st.memory_store {
+                                let now = chrono::Utc::now().timestamp_millis();
+                                let post_visibility =
+                                    cfg_path(&ctx.runtime.config, "posting.defaultVisibility")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("public")
+                                        .to_string();
+                                if let Some(entry) =
+                                    super::memory::observation::create_bot_action_observation(
+                                        "wander_post",
+                                        &post.text,
+                                        &note_id,
+                                        now,
+                                        retention_days,
+                                        &post_visibility,
+                                    )
+                                {
+                                    let store = store.clone();
+                                    ctx.spawn(async move {
+                                        store.upsert_entries(vec![entry]).await;
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
