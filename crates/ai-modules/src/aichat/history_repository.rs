@@ -81,6 +81,7 @@ fn normalize_histories(raw: serde_json::Value) -> Vec<AiChatHist> {
 
 /// セッション履歴のリポジトリ (TS ChatHistoryRepository parity)。
 /// postIds (スライディングウィンドウ) も含めて検索できる
+#[derive(Clone)]
 pub struct ChatHistoryRepository {
     store: Arc<JsonFileStore<Vec<AiChatHist>>>,
 }
