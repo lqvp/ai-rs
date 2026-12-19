@@ -149,6 +149,130 @@ fn spawn_step2_audit(
     });
 }
 
+/// セッションの memory 抽出 (TS extractSessionMemory parity)。
+/// interval = 返信後の定期抽出、expired = 期限切れ時の最終抽出
+fn spawn_memory_extraction(
+    ctx: &ModuleContext,
+    memory_store: &super::memory::memory_store::AichatMemoryStore,
+    affinity_store: &Arc<super::affinity_store::AffinityStore>,
+    llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
+    session: &super::history_repository::AiChatHist,
+    reason: &'static str,
+) {
+    let write_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.writeEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if !write_enabled {
+        return;
+    }
+    let user_id = session
+        .owner_user_id
+        .clone()
+        .or(session.chat_user_id.clone())
+        .unwrap_or_default();
+    let history = session.history.clone().unwrap_or_default();
+    if user_id.is_empty() || history.is_empty() {
+        return;
+    }
+    let session_key = session
+        .session_id
+        .clone()
+        .unwrap_or_else(|| session.post_id.clone());
+    let history_entry_count = session.history_entry_count.unwrap_or(history.len());
+    let visibility =
+        if session.is_chat != Some(true) && session.visibility.as_deref() == Some("public") {
+            Some("public".to_string())
+        } else {
+            Some("private".to_string())
+        };
+    let note_ids: Vec<String> =
+        vec![session
+            .original_note_id
+            .clone()
+            .or(if session.from_mention {
+                Some(session.post_id.clone())
+            } else {
+                None
+            })]
+        .into_iter()
+        .flatten()
+        .collect();
+    let min_user_turns = cfg_path(&ctx.runtime.config, "aichat.memory.extractionMinUserTurns")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(2) as usize;
+    let interval_turns = cfg_path(&ctx.runtime.config, "aichat.memory.extractionTurnInterval")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(4) as usize;
+
+    let store = memory_store.clone();
+    let affinity = affinity_store.clone();
+    let guard = llm_guard.clone();
+    let ctx2 = ctx.clone();
+    ctx.spawn(async move {
+        // 抽出済みカーソル確認 (TS parity)
+        let extracted_len = store.get_extraction_history_length(&session_key).await;
+        if extracted_len >= history_entry_count {
+            return;
+        }
+        let user_turns = history
+            .iter()
+            .filter(|item| item.role == "user" && item.context_only != Some(true))
+            .count();
+        if user_turns < min_user_turns {
+            return;
+        }
+        if reason == "interval"
+            && history_entry_count.saturating_sub(extracted_len) < interval_turns * 2
+        {
+            return;
+        }
+        // opt-out 確認 (TS parity — affinity/memory 両方)
+        let user_ref = super::affinity_store::AffinityUserRef {
+            id: Some(user_id.clone()),
+            username: user_id.clone(),
+            host: None,
+            is_bot: false,
+        };
+        let entry = affinity.get_entry(&user_ref, false, None).await;
+        if entry.opted_out.unwrap_or(false) || store.is_memory_opted_out(&user_id).await {
+            store
+                .mark_extracted(&session_key, history_entry_count)
+                .await;
+            return;
+        }
+        let extractor = super::memory::memory_extractor::AichatMemoryExtractor::new(
+            std::sync::Arc::new(store.clone()),
+        );
+        let result = extractor
+            .extract_from_session(
+                &ctx2,
+                &guard,
+                &super::memory::memory_extractor::MemoryExtractionInput {
+                    user_id: user_id.clone(),
+                    session_key: session_key.clone(),
+                    history,
+                    note_ids: if note_ids.is_empty() {
+                        None
+                    } else {
+                        Some(note_ids)
+                    },
+                    visibility,
+                    min_user_turns: Some(min_user_turns),
+                    progress_cursor: Some(history_entry_count),
+                },
+            )
+            .await;
+        if result.candidates > 0 || result.inserted > 0 {
+            tracing::info!(
+                reason,
+                candidates = result.candidates,
+                inserted = result.inserted,
+                "memory extraction done"
+            );
+        }
+    });
+}
+
 /// ガードレール設定の構築 (config から aichat.guardrails.* を読む)
 fn build_guardrail_config(
     config: &ai_config::Config,
@@ -1526,7 +1650,7 @@ impl Module for AichatModule {
 
         ctx.every(Duration::from_secs(SESSION_SWEEP_SECS), {
             let state_ref = self.state.clone();
-            move |_ctx| {
+            move |ctx_sweep| {
                 let state_ref = state_ref.clone();
                 async move {
                     let guard = state_ref.lock().await;
@@ -1534,6 +1658,17 @@ impl Module for AichatModule {
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         // 期限切れセッションの削除 (TS sweepExpiredSessions parity)
                         for expired in state.history.find_expired(now_ms).await {
+                            // 削除前に最終 memory 抽出 (TS parity — reason=expired)
+                            if let Some(memory_store) = &state.memory_store {
+                                spawn_memory_extraction(
+                                    &ctx_sweep,
+                                    memory_store,
+                                    &state.affinity_store,
+                                    &state.llm_guard,
+                                    &expired,
+                                    "expired",
+                                );
+                            }
                             state.history.remove(&expired).await;
                         }
                         // 使用済みロックの掃除 (強参照がテーブルのみのものを除去)
@@ -1713,6 +1848,90 @@ impl Module for AichatModule {
             )
             .await?;
             return Ok(MentionResult::handled());
+        }
+
+        // memory コマンド (TS handleMemoryCommand parity — LLM より先に処理)
+        {
+            let components = {
+                let guard = self.state.lock().await;
+                guard.as_ref().and_then(|st| {
+                    st.memory_store
+                        .clone()
+                        .map(|ms| (ms, st.affinity_store.clone()))
+                })
+            };
+            if let Some((memory_store, affinity_store)) = components {
+                if let Some(command) =
+                    super::memory::memory_commands::detect_memory_command(&normalized)
+                {
+                    let action = super::memory::memory_commands::handle_memory_command(
+                        &memory_store,
+                        &msg.user_id,
+                        &command,
+                    )
+                    .await;
+                    use super::memory::memory_commands::MemoryCommandAction;
+                    let reply_text = match action {
+                        MemoryCommandAction::Reply(text) => Some(text),
+                        MemoryCommandAction::ResumeAndReply(text) => Some(text),
+                        MemoryCommandAction::ForgetAndReply => {
+                            // アーカイブ + opt-out + affinity notes クリア (TS parity)
+                            let archived = memory_store.archive_user_entries(&msg.user_id).await;
+                            memory_store.set_memory_opt_out(&msg.user_id, true).await;
+                            let user_ref = super::affinity_store::AffinityUserRef {
+                                id: Some(msg.user_id.clone()),
+                                username: msg.username.clone(),
+                                host: msg.host.clone(),
+                                is_bot: false,
+                            };
+                            affinity_store.clear_notes(&user_ref).await;
+                            Some(super::memory::memory_commands::forget_confirm_reply(
+                                archived,
+                            ))
+                        }
+                    };
+                    if let Some(text) = reply_text {
+                        crate::util::reply_note(ctx, msg, text, None).await?;
+                        return Ok(MentionResult::handled());
+                    }
+                }
+            }
+        }
+
+        // followingOnly ゲート (TS parity — フォローしていないユーザーは拒否)
+        {
+            let require_following = cfg_path(&ctx.runtime.config, "aichat.followingOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if require_following && !check_is_master(ctx, msg) {
+                let bot_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
+                let is_following = if msg.user_id == bot_id {
+                    true
+                } else {
+                    ctx.runtime
+                        .api
+                        .api::<serde_json::Value>(
+                            "users/relation",
+                            &serde_json::json!({ "userId": msg.user_id }),
+                            true,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("isFollowing").and_then(|x| x.as_bool()))
+                        .unwrap_or(false)
+                };
+                if !is_following {
+                    tracing::info!(user = %msg.user_id, "user is not following; aichat rejected");
+                    crate::util::reply_note(
+                        ctx,
+                        msg,
+                        "あなたはaichatを実行する権限がありません。".to_string(),
+                        None,
+                    )
+                    .await?;
+                    return Ok(MentionResult::handled());
+                }
+            }
         }
 
         // 無視判定 (TS shouldIgnoreBeforeLlm parity)
@@ -2771,6 +2990,24 @@ impl AichatModule {
             history_repo.update(&update.session).await;
         } else {
             history_repo.insert(update.session.clone()).await;
+        }
+
+        // memory 抽出 (TS maybeExtractSessionMemory parity — interval 抽出)
+        {
+            let memory_store_opt = {
+                let g = self.state.lock().await;
+                g.as_ref().and_then(|st| st.memory_store.clone())
+            };
+            if let Some(memory_store) = memory_store_opt {
+                spawn_memory_extraction(
+                    ctx,
+                    &memory_store,
+                    &affinity_store_arc,
+                    &guard,
+                    &update.session,
+                    "interval",
+                );
+            }
         }
 
         Ok(MentionResult::handled())
