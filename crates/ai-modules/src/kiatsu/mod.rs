@@ -62,6 +62,28 @@ struct KiatsuData {
     posts_today: Option<i64>,
     #[serde(rename = "postsTodayKey", default)]
     posts_today_key: Option<String>,
+    /// wander 等の跨モジュール参照用サマリー (TS getCurrentPressureSummary parity)
+    #[serde(rename = "latestDelta3h", default)]
+    latest_delta3h: Option<f64>,
+    #[serde(rename = "observedAtLocal", default)]
+    observed_at_local: Option<String>,
+    #[serde(rename = "observedAtMs", default)]
+    observed_at_ms: Option<i64>,
+}
+
+/// 跨モジュール参照用の気圧サマリー (aichat wander から読む)
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct KiatsuPressureSummary {
+    #[serde(rename = "latestDelta3h", default)]
+    pub latest_delta3h: Option<f64>,
+    #[serde(rename = "observedAtLocal", default)]
+    pub observed_at_local: Option<String>,
+    #[serde(rename = "observedAtMs", default)]
+    pub observed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub alerting: Option<bool>,
+    #[serde(default)]
+    pub spot: Option<String>,
 }
 
 struct ForecastSnapshot {
@@ -534,6 +556,9 @@ async fn persist_state(ctx: &ModuleContext, st: &KiatsuState) {
         pending: Some(st.pending_alert),
         posts_today: Some(st.posts_today),
         posts_today_key: st.posts_today_key.clone(),
+        latest_delta3h: st.latest_delta3h,
+        observed_at_local: st.latest_forecast_fetched_at.clone(),
+        observed_at_ms: st.latest_observed_at_ms,
     };
     if let Err(e) = ctx.runtime.store.set_module_data("kiatsu", &data).await {
         tracing::warn!(error = %e, "kiatsu: failed to persist state");

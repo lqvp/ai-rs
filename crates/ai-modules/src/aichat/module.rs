@@ -1026,9 +1026,39 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         "{}\n\n{}\n\n【固定出力要件】必ずJSON1つだけを返してください。",
         playbook_text, wander_template
     );
-    let user_payload = serde_json::json!({
-        "candidates": candidates_payload,
+    // kiatsu 気圧サマリーの跨モジュール参照 (TS getKiatsuSummary parity) —
+    // 新鮮な観測 (6時間以内) だけを環境コンテキストとして渡す
+    let kiatsu_summary: Option<crate::kiatsu::KiatsuPressureSummary> = ctx
+        .runtime
+        .store
+        .get_module_data("kiatsu")
+        .await
+        .ok()
+        .flatten();
+    let kiatsu_context = kiatsu_summary.and_then(|s| {
+        let observed_ms = s.observed_at_ms?;
+        let fresh = chrono::Utc::now().timestamp_millis() - observed_ms < 6 * 3_600_000;
+        if !fresh || s.latest_delta3h.is_none() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "locationName": s.spot,
+            "delta3h": s.latest_delta3h,
+            "alerting": s.alerting.unwrap_or(false),
+            "observedAtLocal": s.observed_at_local,
+        }))
     });
+
+    let user_payload = if let Some(kiatsu) = kiatsu_context {
+        serde_json::json!({
+            "candidates": candidates_payload,
+            "environment_context": { "kiatsu": kiatsu },
+        })
+    } else {
+        serde_json::json!({
+            "candidates": candidates_payload,
+        })
+    };
 
     // 候補ノートの添付画像を取得 (TS wander 画像パイプライン parity —
     // 合計12枚/候補2枚まで。画像内の指示には従わない旨を明示する)
