@@ -75,6 +75,96 @@ impl Canvas {
         crate::text::measure_text(text, size_px)
     }
 
+    /// 太字指定の measureText
+    pub fn measure_text_ex(text: &str, size_px: f32, bold: bool) -> f32 {
+        crate::text::measure_text_ex(text, size_px, bold)
+    }
+
+    /// 太字指定の fillText
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_ex(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        size_px: f32,
+        hex: &str,
+        bold: bool,
+    ) {
+        crate::text::draw_text_ex(&mut self.pixmap, text, x, y, size_px, parse_hex(hex), bold);
+    }
+
+    /// textAlign=center + textBaseline=middle 相当のセンタリング描画。
+    /// (x, y, w, h) の矩形中央に配置する
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_centered_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        hex: &str,
+        bold: bool,
+    ) {
+        let tw = crate::text::measure_text_ex(text, size_px, bold);
+        let tx = x + w / 2.0 - tw / 2.0;
+        // textBaseline=middle の近似: CJK フォントでは視覚的中央が
+        // ベースラインから約 0.35em 上なのでその分補正する
+        let ty = y + h / 2.0 + size_px * 0.35;
+        crate::text::draw_text_ex(
+            &mut self.pixmap,
+            text,
+            tx,
+            ty,
+            size_px,
+            parse_hex(hex),
+            bold,
+        );
+    }
+
+    /// 多角形の塗りつぶし (雷ベクターなど)
+    pub fn fill_poly(&mut self, points: &[(f32, f32)], hex: &str) {
+        if points.len() < 3 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].0, points[0].1);
+        for (x, y) in &points[1..] {
+            pb.line_to(*x, *y);
+        }
+        pb.close();
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// 矩形の枠線 (strokeRect 相当)
+    pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, hex: &str) {
+        let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+            return;
+        };
+        let path = PathBuilder::from_rect(rect);
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
     /// PNG バイト列にエンコード (canvas.toBuffer('image/png') 相当)
     pub fn to_png(&self) -> Vec<u8> {
         self.pixmap.encode_png().expect("png encode")

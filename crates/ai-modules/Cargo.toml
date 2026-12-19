@@ -19,6 +19,7 @@ tracing.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
 regex = "1"
+toml.workspace = true
 emojis = "0.9"
 unicode-segmentation = "1"
 rand.workspace = true

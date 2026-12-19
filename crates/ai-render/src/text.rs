@@ -37,10 +37,18 @@ fn with_swash<R>(f: impl FnOnce(&mut SwashCache) -> R) -> R {
 
 /// measureText 相当: テキストのレイアウト幅 (px) を返す
 pub fn measure_text(text: &str, size_px: f32) -> f32 {
+    measure_text_ex(text, size_px, false)
+}
+
+/// 太字対応版
+pub fn measure_text_ex(text: &str, size_px: f32, bold: bool) -> f32 {
     with_font_system(|fs| {
         let metrics = Metrics::new(size_px, size_px * 1.3);
         let mut buffer = Buffer::new(fs, metrics);
-        let attrs = Attrs::new().family(Family::SansSerif);
+        let mut attrs = Attrs::new().family(Family::SansSerif);
+        if bold {
+            attrs = attrs.weight(cosmic_text::Weight::BOLD);
+        }
         buffer.set_text(fs, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(fs, false);
         let mut width = 0f32;
@@ -55,11 +63,28 @@ pub fn measure_text(text: &str, size_px: f32) -> f32 {
 /// ctx.font = '{size}px family' + fillText(text, x, y) のセマンティクスに合わせ、
 /// y はベースライン位置として扱う (@napi-rs/canvas と同じ)。
 pub fn draw_text(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, size_px: f32, color: Color) {
+    draw_text_ex(pixmap, text, x, y, size_px, color, false);
+}
+
+/// 太字対応版
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_ex(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    size_px: f32,
+    color: Color,
+    bold: bool,
+) {
     let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
     with_font_system(|fs| {
         let metrics = Metrics::new(size_px, size_px * 1.3);
         let mut buffer = Buffer::new(fs, metrics);
-        let attrs = Attrs::new().family(Family::SansSerif);
+        let mut attrs = Attrs::new().family(Family::SansSerif);
+        if bold {
+            attrs = attrs.weight(cosmic_text::Weight::BOLD);
+        }
         buffer.set_text(fs, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(fs, false);
 
