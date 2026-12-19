@@ -1,6 +1,7 @@
 //! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
 
 pub mod birthday;
+pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
@@ -61,6 +62,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         noting::NotingModule::new(),
         poll::PollModule::new(),
         time_signal::TimeSignalModule::new(),
+        chart::ChartModule::new(),
         maze::MazeModule::new(),
         keyword::KeywordModule::new(),
         info::InfoModule::new(),

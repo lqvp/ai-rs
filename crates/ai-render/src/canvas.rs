@@ -30,20 +30,49 @@ impl Canvas {
 
     /// lineCap='square' の線分。ctx.lineWidth 相当の太さを取る
     pub fn stroke_line(&mut self, ax: f32, ay: f32, bx: f32, by: f32, width: f32, hex: &str) {
+        self.stroke_line_ex(ax, ay, bx, by, width, hex, 1.0, tiny_skia::LineCap::Square);
+    }
+
+    /// alpha (globalAlpha 相当) と lineCap を指定できる版
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_line_ex(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        width: f32,
+        hex: &str,
+        alpha: f32,
+        cap: tiny_skia::LineCap,
+    ) {
         let mut pb = PathBuilder::new();
         pb.move_to(ax, ay);
         pb.line_to(bx, by);
         let Some(path) = pb.finish() else { return };
         let mut paint = Paint::default();
-        paint.set_color(parse_hex(hex));
+        let mut color = parse_hex(hex);
+        color.set_alpha(color.alpha() * alpha.clamp(0.0, 1.0));
+        paint.set_color(color);
         paint.anti_alias = true;
         let stroke = Stroke {
             width,
-            line_cap: tiny_skia::LineCap::Square,
+            line_cap: cap,
             ..Default::default()
         };
         self.pixmap
             .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// fillText 相当 (y はベースライン)。フォントは ./font.ttf 優先、
+    /// なければシステム (Noto Sans CJK 等) にフォールバック
+    pub fn draw_text(&mut self, text: &str, x: f32, y: f32, size_px: f32, hex: &str) {
+        crate::text::draw_text(&mut self.pixmap, text, x, y, size_px, parse_hex(hex));
+    }
+
+    /// measureText 相当
+    pub fn measure_text(text: &str, size_px: f32) -> f32 {
+        crate::text::measure_text(text, size_px)
     }
 
     /// PNG バイト列にエンコード (canvas.toBuffer('image/png') 相当)

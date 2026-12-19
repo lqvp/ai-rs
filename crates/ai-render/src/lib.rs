@@ -3,7 +3,9 @@
 //! モジュール (chart/kiatsu) で cosmic-text を追加する。
 
 pub mod canvas;
+pub mod text;
 pub mod uheprng;
 
 pub use canvas::Canvas;
+pub use tiny_skia::LineCap;
 pub use uheprng::UhePrng;
