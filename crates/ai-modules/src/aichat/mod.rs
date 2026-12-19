@@ -35,6 +35,7 @@ pub mod tools;
 pub mod turn_controller;
 pub mod types;
 pub mod url_context;
+pub mod wander;
 pub mod wander_scheduler;
 pub mod wander_store;
 pub mod web;
