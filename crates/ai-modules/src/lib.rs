@@ -1,5 +1,6 @@
 //! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
 
+pub mod aichat;
 pub mod birthday;
 pub mod chart;
 pub mod check_custom_emojis;
