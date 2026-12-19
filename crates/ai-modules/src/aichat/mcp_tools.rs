@@ -984,8 +984,7 @@ for line in sys.stdin:
         resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "echo-ok"}]}}
     else:
         resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
-    sys.stdout.write(json.dumps(resp) + "
-")
+    sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#,
         )
