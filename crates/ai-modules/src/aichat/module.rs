@@ -1261,10 +1261,14 @@ impl AichatModule {
                 //  プライバシー影響が大きいためこちらで防衛する)
                 let mut restrictive: Option<String> = None;
                 for m in &batch.messages {
-                    let v = m.visibility.clone();
+                    // visibility を持たないメッセージ (チャット/DM) は fold から除外する。
+                    // None を specified 扱いすると DM 会話の返信が宛先なし specified 化して壊れる
+                    let Some(v) = m.visibility.clone() else {
+                        continue;
+                    };
                     restrictive = Some(super::chat_handler::merge_restrictive_visibility(
                         restrictive.as_deref(),
-                        v.as_deref(),
+                        Some(v.as_str()),
                     ));
                 }
                 if let Some(r) = restrictive {
