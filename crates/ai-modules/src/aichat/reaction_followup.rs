@@ -126,7 +126,7 @@ impl UserReplyMarkers {
 
     pub async fn mark(&self, note_id: &str, user_id: &str, now_ms: i64) {
         let mut map = self.inner.lock().await;
-        map.retain(|_, ts| now_ms - ts <= USER_REPLY_MARKER_TTL_MS);
+        map.retain(|_, ts| now_ms - *ts <= USER_REPLY_MARKER_TTL_MS);
         map.insert(format!("{note_id}:{user_id}"), now_ms);
     }
 
