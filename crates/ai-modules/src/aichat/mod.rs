@@ -4,6 +4,7 @@
 
 pub mod affinity_store;
 pub mod constants;
+pub mod conversation_horizon;
 pub mod engagement;
 pub mod history_repository;
 pub mod json_file_store;
