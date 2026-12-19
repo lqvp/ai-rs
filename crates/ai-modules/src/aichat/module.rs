@@ -3433,7 +3433,8 @@ impl AichatModule {
             integrations: &integrations,
             guard: guard.clone(),
             is_master,
-            is_verified_master_user_id: is_master,
+            // 厳密検証は username フォールバックを含まない専用ロジック (TS parity)
+            is_verified_master_user_id: is_verified_master_user_id(&ctx.runtime.config, msg),
             user_id: Some(msg.user_id.clone()),
             is_chat: msg.is_chat,
             note_id: Some(msg.id.clone()),
