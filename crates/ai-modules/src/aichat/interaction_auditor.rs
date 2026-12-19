@@ -59,7 +59,11 @@ pub fn parse_audit_response(
         None
     };
 
-    InteractionAuditResult { reaction, delta, note }
+    InteractionAuditResult {
+        reaction,
+        delta,
+        note,
+    }
 }
 
 /// 発言の監査 (TS auditInteraction parity)
@@ -98,8 +102,8 @@ pub async fn audit_interaction(
         };
     }
 
-    let can_update_note = params.allow_note_update
-        && trimmed_text.chars().count() >= MIN_USER_TEXT_FOR_NOTE;
+    let can_update_note =
+        params.allow_note_update && trimmed_text.chars().count() >= MIN_USER_TEXT_FOR_NOTE;
 
     let system = format!(
         "{}\n【固定出力要件】必ずJSON1つだけを返してください。",
@@ -132,5 +136,9 @@ pub async fn audit_interaction(
     let Some(result) = call_structured_json(ctx, guard, &options).await else {
         return fallback;
     };
-    parse_audit_response(&serde_json::Value::Object(result), params.allow_reaction, can_update_note)
+    parse_audit_response(
+        &serde_json::Value::Object(result),
+        params.allow_reaction,
+        can_update_note,
+    )
 }

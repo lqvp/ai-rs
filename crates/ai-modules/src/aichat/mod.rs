@@ -7,6 +7,7 @@ pub mod constants;
 pub mod conversation_horizon;
 pub mod emoji_catalog;
 pub mod engagement;
+pub mod guardrails;
 pub mod history_repository;
 pub mod interaction_auditor;
 pub mod json_file_store;

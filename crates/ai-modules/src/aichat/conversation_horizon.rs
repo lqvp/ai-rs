@@ -27,7 +27,8 @@ fn closing_signal_pattern() -> regex::Regex {
 }
 
 fn emoji_only_pattern() -> regex::Regex {
-    regex::Regex::new(r"^[\p{Extended_Pictographic}\p{Emoji_Component}\s\u{FE0F}\u{200D}]+$").unwrap()
+    regex::Regex::new(r"^[\p{Extended_Pictographic}\p{Emoji_Component}\s\u{FE0F}\u{200D}]+$")
+        .unwrap()
 }
 
 fn retraction_pattern() -> regex::Regex {
@@ -35,7 +36,8 @@ fn retraction_pattern() -> regex::Regex {
 }
 
 fn explicit_question_pattern() -> regex::Regex {
-    regex::Regex::new(r"[?？]|教えて|調べて|って何|とは$|どう(?:思う|すれば|したら|やって)").unwrap()
+    regex::Regex::new(r"[?？]|教えて|調べて|って何|とは$|どう(?:思う|すれば|したら|やって)")
+        .unwrap()
 }
 
 pub fn is_user_retraction_text(text: &str) -> bool {
@@ -100,7 +102,11 @@ pub fn evaluate_conversation_horizon(params: &HorizonParams) -> ConversationHori
 
     let recent_window: Vec<&ChatHistoryItem> = history
         .iter()
-        .filter(|item| item.at.map(|at| now_ms - at <= TEN_MINUTES_MS).unwrap_or(true))
+        .filter(|item| {
+            item.at
+                .map(|at| now_ms - at <= TEN_MINUTES_MS)
+                .unwrap_or(true)
+        })
         .collect();
     let consecutive_bot_turns = recent_window
         .iter()

@@ -56,15 +56,32 @@ fn normalize_cache_file(raw: serde_json::Value) -> EmojiCacheFile {
                         aliases: e
                             .get("aliases")
                             .and_then(|a| a.as_array())
-                            .map(|arr| arr.iter().filter_map(|a| a.as_str().map(|s| s.to_string())).collect())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
                             .unwrap_or_default(),
-                        category: e.get("category").and_then(|c| c.as_str()).map(|s| s.to_string()),
-                        local_only: e.get("localOnly").and_then(|l| l.as_bool()).unwrap_or(false),
-                        is_sensitive: e.get("isSensitive").and_then(|s| s.as_bool()).unwrap_or(false),
+                        category: e
+                            .get("category")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.to_string()),
+                        local_only: e
+                            .get("localOnly")
+                            .and_then(|l| l.as_bool())
+                            .unwrap_or(false),
+                        is_sensitive: e
+                            .get("isSensitive")
+                            .and_then(|s| s.as_bool())
+                            .unwrap_or(false),
                         role_ids: e
                             .get("roleIdsThatCanBeUsedThisEmojiAsReaction")
                             .and_then(|r| r.as_array())
-                            .map(|arr| arr.iter().filter_map(|r| r.as_str().map(|s| s.to_string())).collect()),
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|r| r.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            }),
                     })
                 })
                 .collect()
@@ -80,31 +97,87 @@ fn nsfw_re() -> regex::Regex {
 /// コンテキスト→連想ステム (TS CONTEXT_STEMS parity)
 fn context_stems() -> Vec<(regex::Regex, Vec<&'static str>)> {
     vec![
-        (regex::Regex::new(r"(?i)ありがと|感謝|助か|たすか|礼").unwrap(), vec!["arigato", "thank", "kansha", "heart"]),
-        (regex::Regex::new(r"(?i)おはよ|朝").unwrap(), vec!["ohayo", "morning", "sun"]),
-        (regex::Regex::new(r"(?i)おやすみ|寝|眠|ねむ").unwrap(), vec!["oyasumi", "sleep", "nemui", "zzz", "futon"]),
-        (regex::Regex::new(r"(?i)草|笑|わろ|ｗ|w{2,}").unwrap(), vec!["kusa", "wara", "lol", "smile", "niyari"]),
-        (regex::Regex::new(r"(?i)飯|ご飯|ごはん|食べ|美味|うま|ランチ|夕飯|朝飯").unwrap(), vec!["meshi", "food", "oishii", "gohan", "yummy", "ramen", "curry"]),
-        (regex::Regex::new(r"(?i)おめでと|祝|誕生日|合格|記念").unwrap(), vec!["omedeto", "congrats", "iwai", "party", "クラッカー"]),
-        (regex::Regex::new(r"(?i)疲|つかれ|しんど|仕事|残業|無理").unwrap(), vec!["otsukare", "pien", "iyashi", "coffee", "care"]),
-        (regex::Regex::new(r"(?i)猫|ねこ|にゃ|ぬこ").unwrap(), vec!["neko", "cat", "nyan", "nya"]),
-        (regex::Regex::new(r"(?i)犬|いぬ|わん").unwrap(), vec!["inu", "dog", "wan"]),
-        (regex::Regex::new(r"(?i)可愛|かわい|尊|すき|好き|推").unwrap(), vec!["kawaii", "cute", "love", "suki", "heart", "toutoi"]),
-        (regex::Regex::new(r"(?i)すご|凄|神|えら|偉|天才|最高").unwrap(), vec!["sugoi", "kami", "erai", "star", "sparkle", "saikou"]),
-        (regex::Regex::new(r"(?i)応援|頑張|がんば|ファイト").unwrap(), vec!["ouen", "ganba", "fight", "yoshi"]),
-        (regex::Regex::new(r"(?i)驚|えっ|まじ|マジ|びっくり").unwrap(), vec!["ee", "bikkuri", "surprise", "shock"]),
-        (regex::Regex::new(r"(?i)悲|泣|つら|ぴえん").unwrap(), vec!["cry", "sad", "pien", "yoshiyoshi"]),
-        (regex::Regex::new(r"(?i)お茶|コーヒー|紅茶|酒|飲").unwrap(), vec!["tea", "coffee", "drink", "kanpai"]),
-        (regex::Regex::new(r"(?i)おつかれ|お疲れ").unwrap(), vec!["otsukare", "otsu"]),
-        (regex::Regex::new(r"(?i)わか|理解|なるほど").unwrap(), vec!["wakaru", "naruhodo", "sorena", "nod"]),
-        (regex::Regex::new(r"(?i)よし|やるぞ").unwrap(), vec!["yoshi", "ok", "good"]),
+        (
+            regex::Regex::new(r"(?i)ありがと|感謝|助か|たすか|礼").unwrap(),
+            vec!["arigato", "thank", "kansha", "heart"],
+        ),
+        (
+            regex::Regex::new(r"(?i)おはよ|朝").unwrap(),
+            vec!["ohayo", "morning", "sun"],
+        ),
+        (
+            regex::Regex::new(r"(?i)おやすみ|寝|眠|ねむ").unwrap(),
+            vec!["oyasumi", "sleep", "nemui", "zzz", "futon"],
+        ),
+        (
+            regex::Regex::new(r"(?i)草|笑|わろ|ｗ|w{2,}").unwrap(),
+            vec!["kusa", "wara", "lol", "smile", "niyari"],
+        ),
+        (
+            regex::Regex::new(r"(?i)飯|ご飯|ごはん|食べ|美味|うま|ランチ|夕飯|朝飯").unwrap(),
+            vec![
+                "meshi", "food", "oishii", "gohan", "yummy", "ramen", "curry",
+            ],
+        ),
+        (
+            regex::Regex::new(r"(?i)おめでと|祝|誕生日|合格|記念").unwrap(),
+            vec!["omedeto", "congrats", "iwai", "party", "クラッカー"],
+        ),
+        (
+            regex::Regex::new(r"(?i)疲|つかれ|しんど|仕事|残業|無理").unwrap(),
+            vec!["otsukare", "pien", "iyashi", "coffee", "care"],
+        ),
+        (
+            regex::Regex::new(r"(?i)猫|ねこ|にゃ|ぬこ").unwrap(),
+            vec!["neko", "cat", "nyan", "nya"],
+        ),
+        (
+            regex::Regex::new(r"(?i)犬|いぬ|わん").unwrap(),
+            vec!["inu", "dog", "wan"],
+        ),
+        (
+            regex::Regex::new(r"(?i)可愛|かわい|尊|すき|好き|推").unwrap(),
+            vec!["kawaii", "cute", "love", "suki", "heart", "toutoi"],
+        ),
+        (
+            regex::Regex::new(r"(?i)すご|凄|神|えら|偉|天才|最高").unwrap(),
+            vec!["sugoi", "kami", "erai", "star", "sparkle", "saikou"],
+        ),
+        (
+            regex::Regex::new(r"(?i)応援|頑張|がんば|ファイト").unwrap(),
+            vec!["ouen", "ganba", "fight", "yoshi"],
+        ),
+        (
+            regex::Regex::new(r"(?i)驚|えっ|まじ|マジ|びっくり").unwrap(),
+            vec!["ee", "bikkuri", "surprise", "shock"],
+        ),
+        (
+            regex::Regex::new(r"(?i)悲|泣|つら|ぴえん").unwrap(),
+            vec!["cry", "sad", "pien", "yoshiyoshi"],
+        ),
+        (
+            regex::Regex::new(r"(?i)お茶|コーヒー|紅茶|酒|飲").unwrap(),
+            vec!["tea", "coffee", "drink", "kanpai"],
+        ),
+        (
+            regex::Regex::new(r"(?i)おつかれ|お疲れ").unwrap(),
+            vec!["otsukare", "otsu"],
+        ),
+        (
+            regex::Regex::new(r"(?i)わか|理解|なるほど").unwrap(),
+            vec!["wakaru", "naruhodo", "sorena", "nod"],
+        ),
+        (
+            regex::Regex::new(r"(?i)よし|やるぞ").unwrap(),
+            vec!["yoshi", "ok", "good"],
+        ),
     ]
 }
 
 const STAPLE_HINTS: [&str; 23] = [
-    "like", "love", "heart", "good", "nice", "smile", "happy", "laugh", "nod", "wai",
-    "yoshi", "naruhodo", "wakaru", "otsukare", "kawaii", "sugoi", "arigato", "kusa",
-    "ok", "clap", "star", "sparkle", "iine",
+    "like", "love", "heart", "good", "nice", "smile", "happy", "laugh", "nod", "wai", "yoshi",
+    "naruhodo", "wakaru", "otsukare", "kawaii", "sugoi", "arigato", "kusa", "ok", "clap", "star",
+    "sparkle", "iine",
 ];
 
 fn sample_shuffled<T: Clone>(items: &[T], count: usize) -> Vec<T> {
@@ -130,16 +203,29 @@ fn now_ms() -> i64 {
 }
 
 impl EmojiCatalog {
-    pub fn new(cache_file_path: PathBuf, cache_ttl_hours: i64, nsfw_categories: Vec<String>) -> Self {
+    pub fn new(
+        cache_file_path: PathBuf,
+        cache_ttl_hours: i64,
+        nsfw_categories: Vec<String>,
+    ) -> Self {
         Self {
-            store: Arc::new(JsonFileStore::new(cache_file_path, default_cache, normalize_cache_file, false)),
+            store: Arc::new(JsonFileStore::new(
+                cache_file_path,
+                default_cache,
+                normalize_cache_file,
+                false,
+            )),
             cache_ttl_ms: cache_ttl_hours * 3600_000,
             nsfw_categories_lower: nsfw_categories.iter().map(|c| c.to_lowercase()).collect(),
         }
     }
 
     pub async fn cached_emojis(&self) -> Vec<EmojiCatalogItem> {
-        self.store.load().await.map(|f| f.emojis).unwrap_or_default()
+        self.store
+            .load()
+            .await
+            .map(|f| f.emojis)
+            .unwrap_or_default()
     }
 
     pub async fn needs_refresh(&self) -> bool {
@@ -210,10 +296,8 @@ impl EmojiCatalog {
             return Vec::new();
         }
 
-        let recent_set: std::collections::HashSet<String> = recent_emojis
-            .iter()
-            .map(|e| e.to_lowercase())
-            .collect();
+        let recent_set: std::collections::HashSet<String> =
+            recent_emojis.iter().map(|e| e.to_lowercase()).collect();
         let mut chosen: Vec<&EmojiCatalogItem> = Vec::new();
         let mut chosen_names = std::collections::HashSet::new();
 
@@ -328,9 +412,10 @@ impl EmojiCatalog {
                 }
                 return Some(format!(":{}:", exact.name));
             }
-            if let Some(by_alias) = safe.iter().find(|e| {
-                e.aliases.iter().any(|a| a.to_lowercase() == lower)
-            }) {
+            if let Some(by_alias) = safe
+                .iter()
+                .find(|e| e.aliases.iter().any(|a| a.to_lowercase() == lower))
+            {
                 if !is_remote_note || !by_alias.local_only {
                     return Some(format!(":{}:", by_alias.name));
                 }
