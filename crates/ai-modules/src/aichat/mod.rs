@@ -2,6 +2,7 @@
 //! LLM エージェント基盤: OpenAI 互換クライアント・ツール呼び出し・
 //! 長期記憶・自律行動 (wander/auto-note)・会話パイプライン。
 
+pub mod affinity_store;
 pub mod constants;
 pub mod json_file_store;
 pub mod llm_usage_guard;
