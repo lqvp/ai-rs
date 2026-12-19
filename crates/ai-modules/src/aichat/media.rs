@@ -137,12 +137,22 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         {
             continue;
         }
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
-        if bytes.len() > MAX_BYTES {
+        use futures_util::StreamExt;
+        let mut stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut too_large = false;
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else { break };
+            if buf.len() + chunk.len() > MAX_BYTES {
+                too_large = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if too_large {
             continue;
         }
+        let bytes = buf;
         let Some(detected) = detect_image_type(&bytes) else {
             continue;
         };

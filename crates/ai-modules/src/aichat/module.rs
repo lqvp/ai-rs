@@ -2430,14 +2430,42 @@ impl AichatModule {
         now_ms: i64,
     ) -> anyhow::Result<MentionResult> {
         // セッションロック (TS parity — 同一セッションの並行ターンを直列化し、
-        // history の read-modify-write 競合を防ぐ)
+        // history の read-modify-write 競合を防ぐ)。
+        // TS parity — lockKey は sessionId 優先、なければ chat:userId または msg.id。
+        // そのためロック前にセッションを軽く事前解決する (再検索はロック後に行う)
+        let pre_session = {
+            let guard = self.state.lock().await;
+            match guard.as_ref() {
+                Some(st) => {
+                    let history_repo = st.history.clone();
+                    drop(guard);
+                    find_context_session(
+                        &history_repo,
+                        None,
+                        msg.is_chat,
+                        &msg.user_id,
+                        msg.reply_id.as_deref(),
+                    )
+                    .await
+                }
+                None => None,
+            }
+        };
+        let lock_key = pre_session
+            .as_ref()
+            .and_then(|s| s.session_id.clone())
+            .unwrap_or_else(|| {
+                if msg.is_chat {
+                    format!("chat:{}", msg.user_id)
+                } else {
+                    msg.id.clone()
+                }
+            });
         let session_lock = {
             let guard = self.state.lock().await;
             guard.as_ref().map(|st| {
-                // lock key は reply 継続なら reply_id、それ以外は user_id
-                let key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
                 let locks = st.session_locks.clone();
-                (locks, key)
+                (locks, lock_key.clone())
             })
         };
         // 割り込み判定 (TS interruptedByActiveTurn parity) — ロック取得前に
@@ -2449,7 +2477,7 @@ impl AichatModule {
         };
         // 生成中ターンの中断 (TS tryAbortGenerating parity) —
         // 新着発言で生成中なら中断してマージ再生成へ進む
-        let turn_key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
+        let turn_key = lock_key.clone();
         let abort_gate_window = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
             .and_then(|v| v.as_integer())
             .unwrap_or(0);
@@ -2803,15 +2831,45 @@ impl AichatModule {
                     || (item.speaker_user_id.is_none() && msg.is_chat);
                 is_direct_turn && memory_ref_re.is_match(&item.content)
             });
-        let has_third_party_context = msg.quote_id.is_some()
-            || history_items.iter().any(|item| {
-                item.role == "user"
-                    && item.context_only == Some(true)
-                    && item
-                        .speaker_user_id
-                        .as_deref()
-                        .is_some_and(|id| id != msg.user_id)
-            });
+        // 第三者コンテキスト検出 (TS providers/openai.ts parity) —
+        // 返信チェーン/引用/履歴のいずれかに第三者発言が混ざる場合、
+        // memory ツールやリアクションツールを開放しない (注入/漏えい防止)
+        let bot_user_id = ctx.runtime.self_user_id.as_deref().unwrap_or("");
+        let has_third_party_reply_chain = exist
+            .timeline_context
+            .as_ref()
+            .and_then(|tc| tc.reply_chain.as_ref())
+            .map(|chain| {
+                chain.iter().any(|note| match &note.user_id {
+                    None => true,
+                    Some(id) if *id == msg.user_id => false,
+                    Some(id) if id.as_str() == bot_user_id && !bot_user_id.is_empty() => false,
+                    Some(_) => true,
+                })
+            })
+            .unwrap_or(false);
+        let has_quoted_context = history_items.iter().any(|item| {
+            item.role == "user"
+                && item
+                    .content
+                    .starts_with("ユーザーが与えた前情報である、引用された文章:")
+        });
+        let has_third_party_history = history_items.iter().any(|item| {
+            if item.role != "user" || item.context_only == Some(true) {
+                return false;
+            }
+            match &item.speaker_user_id {
+                // speakerUserId が無い旧履歴は判別不能のため第三者扱い (DMは例外)
+                None => !msg.is_chat,
+                Some(id) if *id == msg.user_id => false,
+                Some(id) if id.as_str() == bot_user_id && !bot_user_id.is_empty() => false,
+                Some(_) => true,
+            }
+        });
+        let has_third_party_context = has_third_party_reply_chain
+            || has_quoted_context
+            || has_third_party_history
+            || msg.quote_id.is_some();
 
         let memory_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.readEnabled")
             .and_then(|v| v.as_bool())

@@ -61,7 +61,15 @@ pub fn build_reply_chain_context(
     let filtered: Vec<(String, String)> = unique
         .iter()
         .filter(|note| note.id != current_note_id)
-        .filter_map(|note| note.text.clone().map(|t| (t, note.user_id.clone())))
+        .filter_map(|note| {
+            // TS parity — contextNoteText 相当の可視性フィルタを通す
+            context_note_text(
+                note.local_only,
+                note.visibility.as_deref(),
+                note.text.as_deref(),
+            )
+            .map(|t| (t, note.user_id.clone()))
+        })
         .collect();
 
     let start = filtered.len().saturating_sub(limit);
