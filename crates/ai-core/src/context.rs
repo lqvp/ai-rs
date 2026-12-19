@@ -177,6 +177,22 @@ impl ModuleContext {
             .await
     }
 
+    /// モジュールデータの read-modify-write をストアスレッド上で不可分に行う。
+    /// ノート処理はノート毎に並行タスクで走るため、get→mutate→set を
+    /// ばらばらに行うと後勝ちで他ユーザーの更新が消える。
+    /// クロージャには最新値 (なければ None) が渡され、(新値, 結果) を返す。
+    pub async fn update_data<T, R, F>(&self, f: F) -> Result<R, ai_store::StoreError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+        F: FnOnce(Option<T>) -> (T, R) + Send + 'static,
+        R: Send + 'static,
+    {
+        self.runtime
+            .store
+            .update_module_data::<T, R, F>(self.module_name, f)
+            .await
+    }
+
     /// モジュールデータの保存。
     pub async fn set_data<T: serde::Serialize + Send + 'static>(
         &self,

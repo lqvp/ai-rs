@@ -123,11 +123,14 @@ fn schedule_next(ctx: &ModuleContext, delay: std::time::Duration) {
             .config
             .update_checker
             .interval_minutes
-            .unwrap_or(60);
-        schedule_next(
-            &task_ctx,
-            std::time::Duration::from_secs(interval_mins * 60),
-        );
+            .unwrap_or(60.0);
+        // 小数を許容しつつ、非有限値や非正数・過小値は丸めて最低 1 秒とする
+        let secs = if interval_mins.is_finite() && interval_mins > 0.0 {
+            (interval_mins * 60.0).round().max(1.0) as u64
+        } else {
+            3600
+        };
+        schedule_next(&task_ctx, std::time::Duration::from_secs(secs));
     });
 }
 

@@ -100,7 +100,9 @@ pub struct UpdateCheckerConfig {
     #[serde(default)]
     pub repository: Option<String>,
     #[serde(default)]
-    pub interval_minutes: Option<u64>,
+    /// TS 版は正の数全般 (小数含む) を許可するため f64。
+    /// 実行時に秒へ変換して丸める。
+    pub interval_minutes: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

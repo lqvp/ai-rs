@@ -92,27 +92,35 @@ impl Module for GuessingGameModule {
             return Ok(MentionResult::Pass);
         }
 
-        let games = Self::load_games(ctx).await;
-        let in_progress = games.games.get(&msg.user_id).is_some_and(|g| !g.is_ended);
-        if in_progress {
+        use rand::Rng;
+        let secret = rand::rng().random_range(0..100i64);
+        let now = chrono::Utc::now().timestamp_millis();
+        let user_id = msg.user_id.clone();
+        // 並行して走る他ユーザー・他ノートの更新を消さないよう、
+        // 進行中判定と挿入をストアスレッド上で不可分に行う
+        let inserted = ctx
+            .update_data::<GamesData, bool, _>(move |cur| {
+                let mut data = cur.unwrap_or_default();
+                let in_progress = data.games.get(&user_id).is_some_and(|g| !g.is_ended);
+                if !in_progress {
+                    data.games.insert(
+                        user_id,
+                        GameState {
+                            secret,
+                            tries: Vec::new(),
+                            is_ended: false,
+                            started_at: now,
+                            ended_at: None,
+                        },
+                    );
+                }
+                (data, !in_progress)
+            })
+            .await?;
+        if !inserted {
             crate::util::reply_note(ctx, msg, Self::serif(ctx, "started", &[]), None).await?;
             return Ok(MentionResult::handled());
         }
-
-        use rand::Rng;
-        let secret = rand::rng().random_range(0..100i64);
-        let mut games = games;
-        games.games.insert(
-            msg.user_id.clone(),
-            GameState {
-                secret,
-                tries: Vec::new(),
-                is_ended: false,
-                started_at: chrono::Utc::now().timestamp_millis(),
-                ended_at: None,
-            },
-        );
-        ctx.set_data(&games).await?;
 
         let reply =
             crate::util::reply_note(ctx, msg, Self::serif(ctx, "started", &[]), None).await?;
@@ -137,18 +145,33 @@ impl Module for GuessingGameModule {
             return Ok(ContextResult::Pass);
         };
 
-        let mut games = Self::load_games(ctx).await;
-        let Some(game) = games.games.get_mut(&msg.user_id).filter(|g| !g.is_ended) else {
-            Self::unsubscribe(ctx, key, msg.is_chat).await;
-            return Ok(ContextResult::handled());
-        };
-
         if text.contains("やめ") {
-            game.is_ended = true;
-            game.ended_at = Some(chrono::Utc::now().timestamp_millis());
+            // 終了フラグを先に不可分更新してから通知する
+            let now = chrono::Utc::now().timestamp_millis();
+            let user_id = msg.user_id.clone();
+            let existed = ctx
+                .update_data::<GamesData, bool, _>(move |cur| {
+                    let mut data = cur.unwrap_or_default();
+                    let mut found = false;
+                    if let Some(game) = data.games.get_mut(&user_id).filter(|g| !g.is_ended) {
+                        game.is_ended = true;
+                        game.ended_at = Some(now);
+                        found = true;
+                    }
+                    (data, found)
+                })
+                .await?;
             crate::util::reply_note(ctx, msg, Self::serif(ctx, "cancel", &[]), None).await?;
             Self::unsubscribe(ctx, key, msg.is_chat).await;
-            let _ = ctx.set_data(&games).await;
+            if !existed {
+                tracing::debug!("guessing-game: cancel for missing game");
+            }
+            return Ok(ContextResult::handled());
+        }
+
+        let games = Self::load_games(ctx).await;
+        if !games.games.get(&msg.user_id).is_some_and(|g| !g.is_ended) {
+            Self::unsubscribe(ctx, key, msg.is_chat).await;
             return Ok(ContextResult::handled());
         }
 
@@ -173,27 +196,59 @@ impl Module for GuessingGameModule {
         }
 
         let g: i64 = digits.parse().unwrap_or(0);
-        let firsttime = !game.tries.contains(&g);
-        game.tries.push(g);
 
+        // 回答の記録と結果判定を不可分に行う (並行ノート処理での更新消失を防ぐ)
+        let now = chrono::Utc::now().timestamp_millis();
+        let user_id = msg.user_id.clone();
+        let outcome = ctx
+            .update_data::<GamesData, Option<(bool, i8, usize)>, _>(move |cur| {
+                let mut data = cur.unwrap_or_default();
+                let result =
+                    if let Some(game) = data.games.get_mut(&user_id).filter(|g2| !g2.is_ended) {
+                        let firsttime = !game.tries.contains(&g);
+                        game.tries.push(g);
+                        // cmp: -1=secret smaller (less), 0=hit, 1=secret bigger (grater)
+                        let cmp = if game.secret < g {
+                            -1i8
+                        } else if game.secret > g {
+                            1i8
+                        } else {
+                            0i8
+                        };
+                        let end = cmp == 0;
+                        if end {
+                            game.is_ended = true;
+                            game.ended_at = Some(now);
+                        }
+                        Some((firsttime, cmp, game.tries.len()))
+                    } else {
+                        None
+                    };
+                (data, result)
+            })
+            .await?;
+
+        let Some((firsttime, cmp, tries)) = outcome else {
+            // ゲームが既に終わっていた/消えていた場合はコンテキストを閉じる
+            Self::unsubscribe(ctx, key, msg.is_chat).await;
+            return Ok(ContextResult::handled());
+        };
+
+        let end = cmp == 0;
         let num = g.to_string();
-        let (text, end) = if game.secret < g {
+        let text = if cmp == -1 {
             let key = if firsttime { "less" } else { "lessAgain" };
-            (Self::serif(ctx, key, &[("num", &num)]), false)
-        } else if game.secret > g {
+            Self::serif(ctx, key, &[("num", &num)])
+        } else if cmp == 1 {
             let key = if firsttime { "grater" } else { "graterAgain" };
-            (Self::serif(ctx, key, &[("num", &num)]), false)
+            Self::serif(ctx, key, &[("num", &num)])
         } else {
-            let tries = game.tries.len().to_string();
-            (Self::serif(ctx, "congrats", &[("tries", &tries)]), true)
+            Self::serif(ctx, "congrats", &[("tries", &tries.to_string())])
         };
 
         if end {
-            game.is_ended = true;
-            game.ended_at = Some(chrono::Utc::now().timestamp_millis());
             Self::unsubscribe(ctx, key, msg.is_chat).await;
         }
-        let _ = ctx.set_data(&games).await;
 
         let reply = crate::util::reply_note(ctx, msg, text, None).await?;
         if !end {
