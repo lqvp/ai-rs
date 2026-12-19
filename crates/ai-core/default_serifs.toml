@@ -248,3 +248,17 @@ other = "今日も一日がんばりましょう♪"
 
 [emoji]
 suggest = "こんなのはどうですか？→{emoji}"
+
+[reversi]
+ok = "良いですよ～"
+decline = "ごめんなさい、今リバーシはするなと言われてます..."
+started = "対局を{name}と始めました！ (強さ{strength})"
+startedSettai = "({name}の接待を始めました)"
+iWon = "{name}に勝ちました♪"
+iWonButSettai = "({name}に接待で勝っちゃいました...)"
+iLose = "{name}に負けました..."
+iLoseButSettai = "({name}に接待で負けてあげました...♪)"
+drawn = "{name}と引き分けました～"
+drawnSettai = "({name}に接待で引き分けました...)"
+youSurrendered = "{name}が投了しちゃいました"
+settaiButYouSurrendered = "({name}を接待していたら投了されちゃいました... ごめんなさい)"
