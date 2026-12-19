@@ -18,6 +18,7 @@ pub mod misskey_tools;
 pub mod openai_settings;
 pub mod operational_log;
 pub mod playbook;
+pub mod presence_signaler;
 pub mod prompt_builder;
 pub mod prompt_templates;
 pub mod providers;
