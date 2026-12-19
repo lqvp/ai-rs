@@ -27,6 +27,7 @@ pub mod update_checker;
 pub mod util;
 pub mod valentine;
 pub mod vocabulary;
+pub mod weather;
 pub mod welcome;
 
 use ai_core::Module;
@@ -53,6 +54,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         talk::TalkModule::new(),
         dice::DiceModule::new(),
         ping::PingModule::new(),
+        weather::WeatherModule::new(),
         welcome::WelcomeModule::new(),
         server::ServerModule::new(),
         follow::FollowModule::new(),
