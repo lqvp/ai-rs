@@ -347,6 +347,7 @@ async fn handle_reaction_notification(
         // ロックを保持したまま LLM 呼び出しをすると、ユーザーの返信マーカー
         // 記録 (on_context_reply) がブロックされ追いリプ抑制が効かなくなる
         let (
+            followup_locks,
             history_repo,
             playbook_loader,
             llm_guard,
@@ -357,6 +358,7 @@ async fn handle_reaction_notification(
             let guard = state_ref2.lock().await;
             match guard.as_ref() {
                 Some(state) => (
+                    state.session_locks.clone(),
                     state.history.clone(),
                     state.playbook_loader.clone(),
                     state.llm_guard.clone(),
@@ -370,6 +372,7 @@ async fn handle_reaction_notification(
         let guardrail_config = build_guardrail_config(&ctx2.runtime.config);
         super::reaction_followup::execute_follow_up(
             &ctx2,
+            &followup_locks,
             &history_repo,
             &playbook_loader,
             &llm_guard,

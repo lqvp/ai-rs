@@ -417,7 +417,10 @@ impl StdioMcpClient {
                 .map_err(|e| format!("MCP stdio write failed: {e}"))?;
             stdin.flush().await.map_err(|e| e.to_string())?;
         }
-        let reader = guard.reader.as_mut().ok_or("MCP stdio stdout closed")?;
+        // stdin/reader は別フィールドの分割借用として同時に持つ
+        let guard_ref = &mut *guard;
+        let reader = guard_ref.reader.as_mut().ok_or("MCP stdio stdout closed")?;
+        let mut stdin_ref = guard_ref.stdin.as_mut();
         let timeout = std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3);
         let read_loop = async {
             loop {
@@ -432,9 +435,25 @@ impl StdioMcpClient {
                 let Ok(parsed) = serde_json::from_str::<serde_json::Value>(buf.trim()) else {
                     continue;
                 };
-                // method を持つものはサーバーからのリクエスト/通知 (ping 等) で
-                // レスポンスではない — id が衝突していても誤認しないよう読み飛ばす
+                // method を持つものはサーバーからのリクエスト/通知でレスポンスではない。
+                // ping には空 result で応答し (応答しないとサーバー側が切断しうる)、
+                // それ以外は読み飛ばす
                 if parsed.get("method").is_some() {
+                    if parsed.get("method").and_then(|m| m.as_str()) == Some("ping") {
+                        if let Some(ping_id) = parsed.get("id").and_then(|i| i.as_i64()) {
+                            let pong = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": ping_id,
+                                "result": {},
+                            });
+                            if let Some(stdin) = stdin_ref.as_deref_mut() {
+                                use tokio::io::AsyncWriteExt;
+                                let line = serde_json::to_string(&pong).unwrap_or_default();
+                                let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
+                                let _ = stdin.flush().await;
+                            }
+                        }
+                    }
                     continue;
                 }
                 // id のない通知や別 id のレスポンスは読み飛ばす

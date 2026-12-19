@@ -171,6 +171,7 @@ pub fn passes_notification_gate(
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_follow_up(
     ctx: &ai_core::context::ModuleContext,
+    followup_locks: &super::session_lifecycle::SessionLocks,
     history_repo: &super::history_repository::ChatHistoryRepository,
     playbook_loader: &super::playbook::PlaybookLoader,
     llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
@@ -208,6 +209,14 @@ pub async fn execute_follow_up(
     if latest_id != note_id || markers.has(note_id, reactor_id).await {
         return false;
     }
+
+    // ユーザーごとのロック (TS followUpLocks parity — 同時リアクションで
+    // followUpUsed チェックをすり抜けるTOCTOUを防ぐ)
+    // チャットターンのロックと衝突しないよう prefix を付ける
+    let lock = followup_locks
+        .get_lock(&format!("followup:{reactor_id}"))
+        .await;
+    let _user_guard = lock.lock().await;
 
     // LLM 判定 (TS parity — playbook + テンプレ + JSON出力)
     let playbook_text = playbook_loader.load();
