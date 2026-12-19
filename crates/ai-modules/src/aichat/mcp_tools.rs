@@ -440,7 +440,8 @@ impl StdioMcpClient {
                 // それ以外は読み飛ばす
                 if parsed.get("method").is_some() {
                     if parsed.get("method").and_then(|m| m.as_str()) == Some("ping") {
-                        if let Some(ping_id) = parsed.get("id").and_then(|i| i.as_i64()) {
+                        // JSON-RPC の id は文字列も有効 — 値をそのまま echo する
+                        if let Some(ping_id) = parsed.get("id").cloned() {
                             let pong = serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": ping_id,
