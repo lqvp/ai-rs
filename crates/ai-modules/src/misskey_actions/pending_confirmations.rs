@@ -269,11 +269,14 @@ pub fn format_confirmation_item(item: &PendingItem) -> String {
 
 /// 確認文全体のフォーマット (TS formatPendingMisskeyActionConfirmation parity)
 pub fn format_pending_confirmation(pending: &PendingConfirmation) -> String {
-    let mut lines = vec![
-        "以下の操作を実行しますか？「実行」または「キャンセル」と返信してください。".to_string(),
-    ];
+    // TS formatPendingMisskeyActionConfirmation parity — verbatim
+    let mut lines = vec!["以下のMisskey操作はまだ実行されていません。".to_string()];
     for (i, item) in pending.items.iter().enumerate() {
         lines.push(format!("{}. {}", i + 1, format_confirmation_item(item)));
     }
+    lines.push(format!(
+        "実行する場合は「{}」、止める場合は「{}」とだけ返信してください。（5分以内）",
+        MISSKEY_ACTION_CONFIRM_TEXT, MISSKEY_ACTION_CANCEL_TEXT
+    ));
     lines.join("\n")
 }
