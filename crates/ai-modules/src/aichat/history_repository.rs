@@ -141,9 +141,10 @@ impl ChatHistoryRepository {
 
     /// チャットの継続中の会話を引く (TS parity)
     pub async fn find_chat(&self, chat_user_id: &str) -> Option<AiChatHist> {
-        self.all().await.into_iter().find(|h| {
-            h.is_chat == Some(true) && h.chat_user_id.as_deref() == Some(chat_user_id)
-        })
+        self.all()
+            .await
+            .into_iter()
+            .find(|h| h.is_chat == Some(true) && h.chat_user_id.as_deref() == Some(chat_user_id))
     }
 
     pub async fn find_expired(&self, now: i64) -> Vec<AiChatHist> {

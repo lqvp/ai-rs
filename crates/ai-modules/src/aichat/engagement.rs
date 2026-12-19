@@ -2,12 +2,8 @@
 
 use super::affinity_store::{normalize_acct, AffinityTier, AffinityUserRef};
 
-pub const CHAT_END_COMMANDS: [&str; 4] = [
-    "aichat終了",
-    "aichat終わり",
-    "aichatやめる",
-    "aichat止めて",
-];
+pub const CHAT_END_COMMANDS: [&str; 4] =
+    ["aichat終了", "aichat終わり", "aichatやめる", "aichat止めて"];
 
 pub const OPT_OUT_COMMANDS: [&str; 3] = ["aichatオプトアウト", "aichat拒否", "aichatミュート"];
 pub const OPT_IN_COMMANDS: [&str; 2] = ["aichatオプトイン", "aichat再開"];
@@ -86,12 +82,7 @@ pub async fn should_ignore_before_llm(
     blocked_users: &[String],
     affinity_enabled: bool,
 ) -> bool {
-    if is_blocked_aichat_user(
-        user_id,
-        &user.username,
-        &user.host,
-        blocked_users,
-    ) {
+    if is_blocked_aichat_user(user_id, &user.username, &user.host, blocked_users) {
         return true;
     }
     let entry = store.get_entry(user, is_master, initial_love_seed).await;
