@@ -532,24 +532,34 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
             continue;
         }
         // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
-        let reaction_allowed = {
+        let reaction_decision = {
             let guard = state_ref.lock().await;
-            guard
-                .as_ref()
-                .map(|st| {
-                    matches!(
-                        st.safety_controller.check_autonomous_action(
-                            "wanderReaction",
-                            Some(&candidate.user_id),
-                            true,
-                            &guardrail_config,
-                        ),
-                        super::guardrails::provenance_gate::AutonomyActionDecision::Allowed { .. }
-                    )
-                })
-                .unwrap_or(true)
+            guard.as_ref().map(|st| {
+                let d = st.safety_controller.check_autonomous_action(
+                    "wanderReaction",
+                    Some(&candidate.user_id),
+                    true,
+                    &guardrail_config,
+                );
+                // ブロック時は違反を記録 — 閾数到達でサーキットブレーカー作動 (TS parity)
+                if matches!(
+                    d,
+                    super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
+                ) {
+                    st.safety_controller
+                        .record_guardrail_trip(&guardrail_config);
+                }
+                d
+            })
         };
-        if !reaction_allowed {
+        let (reaction_allowed, reaction_dry_run) = match &reaction_decision {
+            Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                dry_run,
+            }) => (true, *dry_run),
+            Some(_) => (false, false),
+            None => (true, false),
+        };
+        if !reaction_allowed || reaction_dry_run {
             continue;
         }
         let result = ctx
@@ -593,12 +603,22 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                     guard
                         .as_ref()
                         .map(|st| {
-                            st.safety_controller.check_autonomous_action(
+                            let d = st.safety_controller.check_autonomous_action(
                                 "wanderReply",
                                 Some(&candidate.user_id),
                                 true,
                                 &guardrail_config,
-                            )
+                            );
+                            if matches!(
+                                d,
+                                super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(
+                                    _
+                                )
+                            ) {
+                                st.safety_controller
+                                    .record_guardrail_trip(&guardrail_config);
+                            }
+                            d
                         })
                         .unwrap_or(
                             super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
@@ -676,28 +696,57 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                     .unwrap_or(true)
             };
         if posts_enabled {
-            let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
-                choices: p.choices.clone(),
-                multiple: Some(p.multiple),
-                expires_at: None,
-                expired_after: None,
-            });
-            let result = ctx
-                .runtime
-                .api
-                .create_note(ai_misskey::CreateNote {
-                    text: Some(post.text.clone()),
-                    poll,
-                    ..Default::default()
+            // 投稿のガードレール判定 (TS parity — dry_run/budget を投稿にも適用)
+            let post_decision = {
+                let guard = state_ref.lock().await;
+                guard.as_ref().map(|st| {
+                    let d = st.safety_controller.check_autonomous_action(
+                        "wanderPost",
+                        None,
+                        true,
+                        &guardrail_config,
+                    );
+                    if matches!(
+                        d,
+                        super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
+                    ) {
+                        st.safety_controller
+                            .record_guardrail_trip(&guardrail_config);
+                    }
+                    d
                 })
-                .await;
-            if result.is_ok() {
-                recent_items.push(super::wander_store::WanderRecentItem {
-                    at: now_iso.clone(),
-                    kind: "post".to_string(),
-                    target_acct: None,
-                    summary: post.text.chars().take(80).collect(),
+            };
+            let (post_allowed, post_dry_run) = match &post_decision {
+                Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                    dry_run,
+                }) => (true, *dry_run),
+                Some(_) => (false, false),
+                None => (true, false),
+            };
+            if post_allowed && !post_dry_run {
+                let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
+                    choices: p.choices.clone(),
+                    multiple: Some(p.multiple),
+                    expires_at: None,
+                    expired_after: None,
                 });
+                let result = ctx
+                    .runtime
+                    .api
+                    .create_note(ai_misskey::CreateNote {
+                        text: Some(post.text.clone()),
+                        poll,
+                        ..Default::default()
+                    })
+                    .await;
+                if result.is_ok() {
+                    recent_items.push(super::wander_store::WanderRecentItem {
+                        at: now_iso.clone(),
+                        kind: "post".to_string(),
+                        target_acct: None,
+                        summary: post.text.chars().take(80).collect(),
+                    });
+                }
             }
         }
     }
@@ -1142,6 +1191,21 @@ impl AichatModule {
             };
             if batch.was_coalesced {
                 msg_owned.text = Some(batch.merged_text);
+                // 合流メッセージ全体で最も制限の厳しい可視性を適用する。
+                // (TS を超える hardening — 宛先限定の内容が公開返信へ漏れるのを防ぐ。
+                //  TS は latestMessage の可視性のみ見るため同様の隙間があるが、
+                //  プライバシー影響が大きいためこちらで防衛する)
+                let mut restrictive: Option<String> = None;
+                for m in &batch.messages {
+                    let v = m.visibility.clone();
+                    restrictive = Some(super::chat_handler::merge_restrictive_visibility(
+                        restrictive.as_deref(),
+                        v.as_deref(),
+                    ));
+                }
+                if let Some(r) = restrictive {
+                    msg_owned.visibility = Some(r);
+                }
             }
         }
         let msg = &msg_owned;
