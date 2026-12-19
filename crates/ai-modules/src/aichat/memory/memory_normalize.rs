@@ -99,13 +99,93 @@ pub fn is_low_value_content(text: &str) -> bool {
     re.is_match(text.trim())
 }
 
-/// 検索用トークナイズ (TS tokenizeForRetrieval parity)
+/// 検索用トークナイズ (TS tokenizeForRetrieval parity)。
+/// スクリプト別の最小長: ascii英数2+/カタカナ2+/漢字2+/ひらがな4+
 pub fn tokenize_for_retrieval(text: &str) -> std::collections::HashSet<String> {
-    let re = regex::Regex::new(r"[\p{L}\p{N}]+").unwrap();
-    re.find_iter(&nfkc(text).to_lowercase())
-        .map(|m| m.as_str().to_string())
-        .filter(|t| t.chars().count() >= 2)
-        .collect()
+    let normalized = nfkc(&normalize_whitespace(text)).to_lowercase();
+    let mut tokens = std::collections::HashSet::new();
+
+    let ascii_re = regex::Regex::new(r"[a-z0-9_]{2,}").unwrap();
+    for m in ascii_re.find_iter(&normalized) {
+        tokens.insert(m.as_str().to_string());
+    }
+    let kata_re = regex::Regex::new(r"[\p{Script=Katakana}ー]{2,}").unwrap();
+    for m in kata_re.find_iter(&normalized) {
+        tokens.insert(m.as_str().to_string());
+    }
+    let han_re = regex::Regex::new(r"\p{Script=Han}{2,}").unwrap();
+    for m in han_re.find_iter(&normalized) {
+        tokens.insert(m.as_str().to_string());
+    }
+    let hira_re = regex::Regex::new(r"\p{Script=Hiragana}{4,}").unwrap();
+    for m in hira_re.find_iter(&normalized) {
+        tokens.insert(m.as_str().to_string());
+    }
+
+    if normalized.contains("アドカレ") {
+        tokens.insert("advent".to_string());
+        tokens.insert("adventar".to_string());
+        tokens.insert("calendar".to_string());
+    }
+    tokens
+}
+
+/// memory内容のサニタイズ (TS sanitizeMemoryContent parity)。
+/// インジェクション/秘密情報/低価値コンテンツは拒否する
+pub fn sanitize_memory_content(raw: &str) -> Option<String> {
+    let normalized = normalize_whitespace(raw)
+        .replace(['`', '<', '>'], "")
+        .trim()
+        .to_string();
+    if normalized.is_empty() {
+        return None;
+    }
+    let clipped = truncate_code_points(&normalized, MEMORY_CONTENT_MAX_CODEPOINTS)
+        .trim()
+        .to_string();
+    if clipped.is_empty() {
+        return None;
+    }
+    if is_low_value_content(&clipped) {
+        return None;
+    }
+    if contains_injection_like_content(&clipped) {
+        return None;
+    }
+    if contains_secret_like_content(&clipped) {
+        return None;
+    }
+    Some(clipped)
+}
+
+pub fn clamp_importance(raw: f64) -> i64 {
+    if !raw.is_finite() {
+        return 3;
+    }
+    let value = raw.trunc() as i64;
+    value.clamp(1, 5)
+}
+
+pub fn clamp_confidence(raw: f64, fallback: f64) -> f64 {
+    if !raw.is_finite() {
+        return fallback;
+    }
+    raw.clamp(0.0, 1.0)
+}
+
+/// evidence がユーザー発言に存在するか (TS parity — 完全一致 or 句読点除去8文字以上)
+pub fn evidence_exists_in_user_transcript(evidence: &str, user_transcript: &str) -> bool {
+    let normalized_evidence = nfkc(&normalize_whitespace(evidence));
+    let normalized_transcript = nfkc(&normalize_whitespace(user_transcript));
+    if normalized_evidence.is_empty() || normalized_transcript.is_empty() {
+        return false;
+    }
+    if normalized_transcript.contains(&normalized_evidence) {
+        return true;
+    }
+    let re = regex::Regex::new(r"[。、「」！？!?,.]").unwrap();
+    let significant = re.replace_all(&normalized_evidence, "");
+    significant.chars().count() >= 8 && normalized_transcript.contains(significant.as_ref())
 }
 
 #[cfg(test)]
