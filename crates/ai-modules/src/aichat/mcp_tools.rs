@@ -432,6 +432,11 @@ impl StdioMcpClient {
                 let Ok(parsed) = serde_json::from_str::<serde_json::Value>(buf.trim()) else {
                     continue;
                 };
+                // method を持つものはサーバーからのリクエスト/通知 (ping 等) で
+                // レスポンスではない — id が衝突していても誤認しないよう読み飛ばす
+                if parsed.get("method").is_some() {
+                    continue;
+                }
                 // id のない通知や別 id のレスポンスは読み飛ばす
                 if parsed.get("id").and_then(|i| i.as_i64()) != Some(id) {
                     continue;
