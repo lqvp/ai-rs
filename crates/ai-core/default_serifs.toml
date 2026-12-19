@@ -223,3 +223,7 @@ permissionDenied = "どなたさまですか？"
 
 [keyword]
 learned = "({keyword}..... {reading}..... 覚えました)"
+
+[maze]
+post = "今日の迷路です！ #AiMaze"
+foryou = "描きました！"

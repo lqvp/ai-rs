@@ -1,0 +1,89 @@
+//! @napi-rs/canvas の 2D コンテキストのうち、迷路・チャート描画で使う
+//! 操作 (fillRect / 線分 stroke / 背景 fill) の最小抽象。
+//! tiny-skia への薄いラッパで、TS 版の描画コードを構造的に移植しやすくする。
+
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+
+pub struct Canvas {
+    pixmap: Pixmap,
+}
+
+impl Canvas {
+    /// 指定色で塗りつぶしたキャンバスを作る (utils/canvas.ts の
+    /// createCanvasWithBackground 相当)
+    pub fn with_background(width: u32, height: u32, hex: &str) -> Self {
+        let mut pixmap = Pixmap::new(width, height).expect("pixmap alloc");
+        pixmap.fill(parse_hex(hex));
+        Self { pixmap }
+    }
+
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, hex: &str) {
+        let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        self.pixmap
+            .fill_rect(rect, &paint, Transform::identity(), None);
+    }
+
+    /// lineCap='square' の線分。ctx.lineWidth 相当の太さを取る
+    pub fn stroke_line(&mut self, ax: f32, ay: f32, bx: f32, by: f32, width: f32, hex: &str) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(ax, ay);
+        pb.line_to(bx, by);
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: tiny_skia::LineCap::Square,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// PNG バイト列にエンコード (canvas.toBuffer('image/png') 相当)
+    pub fn to_png(&self) -> Vec<u8> {
+        self.pixmap.encode_png().expect("png encode")
+    }
+}
+
+/// '#RRGGBB' / '#RGB' をパース
+pub fn parse_hex(hex: &str) -> Color {
+    let h = hex.trim_start_matches('#');
+    let (r, g, b) = if h.len() == 6 {
+        (
+            u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
+            u8::from_str_radix(&h[2..4], 16).unwrap_or(0),
+            u8::from_str_radix(&h[4..6], 16).unwrap_or(0),
+        )
+    } else if h.len() == 3 {
+        (
+            u8::from_str_radix(&h[0..1].repeat(2), 16).unwrap_or(0),
+            u8::from_str_radix(&h[1..2].repeat(2), 16).unwrap_or(0),
+            u8::from_str_radix(&h[2..3].repeat(2), 16).unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    Color::from_rgba8(r, g, b, 255)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Canvas;
+
+    #[test]
+    fn render_something() {
+        let mut c = Canvas::with_background(64, 64, "#ffffff");
+        c.fill_rect(4.0, 4.0, 20.0, 20.0, "#ff0000");
+        c.stroke_line(0.0, 0.0, 64.0, 64.0, 2.0, "#0000ff");
+        let png = c.to_png();
+        assert!(png.len() > 100);
+        assert_eq!(&png[1..4], b"PNG");
+    }
+}
