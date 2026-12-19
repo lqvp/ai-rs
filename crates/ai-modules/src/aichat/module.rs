@@ -1255,11 +1255,16 @@ impl AichatModule {
             };
             // 可視性/宛先が異なるメッセージは合流しない (SEC hardening —
             // 宛先の異なるノートが混ざると内容が受信者外へ漏れる)
-            let audience_key = format!(
-                "{}:{}",
-                msg.visibility.as_deref().unwrap_or("dm"),
-                msg.visible_user_ids.join(",")
-            );
+            let audience_key = {
+                // 宛先はソートして正規化 — 順序差だけで別バッチにならないように
+                let mut ids = msg.visible_user_ids.clone();
+                ids.sort();
+                format!(
+                    "{}:{}",
+                    msg.visibility.as_deref().unwrap_or("dm"),
+                    ids.join(",")
+                )
+            };
             let session_key = format!(
                 "{}|{}",
                 msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone()),
