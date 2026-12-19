@@ -5,6 +5,7 @@ pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
 pub mod emoji_react;
+pub mod follow;
 pub mod fortune;
 pub mod guessing_game;
 pub mod kazutori;
@@ -50,6 +51,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         ping::PingModule::new(),
         welcome::WelcomeModule::new(),
         server::ServerModule::new(),
+        follow::FollowModule::new(),
         birthday::BirthdayModule::new(),
         valentine::ValentineModule::new(),
         sleep_report::SleepReportModule::new(),

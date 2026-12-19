@@ -22,6 +22,8 @@ pub struct Runtime {
     /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
     /// me() のリトライ成功が起動前提なので常に存在する。
     pub self_user_id: Option<String>,
+    /// 認証済みボット自身のユーザー名 (起動時に設定される)
+    pub bot_username: Option<String>,
     shutdown: CancellationToken,
 }
 
@@ -63,6 +65,7 @@ impl Runtime {
             capabilities: CapabilityRegistry::new(),
             serifs,
             self_user_id: None,
+            bot_username: None,
             shutdown,
         })
     }

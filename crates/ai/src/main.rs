@@ -130,6 +130,11 @@ async fn main() -> Result<()> {
         Arc::get_mut(&mut runtime)
             .expect("runtime not yet shared")
             .self_user_id = Some(self_id);
+        if let Some(name) = me.as_ref().map(|m| m.username.clone()) {
+            Arc::get_mut(&mut runtime)
+                .expect("runtime not yet shared")
+                .bot_username = Some(name);
+        }
     }
 
     // モジュール登録 (順序 = 優先度)
