@@ -197,6 +197,7 @@ pub struct EmojiCatalog {
     store: Arc<JsonFileStore<EmojiCacheFile>>,
     cache_ttl_ms: i64,
     nsfw_categories_lower: Vec<String>,
+    api: Option<ai_misskey::ApiClient>,
 }
 
 fn now_ms() -> i64 {
@@ -218,7 +219,14 @@ impl EmojiCatalog {
             )),
             cache_ttl_ms: cache_ttl_hours * 3_600_000,
             nsfw_categories_lower: nsfw_categories.iter().map(|c| c.to_lowercase()).collect(),
+            api: None,
         }
+    }
+
+    /// API クライアントを接続 (TS fetchEmojis parity — TTL 切れ時にサーバーから再取得)
+    pub fn with_api(mut self, api: ai_misskey::ApiClient) -> Self {
+        self.api = Some(api);
+        self
     }
 
     pub async fn cached_emojis(&self) -> Vec<EmojiCatalogItem> {
@@ -270,12 +278,52 @@ impl EmojiCatalog {
         true
     }
 
-    /// 安全な絵文字 (TS getSafeEmojis parity)
+    /// 安全な絵文字 (TS getSafeEmojis parity) —
+    /// キャッシュが新鮮ならそれを使い、TTL 切れなら API から再取得して保存する。
+    /// 取得失敗時は期限切れキャッシュへフォールバックする
     pub async fn get_safe_emojis(&self) -> Vec<EmojiCatalogItem> {
-        self.cached_emojis()
-            .await
-            .into_iter()
+        let cache = self.store.load().await.unwrap_or_else(|_| default_cache());
+        let fresh = !cache.emojis.is_empty() && now_ms() - cache.fetched_at < self.cache_ttl_ms;
+        if fresh {
+            return cache
+                .emojis
+                .iter()
+                .filter(|e| self.is_safe_item(e))
+                .cloned()
+                .collect();
+        }
+
+        if let Some(api) = &self.api {
+            let fetched = api
+                .api::<serde_json::Value>("emojis", &serde_json::json!({}), true)
+                .await;
+            match fetched {
+                Ok(res) => {
+                    let items: Vec<EmojiCatalogItem> = res
+                        .get("emojis")
+                        .and_then(|e| e.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let safe: Vec<EmojiCatalogItem> =
+                        items.into_iter().filter(|e| self.is_safe_item(e)).collect();
+                    self.store_emojis(safe.clone()).await;
+                    return safe;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "カスタム絵文字一覧の取得に失敗しました");
+                }
+            }
+        }
+        // フォールバック — 期限切れでもキャッシュがあれば使う (TS parity)
+        cache
+            .emojis
+            .iter()
             .filter(|e| self.is_safe_item(e))
+            .cloned()
             .collect()
     }
 

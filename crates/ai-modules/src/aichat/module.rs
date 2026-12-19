@@ -1772,7 +1772,8 @@ impl Module for AichatModule {
                 PathBuf::from(&memory_dir).join("aichat-emojis-cache.json"),
                 cache_ttl_hours,
                 nsfw_categories,
-            ),
+            )
+            .with_api(ctx.runtime.api.clone()),
             wander_store: WanderStore::new(PathBuf::from(&memory_dir).join("aichat-wander.json")),
             memory_store: {
                 let memory_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.enabled")
