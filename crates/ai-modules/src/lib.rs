@@ -1,11 +1,11 @@
 //! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
 
+pub mod aichat;
 pub mod birthday;
 pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
-pub mod earthquake_warning;
 pub mod emoji;
 pub mod emoji_react;
 pub mod follow;
@@ -14,14 +14,13 @@ pub mod guessing_game;
 pub mod info;
 pub mod kazutori;
 pub mod keyword;
-pub mod kiatsu;
 pub mod maze;
+pub mod misskey_actions;
 pub mod noting;
 pub mod ping;
 pub mod poll;
 pub mod reaction_config;
 pub mod reminder;
-pub mod reversi;
 pub mod server;
 pub mod sleep_report;
 pub mod talk;
@@ -47,7 +46,8 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     // poll, earthquake_warning, kiatsu, weather, time-signal, info, update-checker
     vec![
         core::CoreModule::new(),
-        // aichat/misskey-actions は未移植 — 移植時にここへ挿入する
+        aichat::module::AichatModule::new(),
+        misskey_actions::MisskeyActionsModule::new(),
         reminder::ReminderModule::new(),
         reaction_config::ReactionConfigModule::new(),
         talk::TalkModule::new(),
@@ -57,7 +57,6 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         fortune::FortuneModule::new(),
         guessing_game::GuessingGameModule::new(),
         kazutori::KazutoriModule::new(),
-        reversi::ReversiModule::new(),
         // reversi は未マージ — マージ後にここへ挿入する
         timer::TimerModule::new(),
         dice::DiceModule::new(),
@@ -73,9 +72,6 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         sleep_report::SleepReportModule::new(),
         noting::NotingModule::new(),
         poll::PollModule::new(),
-        // earthquake_warning は未マージ — マージ後にここへ挿入する
-        earthquake_warning::EarthquakeWarningModule::new(),
-        kiatsu::KiatsuModule::new(),
         // earthquake_warning/kiatsu は未マージ — マージ後にここへ挿入する
         weather::WeatherModule::new(),
         time_signal::TimeSignalModule::new(),

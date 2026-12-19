@@ -1,0 +1,749 @@
+//! mcp-tools.ts の移植。MCP ツール統合。
+//! 名前空間 (`mcp__server__tool` 64文字ハッシュ)・スキーマサニタイズ・
+//! パターンマッチ allow/deny・ポリシー (master/第三者コンテキスト) は
+//! TS parity で完全実装。トランスポートは streamable-http を素の JSON-RPC
+//! で実装し、stdio/sse は現状未対応 (ログ出力して無効扱い)。
+
+use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MAX_CALLS_PER_TURN: usize = 4;
+const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
+const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
+const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
+const MAX_TOOL_RESULT_CHARS: usize = 4000;
+const MAX_DESCRIPTION_CHARS: usize = 1000;
+const OPENAI_TOOL_NAME_MAX_CHARS: usize = 64;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    if value.len() > max {
+        format!("{}...", &value[..max])
+    } else {
+        value.to_string()
+    }
+}
+
+fn sanitize_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn hash_name(value: &str, salt: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    format!("{value}{salt}").hash(&mut hasher);
+    format!("{:x}", hasher.finish())[..8].to_string()
+}
+
+/// 公開ツール名の生成 (TS exposeMcpToolName parity — 64文字制限+ハッシュ衝突回避)
+pub fn expose_mcp_tool_name(
+    server_name: &str,
+    tool_name: &str,
+    is_taken: &dyn Fn(&str) -> bool,
+) -> String {
+    let base = format!(
+        "mcp__{}__{}",
+        sanitize_component(server_name),
+        sanitize_component(tool_name)
+    );
+    let make_candidate = |salt: &str| -> String {
+        if base.len() <= OPENAI_TOOL_NAME_MAX_CHARS && salt.is_empty() {
+            return base.clone();
+        }
+        let hash = hash_name(&base, salt);
+        let prefix_length = OPENAI_TOOL_NAME_MAX_CHARS - hash.len() - 2;
+        let prefix: String = base.chars().take(prefix_length).collect();
+        format!("{prefix}__{hash}")
+    };
+
+    let mut salt = String::new();
+    let mut candidate = make_candidate(&salt);
+    let mut index = 1;
+    while is_taken(&candidate) {
+        salt = index.to_string();
+        candidate = make_candidate(&salt);
+        index += 1;
+    }
+    candidate
+}
+
+fn matches_tool_pattern(pattern: &str, tool_name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return tool_name.starts_with(prefix);
+    }
+    pattern == tool_name
+}
+
+fn matches_any_pattern(patterns: &[String], tool_name: &str) -> bool {
+    patterns.iter().any(|p| matches_tool_pattern(p, tool_name))
+}
+
+/// スキーマのサニタイズ (TS sanitizeMcpInputSchema parity — $schema/x-除去)
+pub fn sanitize_mcp_input_schema(input: &serde_json::Value) -> serde_json::Value {
+    fn is_name_map_key(key: &str) -> bool {
+        [
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+            "$defs",
+            "definitions",
+        ]
+        .contains(&key)
+    }
+    fn sanitize_node(value: &serde_json::Value, preserve_keys: bool) -> serde_json::Value {
+        match value {
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.iter().map(|e| sanitize_node(e, false)).collect())
+            }
+            serde_json::Value::Object(obj) => {
+                let mut out = serde_json::Map::new();
+                for (key, entry) in obj {
+                    if !preserve_keys && (key == "$schema" || key.starts_with("x-")) {
+                        continue;
+                    }
+                    out.insert(key.clone(), sanitize_node(entry, is_name_map_key(key)));
+                }
+                serde_json::Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
+    let sanitized = sanitize_node(input, false);
+    if !sanitized.is_object() || sanitized.get("type").and_then(|t| t.as_str()) != Some("object") {
+        return serde_json::json!({ "type": "object", "properties": {} });
+    }
+    let mut out = sanitized.clone();
+    if !out
+        .get("properties")
+        .map(|p| p.is_object())
+        .unwrap_or(false)
+    {
+        out["properties"] = serde_json::json!({});
+    }
+    out["type"] = serde_json::json!("object");
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct McpServerConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(rename = "type", default)]
+    pub transport_type: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(rename = "allowTools", default)]
+    pub allow_tools: Option<Vec<String>>,
+    #[serde(rename = "denyTools", default)]
+    pub deny_tools: Option<Vec<String>>,
+    #[serde(rename = "allowNonMaster", default)]
+    pub allow_non_master: Option<bool>,
+    #[serde(rename = "allowInThirdPartyContext", default)]
+    pub allow_in_third_party_context: Option<bool>,
+    #[serde(rename = "timeoutMs", default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(rename = "maxCallsPerTurn", default)]
+    pub max_calls_per_turn: Option<usize>,
+    #[serde(rename = "maxToolsPerServer", default)]
+    pub max_tools_per_server: Option<usize>,
+}
+
+pub struct McpToolRuntimePolicy {
+    pub is_master: bool,
+    pub has_third_party_context: bool,
+}
+
+fn server_allowed_for_policy(config: &McpServerConfig, policy: &McpToolRuntimePolicy) -> bool {
+    if !policy.is_master && config.allow_non_master != Some(true) {
+        return false;
+    }
+    if policy.has_third_party_context && config.allow_in_third_party_context != Some(true) {
+        return false;
+    }
+    true
+}
+
+fn should_expose_tool(config: &McpServerConfig, tool_name: &str) -> bool {
+    let allowed = config
+        .allow_tools
+        .as_ref()
+        .map(|patterns| matches_any_pattern(patterns, tool_name))
+        .unwrap_or(true);
+    let denied = config
+        .deny_tools
+        .as_ref()
+        .map(|patterns| matches_any_pattern(patterns, tool_name))
+        .unwrap_or(false);
+    allowed && !denied
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectedMcpTool {
+    pub server_name: String,
+    pub original_name: String,
+    pub exposed_name: String,
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
+    pub timeout_ms: u64,
+    pub max_calls_per_turn: usize,
+}
+
+fn build_tool_description(
+    server_name: &str,
+    tool_name: &str,
+    description: Option<&str>,
+    title: Option<&str>,
+) -> String {
+    let original = description
+        .filter(|d| !d.trim().is_empty())
+        .or(title.filter(|t| !t.trim().is_empty()))
+        .unwrap_or("説明なし");
+    truncate(
+        &format!("MCP server \"{server_name}\" の tool \"{tool_name}\"。{original}"),
+        MAX_DESCRIPTION_CHARS,
+    )
+}
+
+fn content_block_summary(block: &serde_json::Value) -> serde_json::Value {
+    let Some(block_type) = block.get("type").and_then(|t| t.as_str()) else {
+        return serde_json::json!("[unknown content]");
+    };
+    match block_type {
+        "text" => serde_json::json!({
+            "type": "text",
+            "text": block.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+        }),
+        "image" => serde_json::json!({
+            "type": "image",
+            "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
+        }),
+        "resource" => serde_json::json!({
+            "type": "resource",
+            "uri": block.get("resource").and_then(|r| r.get("uri")).and_then(|u| u.as_str()).unwrap_or(""),
+        }),
+        other => serde_json::json!(format!("[{other} content]")),
+    }
+}
+
+/// MCP ツール結果のフォーマット (TS formatMcpToolResult parity)
+pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
+    if result.get("isError").and_then(|e| e.as_bool()) == Some(true) {
+        let content = result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| {
+                        b.get("text")
+                            .and_then(|t| t.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        return format!(
+            "Error: MCP tool error: {}",
+            truncate(&content, MAX_TOOL_RESULT_CHARS)
+        );
+    }
+    let content = result.get("content").and_then(|c| c.as_array());
+    let Some(blocks) = content else {
+        return "(no content)".to_string();
+    };
+    let text_parts: Vec<String> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|b| {
+            b.get("text")
+                .and_then(|t| t.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    let non_text: Vec<serde_json::Value> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) != Some("text"))
+        .map(content_block_summary)
+        .collect();
+    let mut out = text_parts.join("\n");
+    if !non_text.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[non-text content: {}]",
+            serde_json::to_string(&non_text).unwrap_or_default()
+        ));
+    }
+    if out.is_empty() {
+        return "(no content)".to_string();
+    }
+    truncate(&out, MAX_TOOL_RESULT_CHARS)
+}
+
+/// streamable-http トランスポートによる MCP サーバー接続。
+/// JSON-RPC を素で実装 (initialize → tools/list → tools/call)
+pub struct StreamableHttpMcpClient {
+    endpoint: String,
+    headers: HashMap<String, String>,
+    session_id: Mutex<Option<String>>,
+}
+
+impl StreamableHttpMcpClient {
+    pub fn new(endpoint: String, headers: HashMap<String, String>) -> Self {
+        Self {
+            endpoint,
+            headers,
+            session_id: Mutex::new(None),
+        }
+    }
+
+    async fn post(&self, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut request = client
+            .post(&self.endpoint)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        for (key, value) in &self.headers {
+            request = request.header(key, value);
+        }
+        if let Some(session) = self.session_id.lock().await.clone() {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        let response = request
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("MCP request failed: {e}"))?;
+
+        if let Some(session) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            *self.session_id.lock().await = Some(session.to_string());
+        }
+
+        if !response.status().is_success() {
+            return Err(format!("MCP server returned status {}", response.status()));
+        }
+
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = response.text().await.map_err(|e| e.to_string())?;
+
+        if content_type.contains("text/event-stream") {
+            // SSE — data: 行から最初のJSON-RPC応答を抽出
+            for line in body.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                        if parsed.get("result").is_some() || parsed.get("error").is_some() {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+            return Err("MCP SSE response contained no JSON-RPC result".to_string());
+        }
+        serde_json::from_str(&body).map_err(|e| format!("MCP response parse failed: {e}"))
+    }
+
+    async fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        id: i64,
+    ) -> Result<serde_json::Value, String> {
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let response = self.post(&payload).await?;
+        if let Some(error) = response.get("error") {
+            return Err(format!(
+                "MCP error: {}",
+                serde_json::to_string(error).unwrap_or_default()
+            ));
+        }
+        Ok(response
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    pub async fn initialize(&self) -> Result<(), String> {
+        self.rpc(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
+            }),
+            1,
+        )
+        .await?;
+        // initialized notification (TS parity)
+        let _ = self
+            .post(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            }))
+            .await;
+        Ok(())
+    }
+
+    pub async fn list_tools(&self) -> Result<Vec<serde_json::Value>, String> {
+        let result = self.rpc("tools/list", serde_json::json!({}), 2).await?;
+        Ok(result
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.rpc(
+            "tools/call",
+            serde_json::json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+            3,
+        )
+        .await
+    }
+}
+
+struct ConnectedServer {
+    config: McpServerConfig,
+    client: Arc<StreamableHttpMcpClient>,
+    tools: Vec<ConnectedMcpTool>,
+    discovered_at: i64,
+}
+
+/// MCP クライアントマネージャー。サーバー接続と検出キャッシュを管理する
+pub struct McpClientManager {
+    servers: Mutex<HashMap<String, ConnectedServer>>,
+    connect_failures: Mutex<HashMap<String, i64>>,
+}
+
+impl Default for McpClientManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpClientManager {
+    pub fn new() -> Self {
+        Self {
+            servers: Mutex::new(HashMap::new()),
+            connect_failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// サーバーへの接続と tools 検出 (キャッシュあり — TS parity TTL)
+    pub async fn discover(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Result<Vec<ConnectedMcpTool>, String> {
+        let transport = config.transport_type.as_deref().unwrap_or("");
+        if transport == "stdio" || transport == "sse" {
+            return Err(format!(
+                "MCP transport \"{transport}\" is not yet supported in the Rust port"
+            ));
+        }
+        let Some(url) = config.url.clone() else {
+            return Err("MCP server url is not configured".to_string());
+        };
+
+        // キャッシュ確認 (TS parity — TTL 内なら再利用)
+        {
+            let servers = self.servers.lock().await;
+            if let Some(server) = servers.get(name) {
+                if now_ms() - server.discovered_at < DISCOVERY_TTL_MS {
+                    return Ok(server.tools.clone());
+                }
+            }
+        }
+        // 接続失敗の再試行抑制 (TS parity)
+        {
+            let failures = self.connect_failures.lock().await;
+            if let Some(failed_at) = failures.get(name) {
+                if now_ms() - failed_at < CONNECT_FAILURE_RETRY_MS {
+                    return Err(
+                        "MCP server connection recently failed; retry suppressed".to_string()
+                    );
+                }
+            }
+        }
+
+        let client = Arc::new(StreamableHttpMcpClient::new(
+            url,
+            config.headers.clone().unwrap_or_default(),
+        ));
+        if let Err(e) = client.initialize().await {
+            self.connect_failures
+                .lock()
+                .await
+                .insert(name.to_string(), now_ms());
+            return Err(e);
+        }
+        let raw_tools = match client.list_tools().await {
+            Ok(t) => t,
+            Err(e) => {
+                self.connect_failures
+                    .lock()
+                    .await
+                    .insert(name.to_string(), now_ms());
+                return Err(e);
+            }
+        };
+
+        let max_tools = config
+            .max_tools_per_server
+            .unwrap_or(DEFAULT_MAX_TOOLS_PER_SERVER);
+        let mut tools: Vec<ConnectedMcpTool> = Vec::new();
+        let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for raw in raw_tools.into_iter().take(max_tools) {
+            let Some(tool_name) = raw.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if !should_expose_tool(config, tool_name) {
+                continue;
+            }
+            let exposed =
+                expose_mcp_tool_name(name, tool_name, &|candidate| used_names.contains(candidate));
+            used_names.insert(exposed.clone());
+            tools.push(ConnectedMcpTool {
+                server_name: name.to_string(),
+                original_name: tool_name.to_string(),
+                exposed_name: exposed,
+                description: Some(build_tool_description(
+                    name,
+                    tool_name,
+                    raw.get("description").and_then(|d| d.as_str()),
+                    raw.get("title").and_then(|t| t.as_str()),
+                )),
+                input_schema: raw
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or(serde_json::json!({})),
+                timeout_ms: config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+                max_calls_per_turn: config
+                    .max_calls_per_turn
+                    .unwrap_or(DEFAULT_MAX_CALLS_PER_TURN),
+            });
+        }
+
+        self.servers.lock().await.insert(
+            name.to_string(),
+            ConnectedServer {
+                config: config.clone(),
+                client,
+                tools: tools.clone(),
+                discovered_at: now_ms(),
+            },
+        );
+        Ok(tools)
+    }
+
+    pub async fn invalidate_server(&self, name: &str) {
+        self.servers.lock().await.remove(name);
+    }
+
+    pub async fn call_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let servers = self.servers.lock().await;
+        let Some(server) = servers.get(server_name) else {
+            return Err("MCP server is not connected".to_string());
+        };
+        let client = server.client.clone();
+        drop(servers);
+        client.call_tool(tool_name, arguments).await
+    }
+}
+
+/// ポリシー適用済みの MCP ツールランタイム (TS ConnectedMcpToolRuntime parity)
+pub struct ConnectedMcpToolRuntime {
+    pub tools: Vec<ConnectedMcpTool>,
+    pub manager: Arc<McpClientManager>,
+    calls_per_server: Mutex<HashMap<String, usize>>,
+}
+
+impl ConnectedMcpToolRuntime {
+    pub fn get_tool_specs(&self) -> Vec<OpenaiFunctionTool> {
+        self.tools
+            .iter()
+            .map(|tool| OpenaiFunctionTool {
+                r#type: "function".to_string(),
+                function: OpenaiFunctionToolDef {
+                    name: tool.exposed_name.clone(),
+                    description: tool.description.clone(),
+                    parameters: sanitize_mcp_input_schema(&tool.input_schema),
+                },
+            })
+            .collect()
+    }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.exposed_name == name)
+    }
+
+    pub fn get_tool_count(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub async fn execute(&self, call: &OpenaiToolCall) -> String {
+        let Some(tool) = self
+            .tools
+            .iter()
+            .find(|t| t.exposed_name == call.function.name)
+        else {
+            return format!("Error: unknown tool \"{}\".", call.function.name);
+        };
+        let args: serde_json::Value =
+            match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    return format!(
+                        "Error: {} requires a JSON object argument.",
+                        call.function.name
+                    )
+                }
+                Err(e) => {
+                    return format!(
+                        "Error: {} arguments JSON parse failed: {}",
+                        call.function.name, e
+                    )
+                }
+            };
+
+        let call_count = {
+            let mut counts = self.calls_per_server.lock().await;
+            let count = counts.entry(tool.server_name.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if call_count > tool.max_calls_per_turn {
+            return format!(
+                "Error: MCP server \"{}\" の呼び出し上限 ({}回/ターン) に達しました。別方針に切り替えるか最終回答してください。",
+                tool.server_name, tool.max_calls_per_turn
+            );
+        }
+
+        match self
+            .manager
+            .call_tool(&tool.server_name, &tool.original_name, args)
+            .await
+        {
+            Ok(result) => format_mcp_tool_result(&result),
+            Err(e) => {
+                self.manager.invalidate_server(&tool.server_name).await;
+                format!("Error: MCP tool call failed: {e}")
+            }
+        }
+    }
+}
+
+/// config の mcpServers セクションからポリシー適用済みランタイムを作る
+pub async fn create_mcp_runtime(
+    servers_config: &HashMap<String, McpServerConfig>,
+    policy: &McpToolRuntimePolicy,
+    manager: &Arc<McpClientManager>,
+) -> ConnectedMcpToolRuntime {
+    let mut all_tools = Vec::new();
+    for (name, config) in servers_config {
+        if config.enabled == Some(false) {
+            continue;
+        }
+        if !server_allowed_for_policy(config, policy) {
+            continue;
+        }
+        if let Ok(tools) = manager.discover(name, config).await {
+            all_tools.extend(tools);
+        }
+    }
+    ConnectedMcpToolRuntime {
+        tools: all_tools,
+        manager: manager.clone(),
+        calls_per_server: Mutex::new(HashMap::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_name_exposure() {
+        let name = expose_mcp_tool_name("my-server", "do_thing", &|_| false);
+        assert_eq!(name, "mcp__my-server__do_thing");
+        assert!(name.len() <= 64);
+    }
+
+    #[test]
+    fn schema_sanitization() {
+        let input = serde_json::json!({
+            "type": "object",
+            "$schema": "http://x",
+            "x-custom": 1,
+            "properties": { "a": { "type": "string" } },
+        });
+        let out = sanitize_mcp_input_schema(&input);
+        assert!(out.get("$schema").is_none());
+        assert!(out.get("x-custom").is_none());
+        assert!(out.get("properties").is_some());
+    }
+
+    #[test]
+    fn pattern_matching() {
+        assert!(matches_tool_pattern("*", "anything"));
+        assert!(matches_tool_pattern("read_*", "read_file"));
+        assert!(!matches_tool_pattern("read_*", "write_file"));
+    }
+}
