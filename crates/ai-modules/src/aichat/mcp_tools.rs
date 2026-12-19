@@ -321,8 +321,16 @@ pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
 pub struct StdioMcpClient {
     command: String,
     args: Vec<String>,
-    child: Mutex<Option<tokio::process::Child>>,
+    /// プロセスハンドル (終了検知用) と入出力パイプ。rpc はこの Mutex で
+    /// リクエスト〜レスポンスを直列化し、BufReader を使い回す
+    inner: Mutex<StdioState>,
     next_id: std::sync::atomic::AtomicI64,
+}
+
+struct StdioState {
+    child: Option<tokio::process::Child>,
+    stdin: Option<tokio::process::ChildStdin>,
+    reader: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
 
 impl StdioMcpClient {
@@ -330,23 +338,35 @@ impl StdioMcpClient {
         Self {
             command,
             args,
-            child: Mutex::new(None),
+            inner: Mutex::new(StdioState {
+                child: None,
+                stdin: None,
+                reader: None,
+            }),
             next_id: std::sync::atomic::AtomicI64::new(1),
         }
     }
 
-    async fn ensure_child(&self) -> Result<(), String> {
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            // 生きていれば再利用
+    /// 子プロセスが生きていれば再利用、死んでいれば再起動。
+    /// 呼び出し側は inner のロックを保持したまま使うこと
+    async fn ensure_spawned(
+        state: &mut StdioState,
+        command: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        if let Some(child) = state.child.as_mut() {
             if child.try_wait().ok().flatten().is_none() {
                 return Ok(());
             }
+            // 死んでいる — パイプごと破棄して再起動
+            state.stdin = None;
+            state.reader = None;
+            state.child = None;
         }
         // 環境変数は最小限だけ渡す (SEC — Misskey トークン等が
         // 外部 MCP サーバーへ漏れるのを防ぐ。TS より厳しい hardening)
-        let child = tokio::process::Command::new(&self.command)
-            .args(&self.args)
+        let mut child = tokio::process::Command::new(command)
+            .args(args)
             .env_clear()
             .env(
                 "PATH",
@@ -361,19 +381,21 @@ impl StdioMcpClient {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("MCP stdio spawn failed: {e}"))?;
-        *guard = Some(child);
+        state.stdin = child.stdin.take();
+        state.reader = child.stdout.take().map(tokio::io::BufReader::new);
+        state.child = Some(child);
         Ok(())
     }
 
     /// 1リクエストを送り、対応する id のレスポンスを1行読む。
-    /// 子プロセスの stdin/stdout を直接使うため同時実行は直列化する
+    /// inner のロックで直列化し、BufReader を使い回すため
+    /// 通知などの interleave データも失われない
     async fn rpc(
         &self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        self.ensure_child().await?;
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -383,18 +405,19 @@ impl StdioMcpClient {
             "method": method,
             "params": params,
         });
-        let mut guard = self.child.lock().await;
-        let child = guard.as_mut().ok_or("MCP stdio child not running")?;
-        let stdin = child.stdin.as_mut().ok_or("MCP stdio stdin closed")?;
+        // ロックはリクエスト〜レスポンス完了まで保持 (直列化)
+        let mut guard = self.inner.lock().await;
+        Self::ensure_spawned(&mut guard, &self.command, &self.args).await?;
         let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        stdin
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(|e| format!("MCP stdio write failed: {e}"))?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
-        let stdout = child.stdout.as_mut().ok_or("MCP stdio stdout closed")?;
-        let mut reader = tokio::io::BufReader::new(stdout);
-        // id が一致するレスポンスまで読み進める (通知は読み飛ばす)
+        {
+            let stdin = guard.stdin.as_mut().ok_or("MCP stdio stdin closed")?;
+            stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .map_err(|e| format!("MCP stdio write failed: {e}"))?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+        }
+        let reader = guard.reader.as_mut().ok_or("MCP stdio stdout closed")?;
         let timeout = std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3);
         let read_loop = async {
             loop {
@@ -409,6 +432,7 @@ impl StdioMcpClient {
                 let Ok(parsed) = serde_json::from_str::<serde_json::Value>(buf.trim()) else {
                     continue;
                 };
+                // id のない通知や別 id のレスポンスは読み飛ばす
                 if parsed.get("id").and_then(|i| i.as_i64()) != Some(id) {
                     continue;
                 }
@@ -427,6 +451,7 @@ impl StdioMcpClient {
     }
 
     pub async fn initialize(&self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
         self.rpc(
             "initialize",
             serde_json::json!({
@@ -437,22 +462,18 @@ impl StdioMcpClient {
         )
         .await?;
         // initialized 通知 (レスポンス不要 — 送信のみ)
-        use tokio::io::AsyncWriteExt;
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            if let Some(stdin) = child.stdin.as_mut() {
-                let note = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized",
-                });
-                let _ = stdin
-                    .write_all(
-                        format!("{}\n", serde_json::to_string(&note).unwrap_or_default())
-                            .as_bytes(),
-                    )
-                    .await;
-                let _ = stdin.flush().await;
-            }
+        let mut guard = self.inner.lock().await;
+        if let Some(stdin) = guard.stdin.as_mut() {
+            let note = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            });
+            let _ = stdin
+                .write_all(
+                    format!("{}\n", serde_json::to_string(&note).unwrap_or_default()).as_bytes(),
+                )
+                .await;
+            let _ = stdin.flush().await;
         }
         Ok(())
     }
