@@ -1213,7 +1213,46 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                 } else {
                     reply.text.trim().to_string()
                 };
-                if reply_allowed && !reply_dry_run {
+                // 会話乗っ取り防止 (TS hasExistingConversationInChain parity) —
+                // チェーンに既存の会話履歴があるノートへの返信はスキップ
+                let already_in_chain = if reply_allowed && !reply_dry_run {
+                    let history_repo = {
+                        let guard = state_ref.lock().await;
+                        guard.as_ref().map(|st| st.history.clone())
+                    };
+                    if let Some(history_repo) = history_repo {
+                        let in_children = super::note_context::find_existing_history_in_chain(
+                            &ctx.runtime.api,
+                            &history_repo,
+                            &candidate.note_id,
+                            "notes/children",
+                        )
+                        .await;
+                        let in_conv = if in_children.is_none() {
+                            super::note_context::find_existing_history_in_chain(
+                                &ctx.runtime.api,
+                                &history_repo,
+                                &candidate.note_id,
+                                "notes/conversation",
+                            )
+                            .await
+                        } else {
+                            in_children
+                        };
+                        in_conv.is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if already_in_chain {
+                    tracing::info!(
+                        note = %candidate.note_id,
+                        "wander reply skipped: existing conversation in chain"
+                    );
+                }
+                if reply_allowed && !reply_dry_run && !already_in_chain {
                     let result = ctx
                         .runtime
                         .api
@@ -2247,6 +2286,13 @@ impl AichatModule {
                 (locks, key)
             })
         };
+        // 割り込み判定 (TS interruptedByActiveTurn parity) — ロック取得前に
+        // 同キーのターンが進行/待機中なら、この発言は割り込みとして扱う
+        let interrupted_by_active_turn = if let Some((locks, key)) = &session_lock {
+            locks.has_active_or_queued(key).await
+        } else {
+            false
+        };
         let lock_arc = if let Some((locks, key)) = session_lock {
             Some(locks.get_lock(&key).await)
         } else {
@@ -2265,6 +2311,7 @@ impl AichatModule {
         let playbook_text = guard.as_ref().unwrap().playbook_loader.load();
         drop(guard);
 
+        let mut thread_reply_notice = false;
         // セッション検索 (TS findContextSession parity)
         let exist = find_context_session(
             &history_repo,
@@ -2286,7 +2333,16 @@ impl AichatModule {
                     reply_id: msg.reply_id.clone(),
                 };
                 match resolve_reply_session(&e, &msg_ref, false) {
-                    ReplySessionResolution::Ok { session, .. } => session,
+                    ReplySessionResolution::Ok {
+                        session,
+                        is_user_note_reply,
+                        is_old_turn_reply,
+                        ..
+                    } => {
+                        thread_reply_notice =
+                            thread_reply_notice || is_user_note_reply || is_old_turn_reply;
+                        session
+                    }
                     ReplySessionResolution::SnapshotMissing { .. } => e,
                 }
             }
@@ -2326,6 +2382,29 @@ impl AichatModule {
                 }
             }
         };
+
+        // タイムラインコンテキスト + 引用ノートの取得 (TS parity —
+        // 新規/分岐セッションで返信チェーンと相手の最近ノートを注入)
+        if exist.timeline_context.is_none() {
+            exist.timeline_context = super::note_context::fetch_initial_timeline_context(
+                &ctx.runtime.api,
+                msg.is_chat,
+                msg.reply_id.as_deref(),
+                &msg.user_id,
+                &msg.id,
+            )
+            .await;
+        }
+        if msg.quote_id.is_some() && exist.history.as_ref().map(|h| h.is_empty()).unwrap_or(true) {
+            if let Some(quoted_item) = super::note_context::fetch_quoted_note_context(
+                &ctx.runtime.api,
+                msg.quote_id.as_deref().unwrap_or(""),
+            )
+            .await
+            {
+                exist.history = Some(vec![quoted_item]);
+            }
+        }
 
         // LLM 設定の解決
         let llm_cfg = cfg_path(&ctx.runtime.config, "llm.openai.baseUrl")
@@ -2476,6 +2555,20 @@ impl AichatModule {
             (affinity_text, memory_text)
         };
 
+        // turn notice の合成 (TS parity — 割り込み/スレッド返信のシステム補足)
+        let mut notices: Vec<&str> = Vec::new();
+        if interrupted_by_active_turn {
+            notices.push("この発言は前の返答を生成している途中に送信された割り込み/追記リプライです。前の発言とは別の入力として扱い、直前のやり取りも踏まえて今回の発言に応答してください。");
+        }
+        if thread_reply_notice {
+            notices.push("この発言はあなたの最新返信ではなく、会話途中のユーザーノートまたは古いターンへの返信です。連続した複数リプライの一部の可能性があるため、重複として無視せず今回の発言に応答してください。");
+        }
+        let turn_notice = if notices.is_empty() {
+            None
+        } else {
+            Some(notices.join("\n"))
+        };
+
         let prep = prepare_chat_turn(
             &mut exist,
             None,
@@ -2488,7 +2581,7 @@ impl AichatModule {
             now_ms,
             auto_downgrade_turns,
             enable_horizon_guidance,
-            None,
+            turn_notice.as_deref(),
             &playbook_text,
             &affinity_context,
             &memory_context,
