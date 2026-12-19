@@ -15,6 +15,7 @@ pub mod reaction_config;
 pub mod reminder;
 pub mod server;
 pub mod sleep_report;
+pub mod talk;
 pub mod time_signal;
 pub mod timer;
 pub mod update_checker;
@@ -44,6 +45,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         reminder::ReminderModule::new(),
         fortune::FortuneModule::new(),
         timer::TimerModule::new(),
+        talk::TalkModule::new(),
         dice::DiceModule::new(),
         ping::PingModule::new(),
         welcome::WelcomeModule::new(),

@@ -307,6 +307,82 @@ pub async fn reply_note_with(
     ctx.runtime.api.create_note(note).await
 }
 
+/// TS 版 `utils/or.ts` の denoise。余分な部分を取り除く。
+fn denoise(text: &str, word: &str) -> String {
+    let mut text = text.trim().to_string();
+
+    if text.starts_with('@') {
+        // 先頭のメンションを除去
+        let stripped = text.trim_start_matches('@');
+        let mut end = 0;
+        for (i, c) in stripped.char_indices() {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        text = stripped[end..].trim().to_string();
+    }
+
+    let strip_once = |t: &str, word: &str| {
+        let mut t = t.to_string();
+        while t.ends_with('！') || t.ends_with('!') {
+            t.pop();
+        }
+        while t.ends_with('っ') {
+            t.pop();
+        }
+        // 末尾の ー を除去。ただし期待ワードが ー で終わる場合は後で付け戻す
+        while t.ends_with('ー') {
+            t.pop();
+        }
+        if word.ends_with('ー') {
+            t.push('ー');
+        }
+        if let Some(x) = t.strip_suffix('。') {
+            t = x.to_string();
+        }
+        if let Some(x) = t.strip_suffix("です") {
+            t = x.to_string();
+        }
+        while t.ends_with('.') || t.ends_with('…') {
+            t.pop();
+        }
+        while t.ends_with('♪') || t.ends_with('♥') {
+            t.pop();
+        }
+        if let Some(x) = t.strip_prefix('藍') {
+            t = x.to_string();
+        }
+        if let Some(x) = t.strip_prefix("ちゃん") {
+            t = x.to_string();
+        }
+        while t.ends_with('、') {
+            t.pop();
+        }
+        t
+    };
+
+    let mut before = String::new();
+    let mut after = text;
+    while before != after {
+        before = after.clone();
+        after = strip_once(&after, word);
+    }
+    after
+}
+
+/// TS 版 `utils/or.ts` 相当。文字列マッチのみサポートし、
+/// 正規化 (カタカナ→ひらがな・半角→全角) のうえで完全一致または denoise 後一致を見る。
+pub fn or_match(text: &str, words: &[&str]) -> bool {
+    let normalized = ai_core::text::hankaku_to_zenkaku(&ai_core::text::katakana_to_hiragana(text));
+    words.iter().any(|word| {
+        let w = ai_core::text::katakana_to_hiragana(word);
+        normalized == w || denoise(&normalized, &w) == w
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
