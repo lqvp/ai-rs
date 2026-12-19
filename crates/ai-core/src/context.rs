@@ -21,6 +21,9 @@ pub struct Runtime {
     pub serifs: crate::serifs::Serifs,
     /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
     /// me() のリトライ成功が起動前提なので常に存在する。
+    /// モジュールの install 状態 (info モジュール用)。
+    /// (name, state) — 0=notRun, 1=active, 2=disabled, 3=failed。
+    pub module_states: std::sync::Mutex<Vec<(String, u8)>>,
     pub self_user_id: Option<String>,
     /// 認証済みボット自身のユーザー名 (起動時に設定される)
     pub bot_username: Option<String>,
@@ -64,6 +67,7 @@ impl Runtime {
             stream,
             capabilities: CapabilityRegistry::new(),
             serifs,
+            module_states: std::sync::Mutex::new(Vec::new()),
             self_user_id: None,
             bot_username: None,
             shutdown,

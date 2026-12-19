@@ -8,6 +8,7 @@ pub mod emoji_react;
 pub mod follow;
 pub mod fortune;
 pub mod guessing_game;
+pub mod info;
 pub mod kazutori;
 pub mod noting;
 pub mod ping;
@@ -58,6 +59,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         noting::NotingModule::new(),
         poll::PollModule::new(),
         time_signal::TimeSignalModule::new(),
+        info::InfoModule::new(),
         update_checker::UpdateCheckerModule::new(),
     ]
 }
