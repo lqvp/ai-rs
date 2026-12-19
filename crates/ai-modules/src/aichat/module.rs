@@ -3218,12 +3218,19 @@ impl AichatModule {
                         cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
                             .and_then(|v| v.as_integer())
                             .unwrap_or(2) as usize;
+                    // 第三者文脈+非検証master では read-only capability のみ公開
+                    // (TS openai.ts:403-406 parity — write系は確認フロー経由のみ)
+                    let allowed_risks = if has_third_party_context && !is_master {
+                        Some(vec![ai_core::capability::CapabilityRisk::Read])
+                    } else {
+                        None
+                    };
                     Some(std::sync::Arc::new(
                         ai_core::capability::CapabilityRuntime::new(
                             ctx.runtime.capabilities.clone(),
                             base_ctx,
                             Some(max_actions),
-                            None,
+                            allowed_risks,
                         ),
                     ))
                 }
