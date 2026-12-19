@@ -165,7 +165,6 @@ impl Module for ReminderModule {
             return Ok(MentionResult::handled_with_reaction("🆖"));
         }
 
-        let mut data = Self::load(ctx).await;
         let remind = Remind {
             id: msg.id.clone(),
             user_id: msg.user_id.clone(),
@@ -175,8 +174,16 @@ impl Module for ReminderModule {
             times: 0,
             created_at: chrono::Utc::now().timestamp_millis(),
         };
-        data.reminds.insert(remind.id.clone(), remind.clone());
-        ctx.set_data(&data).await?;
+        // 他ユーザーの同時登録を消さないよう不可分に挿入する
+        {
+            let r = remind.clone();
+            ctx.update_data::<ReminderData, (), _>(move |cur| {
+                let mut data = cur.unwrap_or_default();
+                data.reminds.insert(r.id.clone(), r);
+                (data, ())
+            })
+            .await?;
+        }
 
         // メンションを subscribe
         let target = if msg.is_chat {
@@ -221,7 +228,7 @@ impl Module for ReminderModule {
         }
         let text = msg.text.clone().unwrap_or_default();
 
-        let mut store_data = Self::load(ctx).await;
+        let store_data = Self::load(ctx).await;
         let Some(remind) = store_data.reminds.get(id).cloned() else {
             if let Some(key) = key {
                 Self::unsubscribe(ctx, key).await;
@@ -237,8 +244,14 @@ impl Module for ReminderModule {
             if let Some(key) = key {
                 Self::unsubscribe(ctx, key).await;
             }
-            store_data.reminds.remove(id);
-            let _ = ctx.set_data(&store_data).await;
+            let id_owned = id.to_string();
+            let _ = ctx
+                .update_data::<ReminderData, (), _>(move |cur| {
+                    let mut data = cur.unwrap_or_default();
+                    data.reminds.remove(&id_owned);
+                    (data, ())
+                })
+                .await;
 
             if done {
                 // 呼び名の有無でせりふ配列を分ける (TS 版 serifs.reminder.done 相当)
@@ -290,18 +303,34 @@ impl Module for ReminderModule {
             return Ok(());
         };
 
-        let mut store_data = Self::load(ctx).await;
-        let Some(remind) = store_data.reminds.get_mut(id) else {
+        // times のインクリメントを不可分に行う
+        let id_owned = id.to_string();
+        let remind = ctx
+            .update_data::<ReminderData, Option<Remind>, _>(move |cur| {
+                let mut data = cur.unwrap_or_default();
+                let result = if let Some(remind) = data.reminds.get_mut(&id_owned) {
+                    remind.times += 1;
+                    Some(remind.clone())
+                } else {
+                    None
+                };
+                (data, result)
+            })
+            .await?;
+        let Some(remind) = remind else {
             return Ok(());
         };
-        remind.times += 1;
-        let remind = remind.clone();
-        let _ = ctx.set_data(&store_data).await;
 
-        let Some(friend) = ai_core::Friend::load(&ctx.runtime.store, &remind.user_id).await? else {
-            return Ok(());
-        };
-        let name = friend.name().map(|s| s.to_string());
+        // friend は名前・acct のためだけに使う。doc が無い場合でも
+        // 通知自体は届ける (TS 版はメモリ上に必ず Friend があったが、
+        // Rust 版では doc 未作成のケースがあり得るため)
+        let friend = ai_core::Friend::load(&ctx.runtime.store, &remind.user_id)
+            .await
+            .ok()
+            .flatten();
+        let name = friend
+            .as_ref()
+            .and_then(|f| f.name().map(|s| s.to_string()));
 
         let reply_target_id: String;
         if remind.is_chat {
@@ -361,8 +390,14 @@ impl Module for ReminderModule {
                         remind.id.clone()
                     };
                     Self::unsubscribe(ctx, &key).await;
-                    store_data.reminds.remove(id);
-                    let _ = ctx.set_data(&store_data).await;
+                    let id_owned2 = id.to_string();
+                    let _ = ctx
+                        .update_data::<ReminderData, (), _>(move |cur| {
+                            let mut data = cur.unwrap_or_default();
+                            data.reminds.remove(&id_owned2);
+                            (data, ())
+                        })
+                        .await;
                     return Ok(());
                 }
                 Err(_) => return Ok(()),

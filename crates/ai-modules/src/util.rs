@@ -376,7 +376,9 @@ fn denoise(text: &str, word: &str) -> String {
 /// TS 版 `utils/or.ts` 相当。文字列マッチのみサポートし、
 /// 正規化 (カタカナ→ひらがな・半角→全角) のうえで完全一致または denoise 後一致を見る。
 pub fn or_match(text: &str, words: &[&str]) -> bool {
-    let normalized = ai_core::text::hankaku_to_zenkaku(&ai_core::text::katakana_to_hiragana(text));
+    // TS 版 or.ts と同じ変換順: 半角→全角を先に行い、その後カタカナ→ひらがな。
+    // 逆順だと半角カタカナが全角カタカナに戻ってしまいひらがな化されない
+    let normalized = ai_core::text::katakana_to_hiragana(&ai_core::text::hankaku_to_zenkaku(text));
     words.iter().any(|word| {
         let w = ai_core::text::katakana_to_hiragana(word);
         normalized == w || denoise(&normalized, &w) == w

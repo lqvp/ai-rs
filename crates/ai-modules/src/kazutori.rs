@@ -270,16 +270,6 @@ impl Module for KazutoriModule {
             return Ok(ContextResult::handled_with_reaction("hmm"));
         };
 
-        let mut data = Self::load(ctx).await;
-        let Some(game) = data.recent_game.as_mut().filter(|g| !g.is_ended) else {
-            return Ok(ContextResult::handled());
-        };
-
-        // 既に数字を取っていたら
-        if game.votes.iter().any(|x| x.user_id == msg.user_id) {
-            return Ok(ContextResult::handled_with_reaction("confused"));
-        }
-
         let extracted = crate::util::extracted_text(&text);
         let digits: String = extracted
             .chars()
@@ -297,14 +287,33 @@ impl Module for KazutoriModule {
             return Ok(ContextResult::handled_with_reaction("confused"));
         }
 
-        tracing::info!("voted {num} by {}", msg.user_id);
-        game.votes.push(Vote {
-            user_id: msg.user_id.clone(),
-            username: msg.username.clone(),
-            host: msg.host.clone(),
-            number: num,
+        // 重複チェックと投票記録を不可分に行う (並行投票の消失防止)
+        let user_id = msg.user_id.clone();
+        let username = msg.username.clone();
+        let host = msg.host.clone();
+        let outcome = ctx
+            .update_data::<KazutoriData, u8, _>(move |cur| {
+                let mut data = cur.unwrap_or_default();
+                let Some(game) = data.recent_game.as_mut().filter(|g| !g.is_ended) else {
+                    return (data, 0u8); // ゲームなし
+                };
+                if game.votes.iter().any(|x| x.user_id == user_id) {
+                    return (data, 1u8); // 重複
+                }
+                tracing::info!("voted {num} by {user_id}");
+                game.votes.push(Vote {
+                    user_id,
+                    username,
+                    host,
+                    number: num,
+                });
+                (data, 2u8)
+            })
+            .await?;
+        return Ok(match outcome {
+            0 => ContextResult::handled(),
+            1 => ContextResult::handled_with_reaction("confused"),
+            _ => ContextResult::handled_with_reaction("like"),
         });
-        let _ = ctx.set_data(&data).await;
-        Ok(ContextResult::handled_with_reaction("like"))
     }
 }

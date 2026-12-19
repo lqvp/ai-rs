@@ -41,3 +41,10 @@ checkEmojis = true
 checkEmojisAtOnce = true
 maze = true
 poll = true
+
+# バージョン更新チェック。監視対象はこの Rust 版のリリース系列
+# (TS 版から設定を引き継ぐ場合は lqvp/ai ではなく lqvp/ai-rs を指すこと)
+# [updateChecker]
+# enabled = true
+# repository = "lqvp/ai-rs"
+# intervalMinutes = 60

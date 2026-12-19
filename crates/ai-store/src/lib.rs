@@ -275,6 +275,37 @@ impl Store {
         .await
     }
 
+    /// モジュールデータの read-modify-write をストアスレッド上で不可分に行う。
+    /// 複数ノートの処理タスクが並行して走るため、load→mutate→save を
+    /// 個別に行うと後勝ちで更新が消える (TS 版はシングルスレッドの
+    /// イベントループ内で完結していた)。f には現在値 (なければ None) が渡る。
+    pub async fn update_module_data<T, R, F>(&self, module: &str, f: F) -> Result<R, StoreError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+        F: FnOnce(Option<T>) -> (T, R) + Send + 'static,
+        R: Send + 'static,
+    {
+        let module = module.to_string();
+        self.query(move |conn| {
+            let mut stmt = conn.prepare("SELECT data_json FROM module_data WHERE module = ?1")?;
+            let mut rows = stmt.query([&module])?;
+            let json: Option<String> = rows.next()?.map(|r| r.get(0)).transpose()?;
+            let current: Option<T> = match json {
+                Some(j) => Some(serde_json::from_str(&j)?),
+                None => None,
+            };
+            let (new_data, result) = f(current);
+            let new_json = serde_json::to_string(&new_data)?;
+            conn.execute(
+                "INSERT INTO module_data (module, data_json) VALUES (?1, ?2)
+                 ON CONFLICT(module) DO UPDATE SET data_json = excluded.data_json",
+                [&module, &new_json],
+            )?;
+            Ok(result)
+        })
+        .await
+    }
+
     pub async fn insert_timer(&self, timer: &TimerDoc) -> Result<(), StoreError> {
         let timer = timer.clone();
         self.exec(move |conn| {
