@@ -128,3 +128,32 @@ post = "{server}に{num}件の絵文字が追加されました！"
 emojiPost = ":{emoji}:\n(`{emoji}`) #AddCustomEmojis"
 postOnce = "{server}に{num}件の絵文字が追加されました！\n{text} #AddCustomEmojis"
 emojiOnce = ":{emoji}:(`{emoji}`)"
+
+[kazutori]
+alreadyStarted = "今ちょうどやってますよ～"
+matakondo = "また今度やりましょう！"
+intro = "みなさん、数取りゲームしましょう！\n0~100の中で最も大きい数字を取った人が勝ちです。他の人と被ったらだめですよ～\n制限時間は{minutes}分です。数字はこの投稿にリプライで送ってくださいね！"
+finish = "ゲームの結果発表です！"
+finishWithWinner = "今回は{user}の勝ちです！またやりましょう♪"
+finishWithNoWinner = "今回は勝者はいませんでした... またやりましょう♪"
+onagare = "参加者が集まらなかったのでお流れになりました..."
+
+[reminder]
+invalid = "うーん...？"
+doneFromInvalidUser = "イタズラはめっですよ！"
+reminds = "やること一覧です！"
+notify = "これやりましたか？"
+notifyWithName = "{name}、これやりましたか？"
+notifyWithThing = "「{thing}」やりましたか？"
+notifyWithThingWithName = "{name}、「{thing}」やりましたか？"
+cancel = "わかりました。"
+done = [
+  "よく出来ました♪",
+  "さすがですっ！",
+  "えらすぎます...！",
+]
+doneWithName = [
+  "よく出来ました、{name}♪",
+  "{name}、さすがですっ！",
+  "{name}、えらすぎます...！",
+]

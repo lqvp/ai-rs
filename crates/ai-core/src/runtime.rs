@@ -73,7 +73,12 @@ impl Bot {
                 .on_context_reply(&ctx, key.as_deref(), msg, data.as_ref())
                 .await
             {
-                Ok(ContextResult::Handled) => return,
+                Ok(ContextResult::Handled { reaction }) => {
+                    if let Some(reaction) = reaction {
+                        self.react(&msg.id, &reaction).await;
+                    }
+                    return;
+                }
                 Ok(ContextResult::Pass) => {}
                 Err(e) => error!(module = module.name(), error = %e, "context hook failed"),
             }

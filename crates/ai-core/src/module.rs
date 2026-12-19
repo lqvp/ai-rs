@@ -46,8 +46,20 @@ impl MentionResult {
 /// コンテキスト返信フックの戻り値。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextResult {
-    Handled,
+    Handled { reaction: Option<String> },
     Pass,
+}
+
+impl ContextResult {
+    pub fn handled() -> Self {
+        ContextResult::Handled { reaction: None }
+    }
+
+    pub fn handled_with_reaction(reaction: impl Into<String>) -> Self {
+        ContextResult::Handled {
+            reaction: Some(reaction.into()),
+        }
+    }
 }
 
 /// メンション/返信の正規化モデル。
@@ -60,6 +72,8 @@ pub struct Message {
     pub text: Option<String>,
     pub is_chat: bool,
     pub reply_id: Option<String>,
+    /// 引用先ノート id (TS 版 quoteId 相当)。引用 renote の場合に入る。
+    pub quote_id: Option<String>,
     pub visibility: Option<String>,
     /// specified visibility の宛先 (返信継承用)。TS 版 note.visibleUserIds 相当。
     pub visible_user_ids: Vec<String>,

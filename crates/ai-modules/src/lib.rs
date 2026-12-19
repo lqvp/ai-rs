@@ -7,10 +7,11 @@ pub mod dice;
 pub mod emoji_react;
 pub mod fortune;
 pub mod guessing_game;
+pub mod kazutori;
 pub mod noting;
 pub mod ping;
 pub mod poll;
-pub mod reaction_config;
+pub mod reminder;
 pub mod server;
 pub mod sleep_report;
 pub mod time_signal;
@@ -38,6 +39,8 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         check_custom_emojis::CheckCustomEmojisModule::new(),
         emoji_react::EmojiReactModule::new(),
         guessing_game::GuessingGameModule::new(),
+        kazutori::KazutoriModule::new(),
+        reminder::ReminderModule::new(),
         fortune::FortuneModule::new(),
         timer::TimerModule::new(),
         dice::DiceModule::new(),
