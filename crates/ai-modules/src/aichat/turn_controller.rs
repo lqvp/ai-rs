@@ -285,3 +285,9 @@ pub fn is_deleted_note_error(error_message: &str, status: Option<u16>) -> bool {
     let re = regex::Regex::new(r"(?i)NO_SUCH_NOTE|note not found").unwrap();
     re.is_match(error_message)
 }
+
+impl CoalesceMessage for ai_core::Message {
+    fn text(&self) -> String {
+        self.text.clone().unwrap_or_default()
+    }
+}

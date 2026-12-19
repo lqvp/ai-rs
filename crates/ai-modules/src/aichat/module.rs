@@ -63,6 +63,8 @@ const SESSION_SWEEP_SECS: u64 = 60;
 
 pub struct AichatModule {
     state: Arc<Mutex<Option<AichatState>>>,
+    turn_controller: Arc<super::turn_controller::SessionTurnController>,
+    coalesce_state: Arc<super::turn_controller::CoalesceState<ai_core::Message>>,
 }
 
 pub struct AichatState {
@@ -559,6 +561,8 @@ impl AichatModule {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(None)),
+            turn_controller: Arc::new(super::turn_controller::SessionTurnController::new()),
+            coalesce_state: Arc::new(super::turn_controller::CoalesceState::default()),
         })
     }
 
@@ -878,6 +882,46 @@ impl AichatModule {
         msg: &Message,
     ) -> anyhow::Result<MentionResult> {
         let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // 連投 coalesce (TS index.ts parity — 設定で有効時のみ)
+        let coalesce_enabled = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut msg_owned = msg.clone();
+        if coalesce_enabled {
+            let coalesce_cfg = super::turn_controller::CoalesceConfig {
+                coalesce_window_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(1500) as u64,
+                coalesce_max_wait_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.maxWaitMs")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(8000) as u64,
+                max_abort_retries: cfg_path(
+                    &ctx.runtime.config,
+                    "aichat.turnCoalesce.maxAbortRetries",
+                )
+                .and_then(|v| v.as_integer())
+                .unwrap_or(3) as u32,
+            };
+            let session_key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
+            let batch = self
+                .turn_controller
+                .collect_or_coalesce(
+                    &session_key,
+                    msg_owned.clone(),
+                    &coalesce_cfg,
+                    &self.coalesce_state,
+                )
+                .await;
+            let Some(batch) = batch else {
+                // supersede された — より新しいメッセージが処理を引き継ぐ (TS parity)
+                return Ok(MentionResult::handled());
+            };
+            if batch.was_coalesced {
+                msg_owned.text = Some(batch.merged_text);
+            }
+        }
+        let msg = &msg_owned;
 
         // 重複到着ガード
         {
