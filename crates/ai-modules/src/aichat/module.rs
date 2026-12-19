@@ -788,6 +788,20 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     }
 }
 
+/// master 判定の共通ヘルパー (TS isMasterUser parity — ユーザー名またはユーザーID)
+fn check_is_master(ctx: &ModuleContext, msg: &Message) -> bool {
+    let master_name = ctx.runtime.config.bot.master.clone().unwrap_or_default();
+    msg.host.is_none()
+        && (msg.username == master_name
+            || ctx
+                .runtime
+                .config
+                .bot
+                .master_user_id
+                .as_deref()
+                .is_some_and(|id| id == msg.user_id))
+}
+
 impl AichatModule {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -1060,7 +1074,7 @@ impl Module for AichatModule {
                 if should_ignore_before_llm(
                     &user_ref,
                     &msg.user_id,
-                    false,
+                    check_is_master(ctx, msg),
                     &state.affinity_store,
                     None,
                     &[],
@@ -1115,7 +1129,7 @@ impl Module for AichatModule {
                 if should_ignore_before_llm(
                     &user_ref,
                     &msg.user_id,
-                    false,
+                    check_is_master(ctx, msg),
                     &state.affinity_store,
                     None,
                     &[],
@@ -1183,7 +1197,7 @@ impl Module for AichatModule {
                 if should_ignore_before_llm(
                     &user_ref,
                     &msg.user_id,
-                    false,
+                    check_is_master(ctx, msg),
                     &state.affinity_store,
                     None,
                     &[],
@@ -1239,7 +1253,18 @@ impl AichatModule {
                 .and_then(|v| v.as_integer())
                 .unwrap_or(3) as u32,
             };
-            let session_key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
+            // 可視性/宛先が異なるメッセージは合流しない (SEC hardening —
+            // 宛先の異なるノートが混ざると内容が受信者外へ漏れる)
+            let audience_key = format!(
+                "{}:{}",
+                msg.visibility.as_deref().unwrap_or("dm"),
+                msg.visible_user_ids.join(",")
+            );
+            let session_key = format!(
+                "{}|{}",
+                msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone()),
+                audience_key
+            );
             let batch = self
                 .turn_controller
                 .collect_or_coalesce(
@@ -1452,17 +1477,7 @@ impl AichatModule {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-        let master_name = ctx.runtime.config.bot.master.clone().unwrap_or_default();
-        // TS isVerifiedMasterUserId parity — ユーザー名または masterUserId で判定
-        let is_master = msg.host.is_none()
-            && (msg.username == master_name
-                || ctx
-                    .runtime
-                    .config
-                    .bot
-                    .master_user_id
-                    .as_deref()
-                    .is_some_and(|id| id == msg.user_id));
+        let is_master = check_is_master(ctx, msg);
         let is_direct_mention = exist.from_mention && exist.is_fallback_mention != Some(true);
 
         // affinity/memory コンテキストの構築 (TS ChatHandler parity)
