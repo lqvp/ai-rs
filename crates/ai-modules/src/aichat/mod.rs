@@ -8,6 +8,7 @@ pub mod conversation_horizon;
 pub mod emoji_catalog;
 pub mod engagement;
 pub mod history_repository;
+pub mod interaction_auditor;
 pub mod json_file_store;
 pub mod llm_usage_guard;
 pub mod mcp_tools;
