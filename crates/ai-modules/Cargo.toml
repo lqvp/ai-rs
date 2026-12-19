@@ -30,7 +30,6 @@ xmltree = "0.10"
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 tokio-util = "0.7"
-toml.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
