@@ -76,6 +76,8 @@ pub struct AichatState {
     pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
     pub safety_controller: Arc<AutonomySafetyController>,
     pub turn_controller: SessionTurnController,
+    /// モジュール capability レジストリ (TS capabilityRegistry parity — オーケストレーター)
+    pub capability_registry: std::sync::Arc<ai_core::capability::CapabilityRegistry>,
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
     pub in_flight_notes: std::sync::Arc<InFlightNotes>,
@@ -1819,6 +1821,11 @@ impl Module for AichatModule {
             },
             safety_controller: Arc::new(AutonomySafetyController::new()),
             turn_controller: SessionTurnController::new(),
+            capability_registry: {
+                let registry = std::sync::Arc::new(ai_core::capability::CapabilityRegistry::new());
+                crate::capabilities::register_all_capabilities(&registry).await;
+                registry
+            },
             presence_signaler: Arc::new(PresenceSignaler::new()),
             session_locks: Arc::new(SessionLocks::new()),
             reply_markers: Arc::new(super::reaction_followup::UserReplyMarkers::new()),
@@ -3184,7 +3191,82 @@ impl AichatModule {
             && has_explicit_memory_reference
             && !has_third_party_context;
 
+        // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
+        // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
+        let capability_state = {
+            let orchestrator_enabled = cfg_path(&ctx.runtime.config, "aichat.orchestrator.enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if orchestrator_enabled {
+                let guard = self.state.lock().await;
+                guard.as_ref().map(|st| {
+                    let base_ctx = ai_core::capability::CapabilityExecutionContext {
+                        is_master,
+                        is_verified_master_user_id: is_master,
+                        has_third_party_context,
+                        is_confirmed_write_action: false,
+                        user_id: msg.user_id.clone(),
+                        friend_name: None,
+                        is_chat: msg.is_chat,
+                        msg_id: msg.id.clone(),
+                        visibility: msg.visibility.clone(),
+                        visible_user_ids: msg.visible_user_ids.clone(),
+                    };
+                    let max_actions =
+                        cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(2) as usize;
+                    std::sync::Arc::new(ai_core::capability::CapabilityRuntime::new(
+                        st.capability_registry.clone(),
+                        base_ctx,
+                        Some(max_actions),
+                        None,
+                    ))
+                })
+            } else {
+                None
+            }
+        };
+        let (capability_specs, capability_names) = if let Some(rt) = &capability_state {
+            let specs = rt.tool_specs().await;
+            let names: std::collections::HashSet<String> = specs
+                .iter()
+                .filter_map(|s| {
+                    s.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(|x| x.to_string())
+                })
+                .collect();
+            // spec Value → OpenaiFunctionTool へ変換
+            let typed: Vec<super::types::OpenaiFunctionTool> = specs
+                .iter()
+                .filter_map(|s| {
+                    let f = s.get("function")?;
+                    Some(super::types::OpenaiFunctionTool {
+                        r#type: "function".to_string(),
+                        function: super::types::OpenaiFunctionToolDef {
+                            name: f.get("name")?.as_str()?.to_string(),
+                            description: f
+                                .get("description")
+                                .and_then(|d| d.as_str())
+                                .map(|x| x.to_string()),
+                            parameters: f
+                                .get("parameters")
+                                .cloned()
+                                .unwrap_or(serde_json::json!({"type": "object"})),
+                        },
+                    })
+                })
+                .collect();
+            (typed, names)
+        } else {
+            (Vec::new(), std::collections::HashSet::new())
+        };
+
         let provider_ctx = super::providers::openai::OpenaiProviderContext {
+            capability_specs,
+            capability_names,
             integrations: &integrations,
             guard: guard.clone(),
             is_master,
@@ -3480,6 +3562,25 @@ impl AichatModule {
 
         // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
         let cancel_token = self.turn_controller.begin_generation(&turn_key).await;
+        // capability 実行クロージャ — runtime を Arc 共有しターン内状態を保持する
+        type CapExec = dyn Fn(
+                &str,
+                &str,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+            + Send
+            + Sync;
+        let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
+            let rt = rt.clone();
+            Box::new(move |name: &str, args: &str| {
+                let rt = rt.clone();
+                let name = name.to_string();
+                let args = args.to_string();
+                Box::pin(async move { rt.execute(&name, &args).await })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+            }) as Box<CapExec>
+        });
+
         let gen_future = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
@@ -3495,6 +3596,7 @@ impl AichatModule {
             } else {
                 None
             },
+            capability_exec.as_deref(),
             &private_memory_sink,
         );
         let gen_result = tokio::select! {

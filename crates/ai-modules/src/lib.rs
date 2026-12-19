@@ -2,6 +2,7 @@
 
 pub mod aichat;
 pub mod birthday;
+pub mod capabilities;
 pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;

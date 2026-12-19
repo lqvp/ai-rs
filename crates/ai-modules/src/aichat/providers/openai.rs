@@ -259,6 +259,10 @@ pub struct OpenaiProviderContext<'a> {
     pub misskey_allow_reaction: bool,
     pub include_memory_tools: bool,
     pub mcp_runtime: Option<Arc<ConnectedMcpToolRuntime>>,
+    /// モジュール capability のツール定義 (オーケストレーター)
+    pub capability_specs: Vec<crate::aichat::types::OpenaiFunctionTool>,
+    /// capability 名の判定用 — ルーティングで使う
+    pub capability_names: std::collections::HashSet<String>,
     pub extra_system_sections: Vec<String>,
     /// misskey api 呼び出し (endpoint, params) → json
     pub misskey_api: Option<
@@ -293,6 +297,7 @@ pub async fn gen_text_by_openai_detailed(
     provider: &OpenaiProviderContext<'_>,
     memory_executor: Option<&ToolExecutor>,
     misskey_executor: Option<&ToolExecutor>,
+    capability_executor: Option<&ToolExecutor>,
     private_memory_sink: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 ) -> ProviderDetailedResponse {
     let settings = resolve_openai_settings(ctx);
@@ -365,11 +370,15 @@ pub async fn gen_text_by_openai_detailed(
             allow_reaction: provider.misskey_allow_reaction,
             max_rounds: provider.max_rounds,
             include_memory_tools: provider.include_memory_tools,
-            extra_tools: provider
-                .mcp_runtime
-                .as_ref()
-                .map(|m| m.get_tool_specs())
-                .unwrap_or_default(),
+            extra_tools: {
+                let mut specs = provider
+                    .mcp_runtime
+                    .as_ref()
+                    .map(|m| m.get_tool_specs())
+                    .unwrap_or_default();
+                specs.extend(provider.capability_specs.clone());
+                specs
+            },
         },
     );
 
@@ -722,6 +731,11 @@ pub async fn gen_text_by_openai_detailed(
                 }
             } else if is_memory_tool(&call.function.name) {
                 match memory_executor {
+                    Some(exec) => exec(&call.function.name, &call.function.arguments).await,
+                    None => format!("Error: tool \"{}\" is not available.", call.function.name),
+                }
+            } else if provider.capability_names.contains(&call.function.name) {
+                match capability_executor {
                     Some(exec) => exec(&call.function.name, &call.function.arguments).await,
                     None => format!("Error: tool \"{}\" is not available.", call.function.name),
                 }

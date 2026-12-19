@@ -51,6 +51,8 @@ async fn gen_simple_text(
 ) -> Option<String> {
     let integrations = super::tools::IntegrationConfig::from_toml(ctx.runtime.config.llm.as_ref());
     let provider_ctx = OpenaiProviderContext {
+        capability_specs: Vec::new(),
+        capability_names: std::collections::HashSet::new(),
         integrations: &integrations,
         guard: guard.clone(),
         is_master: false,
@@ -71,7 +73,8 @@ async fn gen_simple_text(
     };
     let sink = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let result =
-        gen_text_by_openai_detailed(ctx, ai_chat, &[], &provider_ctx, None, None, &sink).await;
+        gen_text_by_openai_detailed(ctx, ai_chat, &[], &provider_ctx, None, None, None, &sink)
+            .await;
     if result.error || result.text.trim().is_empty() {
         return None;
     }

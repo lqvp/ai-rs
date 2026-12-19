@@ -123,6 +123,268 @@ pub trait Capability: Send + Sync {
         ctx: &CapabilityExecutionContext,
         args: Value,
     ) -> anyhow::Result<CapabilityResult>;
+
+    /// 所属モジュール名 (ログ用)
+    fn module_name(&self) -> &'static str {
+        ""
+    }
+    /// LLM tool の description
+    fn description(&self) -> &str {
+        ""
+    }
+    /// 使用例 (description に `例: ` として連結される)
+    fn examples(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// master のみ公開
+    fn master_only(&self) -> bool {
+        false
+    }
+    /// true の場合 masterUserId 未設定や username だけの一致では公開しない
+    fn requires_master_user_id(&self) -> bool {
+        false
+    }
+    /// 同義引数の1ターン重複実行を除く正規化キー。省略時は引数そのもの
+    fn dedupe_key(&self, args: &Value) -> Value {
+        args.clone()
+    }
+}
+
+/// ターン単位の実行状態 (TS ModuleCapabilityRuntime parity)。
+/// アクション上限・重複排除・成果物/出典の収集を行う
+pub struct CapabilityRuntime {
+    registry: std::sync::Arc<CapabilityRegistry>,
+    base_ctx: CapabilityExecutionContext,
+    action_limit: usize,
+    allowed_risks: Option<Vec<CapabilityRisk>>,
+    action_count: std::sync::atomic::AtomicUsize,
+    executed_keys: tokio::sync::Mutex<std::collections::HashSet<String>>,
+    artifacts: tokio::sync::Mutex<Vec<CapabilityArtifact>>,
+    attributions: tokio::sync::Mutex<Vec<String>>,
+}
+
+const MAX_TOOL_RESULT_CHARS: usize = 4000;
+
+fn canonical_args(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_args).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_args(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn format_result(result: &CapabilityResult) -> String {
+    let mut payload = serde_json::json!({
+        "status": match result.status {
+            CapabilityStatus::Ok => "ok",
+            CapabilityStatus::Error => "error",
+            CapabilityStatus::Denied => "denied",
+            CapabilityStatus::NeedsConfirmation => "needs_confirmation",
+            CapabilityStatus::Cancelled => "cancelled",
+        },
+        "summary": result.summary,
+    });
+    if let Some(data) = &result.data {
+        payload["data"] = data.clone();
+    }
+    if !result.artifacts.is_empty() {
+        payload["artifacts"] = serde_json::json!(result
+            .artifacts
+            .iter()
+            .map(|a| { serde_json::json!({"id": a.id, "filename": a.filename, "role": a.role}) })
+            .collect::<Vec<_>>());
+    }
+    if !result.attributions.is_empty() {
+        payload["attributions"] = serde_json::json!(result.attributions);
+    }
+    if !result.created_note_ids.is_empty() {
+        payload["createdNoteIds"] = serde_json::json!(result.created_note_ids);
+    }
+
+    let mut serialized = serde_json::to_string(&payload).unwrap_or_default();
+    if serialized.len() <= MAX_TOOL_RESULT_CHARS {
+        return serialized;
+    }
+    // data を省略して再試行 (TS parity — 有効なJSONを保つ)
+    if result.data.is_some() {
+        payload["data"] = serde_json::json!("[omitted: tool result too large]");
+        serialized = serde_json::to_string(&payload).unwrap_or_default();
+        if serialized.len() <= MAX_TOOL_RESULT_CHARS {
+            return serialized;
+        }
+    }
+    let truncated: String = result.summary.chars().take(MAX_TOOL_RESULT_CHARS).collect();
+    payload["summary"] = serde_json::json!(format!("{truncated}…[truncated]"));
+    serde_json::to_string(&payload).unwrap_or_default()
+}
+
+impl CapabilityRuntime {
+    pub fn new(
+        registry: std::sync::Arc<CapabilityRegistry>,
+        base_ctx: CapabilityExecutionContext,
+        max_actions_per_turn: Option<usize>,
+        allowed_risks: Option<Vec<CapabilityRisk>>,
+    ) -> Self {
+        Self {
+            registry,
+            base_ctx,
+            action_limit: max_actions_per_turn.unwrap_or(2).max(1),
+            allowed_risks,
+            action_count: std::sync::atomic::AtomicUsize::new(0),
+            executed_keys: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            artifacts: tokio::sync::Mutex::new(Vec::new()),
+            attributions: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn is_available(&self, capability: &Arc<dyn Capability>) -> bool {
+        if capability.master_only() && !self.base_ctx.is_master {
+            return false;
+        }
+        if capability.requires_master_user_id() && !self.base_ctx.is_verified_master_user_id {
+            return false;
+        }
+        if let Some(risks) = &self.allowed_risks {
+            if !risks.contains(&capability.risk()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 公開対象のツール定義 (TS getToolSpecs parity)
+    pub async fn tool_specs(&self) -> Vec<Value> {
+        let all = self.registry.list(None).await;
+        all.iter()
+            .filter(|c| self.is_available(c))
+            .map(|c| {
+                let mut desc = c.description().to_string();
+                let examples = c.examples();
+                if !examples.is_empty() {
+                    desc = format!("{desc}\n例: {}", examples.join(" / "));
+                }
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": c.name(),
+                        "description": desc,
+                        "parameters": c.parameters_schema(),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub async fn has_tool(&self, name: &str) -> bool {
+        match self.registry.get(name).await {
+            Some(c) => self.is_available(&c),
+            None => false,
+        }
+    }
+
+    pub async fn get_artifacts(&self) -> Vec<CapabilityArtifact> {
+        self.artifacts.lock().await.clone()
+    }
+
+    pub async fn get_attributions(&self) -> Vec<String> {
+        self.attributions.lock().await.clone()
+    }
+
+    /// ツール呼び出しの実行 (TS execute parity) —
+    /// 上限・引数検証・重複排除・結果フォーマットを行う
+    pub async fn execute(&self, name: &str, arguments: &str) -> String {
+        let Some(capability) = self.registry.get(name).await else {
+            return format!("Error: module capability \"{name}\" is not available.");
+        };
+        if !self.is_available(&capability) {
+            return format!("Error: module capability \"{name}\" is not available.");
+        }
+        if self.action_count.load(std::sync::atomic::Ordering::SeqCst) >= self.action_limit {
+            return format!(
+                "Error: module capability action limit ({}) reached for this turn.",
+                self.action_limit
+            );
+        }
+
+        let args: Value = match serde_json::from_str(if arguments.is_empty() {
+            "{}"
+        } else {
+            arguments
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                return format!(
+                    "Error: {} arguments JSON parse failed: {}",
+                    capability.name(),
+                    e
+                );
+            }
+        };
+        if !args.is_object() {
+            return format!(
+                "Error: {} requires a JSON object argument.",
+                capability.name()
+            );
+        }
+
+        let dedupe = format!(
+            "{}:{}",
+            capability.name(),
+            canonical_args(&capability.dedupe_key(&args))
+        );
+        {
+            let mut keys = self.executed_keys.lock().await;
+            if keys.contains(&dedupe) {
+                return "Error: the same module capability call was already executed in this turn. Use the existing result instead of repeating it.".to_string();
+            }
+            keys.insert(dedupe);
+        }
+        self.action_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        match capability.execute(&self.base_ctx, args).await {
+            Ok(result) => {
+                {
+                    let mut artifacts = self.artifacts.lock().await;
+                    for a in &result.artifacts {
+                        if !artifacts.iter().any(|x| x.id == a.id) {
+                            artifacts.push(a.clone());
+                        }
+                    }
+                }
+                {
+                    let mut attributions = self.attributions.lock().await;
+                    for a in &result.attributions {
+                        if !attributions.contains(a) {
+                            attributions.push(a.clone());
+                        }
+                    }
+                }
+                format_result(&result)
+            }
+            Err(e) => {
+                tracing::warn!(capability = capability.name(), error = %e, "capability execution failed");
+                format!("Error: {} execution failed.", capability.name())
+            }
+        }
+    }
 }
 
 #[derive(Default)]
