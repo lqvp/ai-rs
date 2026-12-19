@@ -5,6 +5,7 @@
 pub mod affinity_store;
 pub mod constants;
 pub mod conversation_horizon;
+pub mod emoji_catalog;
 pub mod engagement;
 pub mod history_repository;
 pub mod json_file_store;
@@ -13,6 +14,8 @@ pub mod mcp_tools;
 pub mod memory;
 pub mod misskey_tools;
 pub mod openai_settings;
+pub mod operational_log;
+pub mod playbook;
 pub mod prompt_builder;
 pub mod prompt_templates;
 pub mod providers;
