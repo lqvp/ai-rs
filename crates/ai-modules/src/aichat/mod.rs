@@ -11,6 +11,7 @@ pub mod llm_usage_guard;
 pub mod memory;
 pub mod openai_settings;
 pub mod prompt_builder;
+pub mod prompt_templates;
 pub mod structured_llm;
 pub mod tool_call_parser;
 pub mod types;
