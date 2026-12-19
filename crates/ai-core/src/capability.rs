@@ -165,6 +165,121 @@ pub struct CapabilityRuntime {
 
 const MAX_TOOL_RESULT_CHARS: usize = 4000;
 
+// ---- 引数バリデーション (TS capabilities/validate.ts parity) ----
+
+fn type_matches(value: &Value, type_name: Option<&str>) -> bool {
+    let Some(t) = type_name else { return true };
+    match t {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn validate_value(value: &Value, schema: &Value, path: &str, issues: &mut Vec<String>) {
+    let type_name = schema.get("type").and_then(|t| t.as_str());
+    if !type_matches(value, type_name) {
+        issues.push(format!(
+            "{path} は {} である必要があります",
+            type_name.unwrap_or("unknown")
+        ));
+        return;
+    }
+    if let Some(enum_values) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !enum_values.iter().any(|e| e == value) {
+            let joined = enum_values
+                .iter()
+                .map(|e| match e {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            issues.push(format!("{path} は {joined} のいずれかである必要があります"));
+        }
+    }
+    if let Some(n) = value.as_f64() {
+        if let Some(min) = schema.get("minimum").and_then(|v| v.as_f64()) {
+            if n < min {
+                issues.push(format!(
+                    "{path} は {} 以上である必要があります",
+                    schema.get("minimum").unwrap()
+                ));
+            }
+        }
+        if let Some(max) = schema.get("maximum").and_then(|v| v.as_f64()) {
+            if n > max {
+                issues.push(format!(
+                    "{path} は {} 以下である必要があります",
+                    schema.get("maximum").unwrap()
+                ));
+            }
+        }
+    }
+    if let Some(s) = value.as_str() {
+        if let Some(min) = schema.get("minLength").and_then(|v| v.as_u64()) {
+            if (s.chars().count() as u64) < min {
+                issues.push(format!("{path} は {min} 文字以上である必要があります"));
+            }
+        }
+        if let Some(max) = schema.get("maxLength").and_then(|v| v.as_u64()) {
+            if (s.chars().count() as u64) > max {
+                issues.push(format!("{path} は {max} 文字以下である必要があります"));
+            }
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        if let Some(min) = schema.get("minItems").and_then(|v| v.as_u64()) {
+            if (arr.len() as u64) < min {
+                issues.push(format!("{path} は {min} 件以上である必要があります"));
+            }
+        }
+        if let Some(max) = schema.get("maxItems").and_then(|v| v.as_u64()) {
+            if (arr.len() as u64) > max {
+                issues.push(format!("{path} は {max} 件以下である必要があります"));
+            }
+        }
+        if let Some(item_schema) = schema.get("items") {
+            if item_schema.is_object() {
+                for (index, item) in arr.iter().enumerate() {
+                    validate_value(item, item_schema, &format!("{path}[{index}]"), issues);
+                }
+            }
+        }
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(properties) = schema.get("properties").filter(|p| p.is_object()) {
+            if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+                for key in required.iter().filter_map(|k| k.as_str()) {
+                    if !obj.contains_key(key) {
+                        issues.push(format!("{path}.{key} は必須です"));
+                    }
+                }
+            }
+            if let Some(props) = properties.as_object() {
+                for (key, child_schema) in props {
+                    let Some(child) = obj.get(key) else { continue };
+                    if child_schema.is_object() {
+                        validate_value(child, child_schema, &format!("{path}.{key}"), issues);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// TS validateCapabilityArguments parity — JSON Schema subset の検証
+pub fn validate_capability_arguments(parameters: &Value, args: &Value) -> Vec<String> {
+    let mut issues = Vec::new();
+    validate_value(args, parameters, "arguments", &mut issues);
+    issues
+}
+
 fn canonical_args(value: &Value) -> String {
     match value {
         Value::Array(items) => {
@@ -344,6 +459,17 @@ impl CapabilityRuntime {
             );
         }
 
+        // TS parity — スキーマ検証は dedupe/カウント消費より前
+        let validation_issues =
+            validate_capability_arguments(&capability.parameters_schema(), &args);
+        if !validation_issues.is_empty() {
+            return format!(
+                "Error: invalid {} arguments: {}",
+                capability.name(),
+                validation_issues.join("; ")
+            );
+        }
+
         let dedupe = format!(
             "{}:{}",
             capability.name(),
@@ -419,5 +545,65 @@ impl CapabilityRegistry {
             })
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_required_and_type() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "minLength": 1, "maxLength": 5},
+                "times": {"type": "integer", "minimum": 1, "maximum": 10},
+            },
+            "required": ["text"],
+        });
+        let issues = validate_capability_arguments(&schema, &serde_json::json!({}));
+        assert!(issues.iter().any(|i| i == "arguments.text は必須です"));
+        let issues = validate_capability_arguments(&schema, &serde_json::json!({"text": 3}));
+        assert!(issues
+            .iter()
+            .any(|i| i == "arguments.text は string である必要があります"));
+        let issues =
+            validate_capability_arguments(&schema, &serde_json::json!({"text": "ok", "times": 20}));
+        assert!(issues
+            .iter()
+            .any(|i| i.contains("10 以下である必要があります")));
+        let issues =
+            validate_capability_arguments(&schema, &serde_json::json!({"text": "abcdefg"}));
+        assert!(issues
+            .iter()
+            .any(|i| i.contains("5 文字以下である必要があります")));
+        let issues =
+            validate_capability_arguments(&schema, &serde_json::json!({"text": "abc", "times": 3}));
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn validate_enum_and_nested() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "visibility": {"type": "string", "enum": ["public", "home", "followers"]},
+                "arr": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            },
+        });
+        let issues =
+            validate_capability_arguments(&schema, &serde_json::json!({"visibility": "private"}));
+        assert!(issues
+            .iter()
+            .any(|i| i.contains("のいずれかである必要があります")));
+        let issues = validate_capability_arguments(&schema, &serde_json::json!({"arr": []}));
+        assert!(issues
+            .iter()
+            .any(|i| i.contains("1 件以上である必要があります")));
+        let issues = validate_capability_arguments(&schema, &serde_json::json!({"arr": [1]}));
+        assert!(issues
+            .iter()
+            .any(|i| i.contains("arguments.arr[0] は string")));
     }
 }
