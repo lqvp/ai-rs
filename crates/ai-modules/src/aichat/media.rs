@@ -63,6 +63,45 @@ fn pick_image_file_info(file: &serde_json::Value) -> Option<ImageFileInfo> {
     })
 }
 
+const MAX_BYTES: usize = 20 * 1024 * 1024; // 20MB (TS url2base64 parity)
+
+/// 軽量プライベートアドレスガード (TS isBlockedLocalAddress parity)。
+/// localhost/ループバック/リンクローカルを拒否。RFC1918 は LAN 内
+/// Misskey インスタンス運用を壊さないよう対象外 (TS parity)
+fn is_blocked_local_address(hostname: &str) -> bool {
+    let normalized = hostname
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_lowercase();
+    if normalized == "localhost" || normalized == "::1" {
+        return true;
+    }
+    if normalized == "0.0.0.0" {
+        return true;
+    }
+    if normalized.starts_with("127.") {
+        return true;
+    }
+    if normalized.starts_with("169.254.") {
+        return true;
+    }
+    if normalized.starts_with("fe80:") {
+        return true;
+    }
+    false
+}
+
+fn url_is_blocked(url: &str) -> bool {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => parsed
+            .host_str()
+            .map(is_blocked_local_address)
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
 async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Base64File> {
     let mut attempts: Vec<String> = Vec::new();
     if let Some(thumb) = &file.thumbnail_url {
@@ -83,12 +122,27 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         .build()
         .ok()?;
     for url in attempts {
+        if url_is_blocked(&url) {
+            tracing::warn!(%url, "refusing to fetch note file from local address");
+            continue;
+        }
         let Ok(resp) = client.get(&url).send().await else {
             continue;
         };
+        // サイズ上限 (TS 20MB parity) — ヘッダで超過が分かれば早期中断
+        if resp
+            .content_length()
+            .map(|l| l as usize > MAX_BYTES)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let Ok(bytes) = resp.bytes().await else {
             continue;
         };
+        if bytes.len() > MAX_BYTES {
+            continue;
+        }
         let Some(detected) = detect_image_type(&bytes) else {
             continue;
         };
