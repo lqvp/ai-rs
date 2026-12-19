@@ -1,7 +1,5 @@
 //! auto-note.ts の移植。自律ノート投稿のゲート判定。
 
-use super::types::AiChat;
-
 pub struct AutoNoteConfig {
     pub enabled: bool,
     pub disable_night_posting: bool,

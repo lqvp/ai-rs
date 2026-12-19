@@ -112,6 +112,7 @@ impl Default for EventFollowUpConfig {
 }
 
 /// イベント記憶がフォロー対象になりうるか (TS parity)
+#[allow(clippy::too_many_arguments)]
 pub fn is_eligible_event_memory(
     status: &str,
     scope: &str,

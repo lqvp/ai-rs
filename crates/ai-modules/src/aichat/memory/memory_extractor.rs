@@ -15,7 +15,6 @@ use crate::aichat::llm_usage_guard::LlmUsageGuard;
 use crate::aichat::types::ChatHistoryItem;
 use ai_core::ModuleContext;
 use std::sync::Arc;
-use unicode_normalization::UnicodeNormalization;
 
 const DAY_MS: i64 = 86_400_000;
 

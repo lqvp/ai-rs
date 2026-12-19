@@ -183,6 +183,7 @@ fn parse_full_json_tool_calls(content: &str) -> Option<ParseToolCallsResult> {
 }
 
 /// 先頭が JSON らしいか (TS isJsonLikePrefix parity)
+#[allow(dead_code)] // パース判定の補助 (将来の厳密化用)
 fn is_json_like_prefix(text: &str) -> bool {
     let mut in_string = false;
     let mut escape_next = false;

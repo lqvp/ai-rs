@@ -454,6 +454,7 @@ impl StreamableHttpMcpClient {
     }
 }
 
+#[allow(dead_code)] // config は再接続判定用に保持
 struct ConnectedServer {
     config: McpServerConfig,
     client: Arc<StreamableHttpMcpClient>,

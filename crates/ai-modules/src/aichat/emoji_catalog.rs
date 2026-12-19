@@ -182,7 +182,7 @@ const STAPLE_HINTS: [&str; 23] = [
 
 fn sample_shuffled<T: Clone>(items: &[T], count: usize) -> Vec<T> {
     use rand::seq::SliceRandom;
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut indices: Vec<usize> = (0..items.len()).collect();
     indices.shuffle(&mut rng);
     indices
@@ -215,7 +215,7 @@ impl EmojiCatalog {
                 normalize_cache_file,
                 false,
             )),
-            cache_ttl_ms: cache_ttl_hours * 3600_000,
+            cache_ttl_ms: cache_ttl_hours * 3_600_000,
             nsfw_categories_lower: nsfw_categories.iter().map(|c| c.to_lowercase()).collect(),
         }
     }
@@ -250,7 +250,7 @@ impl EmojiCatalog {
         }
         if let Some(category) = &item.category {
             let lower = category.to_lowercase();
-            if self.nsfw_categories_lower.iter().any(|c| *c == lower) {
+            if self.nsfw_categories_lower.contains(&lower) {
                 return false;
             }
             if nsfw_re().is_match(category) {

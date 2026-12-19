@@ -55,6 +55,7 @@ pub trait CoalesceMessage: Clone + Send + 'static {
     fn text(&self) -> String;
 }
 
+#[allow(dead_code)] // collecting/first_enqueued_at は世代管理の将来拡張用
 struct SessionTurnSlot {
     generation_phase: TurnPhase,
     collecting: bool,

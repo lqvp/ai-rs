@@ -4,7 +4,7 @@
 //! (セッション数は数百規模で十分高速)。
 
 use super::json_file_store::JsonFileStore;
-use super::types::{Base64File, ChatHistoryItem, TimelineContext};
+use super::types::{ChatHistoryItem, TimelineContext};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;

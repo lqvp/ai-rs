@@ -6,7 +6,7 @@ use super::conversation_horizon::{
     compute_safe_reply_visibility, evaluate_conversation_horizon, HorizonParams,
 };
 use super::history_repository::AiChatHist;
-use super::types::{AiChat, Base64File, ChatHistoryItem};
+use super::types::{AiChat, ChatHistoryItem};
 
 pub const EMPTY_MENTION_INVOCATION_TEXT: &str = "（ユーザーがメンションだけで呼び出しました）";
 const MAX_ACTIVE_POST_IDS: usize = 3;
@@ -61,7 +61,7 @@ pub fn prepare_chat_turn(
     extracted_text: &str,
     module_name: &str,
     is_chat: bool,
-    user_id: &str,
+    _user_id: &str,
     msg_visibility: Option<&str>,
     from_mention_is_direct: bool,
     now_ms: i64,

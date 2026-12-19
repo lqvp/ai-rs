@@ -328,9 +328,7 @@ pub async fn call_structured_json(
         }
     };
 
-    let Some(response) = response else {
-        return None;
-    };
+    let response = response?;
 
     let raw_text = match response.json::<serde_json::Value>().await {
         Ok(json) => json

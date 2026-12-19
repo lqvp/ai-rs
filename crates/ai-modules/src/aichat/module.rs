@@ -164,8 +164,11 @@ impl Module for AichatModule {
             history: ChatHistoryRepository::new(
                 PathBuf::from(&memory_dir).join("aichat-hist.json"),
             ),
-            affinity_store: AffinityStore::new(
+            affinity_store: AffinityStore::with_options(
                 PathBuf::from(&memory_dir).join("aichat-affinity.json"),
+                ignore_threshold,
+                decay_idle_days,
+                decay_interval_days,
             ),
             playbook_loader: PlaybookLoader::new(playbook_path, Some(ai_name), Some(master_name)),
             emoji_catalog: EmojiCatalog::new(

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+#[allow(clippy::large_enum_variant)]
 pub enum ReplySessionResolution {
     Ok {
         session: AiChatHist,

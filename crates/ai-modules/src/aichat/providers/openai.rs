@@ -6,7 +6,6 @@ use crate::aichat::llm_usage_guard::{
     acquire_llm_call_budget, LlmFailureKind, LlmOutcomeRecorder, LlmUsageGuard,
 };
 use crate::aichat::mcp_tools::ConnectedMcpToolRuntime;
-use crate::aichat::memory::memory_tools::MEMORY_TOOL_SEARCH;
 use crate::aichat::openai_settings::resolve_openai_settings;
 use crate::aichat::prompt_builder::{
     build_base_instruction, build_openai_messages, BaseInstructionOptions,
@@ -77,10 +76,12 @@ fn success_response(text: String) -> ProviderDetailedResponse {
     }
 }
 
+#[allow(dead_code)] // memory ツール有効化時に使用
 fn memory_reference_pattern() -> regex::Regex {
     regex::Regex::new(r"(?i)(?:memory|メモリ|記憶|覚えて|覚えている|覚えてる|思い出して)").unwrap()
 }
 
+#[allow(dead_code)] // memory ツール有効化時に使用
 fn has_explicit_memory_reference(ai_chat: &AiChat, user_id: &str, is_chat: bool) -> bool {
     if memory_reference_pattern().is_match(&ai_chat.question) {
         return true;
@@ -174,6 +175,7 @@ fn is_input_limit_error(err_message: &str, status: Option<u16>) -> bool {
         || lower.contains("prompt is too long")
 }
 
+#[allow(dead_code)] // エラー分類の拡張用に保持
 fn to_http_error(err: &reqwest::Error) -> (Option<i64>, String) {
     if let Some(status) = err.status() {
         return (
@@ -240,6 +242,7 @@ async fn post_chat_completion(
 /// プロバイダーの実行コンテキスト。
 /// TS の ProviderContext 相当 — misskey/memory/mcp の実行面は
 /// index 側から注入する
+#[allow(clippy::type_complexity)]
 pub struct OpenaiProviderContext<'a> {
     pub integrations: &'a IntegrationConfig,
     pub guard: Arc<LlmUsageGuard>,
@@ -275,31 +278,24 @@ fn is_read_only_tool(name: &str) -> bool {
     KNOWN_READ_ONLY_TOOLS.contains(&name)
 }
 
+/// ツール実行クロージャの型エイリアス
+type ToolExecutor = dyn for<'x> Fn(
+        &'x str,
+        &'x str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'x>>
+    + Send
+    + Sync;
+
 /// メインのテキスト生成 (TS genTextByOpenaiDetailed parity)。
 /// ツールループ・停滞検出・漏えい検査まで実装
+#[allow(clippy::too_many_arguments)]
 pub async fn gen_text_by_openai_detailed(
     ctx: &ModuleContext,
     ai_chat: &AiChat,
     files: &[Base64File],
     provider: &OpenaiProviderContext<'_>,
-    memory_executor: Option<
-        &(dyn for<'x> Fn(
-            &'x str,
-            &'x str,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'x>>
-              + Send
-              + Sync),
-    >,
-    misskey_executor: Option<
-        &(dyn for<'x> Fn(
-            &'x str,
-            &'x str,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'x>>
-              + Send
-              + Sync),
-    >,
+    memory_executor: Option<&ToolExecutor>,
+    misskey_executor: Option<&ToolExecutor>,
 ) -> ProviderDetailedResponse {
     let settings = resolve_openai_settings(ctx);
     let _ = &settings;
@@ -513,19 +509,38 @@ pub async fn gen_text_by_openai_detailed(
             body["tools"] = serde_json::to_value(&tool_runtime.tools).unwrap_or_default();
         }
 
-        let res_data = match post_chat_completion(
-            &settings.api_url,
-            &settings.api_key,
-            settings.timeout_ms,
-            &body,
-            reserved_next_request.take(),
-            &provider.guard,
-        )
-        .await
-        {
-            Ok(d) => d,
-            Err(e) => {
-                return error_response(None, e);
+        // 入力上限エラー時はツール履歴を圧縮して1度だけ再試行 (TS parity)
+        let mut attempt = 0;
+        let res_data = loop {
+            attempt += 1;
+            match post_chat_completion(
+                &settings.api_url,
+                &settings.api_key,
+                settings.timeout_ms,
+                &body,
+                if attempt == 1 {
+                    reserved_next_request.take()
+                } else {
+                    None
+                },
+                &provider.guard,
+            )
+            .await
+            {
+                Ok(d) => break d,
+                Err(e) => {
+                    let is_limit = is_input_limit_error(&e, None);
+                    if is_limit && attempt == 1 {
+                        // 古いツール結果を1件だけ残して強制 compact し再構築
+                        let compacted = compact_old_tool_messages(&mut messages, 1);
+                        if compacted > 0 {
+                            web_tool_context.clear_source_read_exact_results();
+                            body["messages"] = serde_json::to_value(&messages).unwrap_or_default();
+                            continue;
+                        }
+                    }
+                    return error_response(None, e);
+                }
             }
         };
 
@@ -758,7 +773,7 @@ pub async fn gen_text_by_openai_detailed(
                 Ok(t) => t,
                 Err(e) => return error_response(None, e),
             };
-            reserved_next_request = None;
+            let _ = reserved_next_request.take();
             break;
         }
         if round + 1 == soft_max_rounds {

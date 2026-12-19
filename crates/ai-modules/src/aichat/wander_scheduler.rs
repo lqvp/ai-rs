@@ -84,7 +84,7 @@ fn pick_slot_count(
     (bounds.min + (rng() * (bounds.max - bounds.min + 1) as f64).floor() as i64).min(bounds.max)
 }
 
-fn shuffle(items: &mut Vec<i64>, rng: &mut dyn FnMut() -> f64) {
+fn shuffle(items: &mut [i64], rng: &mut dyn FnMut() -> f64) {
     for i in (1..items.len()).rev() {
         let j = (rng() * (i + 1) as f64).floor() as usize;
         items.swap(i, j);

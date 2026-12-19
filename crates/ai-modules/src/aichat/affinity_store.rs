@@ -227,6 +227,16 @@ pub struct InteractionParams {
 
 impl AffinityStore {
     pub fn new(file_path: PathBuf) -> Self {
+        Self::with_options(file_path, -30, 7, 3)
+    }
+
+    /// config 指定つきコンストラクタ (TS parity)
+    pub fn with_options(
+        file_path: PathBuf,
+        ignore_threshold: i64,
+        decay_idle_days: i64,
+        decay_interval_days: i64,
+    ) -> Self {
         Self {
             store: Arc::new(JsonFileStore::new(
                 file_path,
@@ -234,9 +244,9 @@ impl AffinityStore {
                 normalize_affinity_file,
                 false,
             )),
-            ignore_threshold: -30,
-            decay_idle_days: 7,
-            decay_interval_days: 3,
+            ignore_threshold,
+            decay_idle_days,
+            decay_interval_days,
             latest_turn_seq: Mutex::new(HashMap::new()),
         }
     }
@@ -281,8 +291,8 @@ impl AffinityStore {
         AffinityTier::Close
     }
 
-    fn find_entry_in_users<'a>(
-        users: &'a HashMap<String, AffinityEntry>,
+    fn find_entry_in_users(
+        users: &HashMap<String, AffinityEntry>,
         user: &AffinityUserRef,
     ) -> Option<(String, AffinityEntry)> {
         if let Some(id) = &user.id {
@@ -355,12 +365,12 @@ impl AffinityStore {
             return score;
         }
         // TS parity: 0 に向かって1ステップ1減衰
-        let decayed = if score > 0 {
+
+        if score > 0 {
             (score - steps).max(0)
         } else {
             (score + steps).min(0)
-        };
-        decayed
+        }
     }
 
     pub async fn get_entry(
@@ -466,7 +476,7 @@ impl AffinityStore {
         let now_ms_val = now_ms();
         let now_iso_val = now_iso();
         let target_acct = normalize_acct(&params.user.username, &params.user.host);
-        let turn_key = params
+        let _turn_key = params
             .user
             .id
             .clone()

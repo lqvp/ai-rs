@@ -240,16 +240,10 @@ where
                 Ok(q) => q,
                 Err(e) => return e,
             };
-            // カスタム絵文字 :name: 形式の正規化 (TS parity)
-            let normalized_emoji =
-                if emoji.starts_with(':') && emoji.ends_with(':') && emoji.len() > 2 {
-                    emoji
-                } else {
-                    emoji
-                };
+            // TS parity — 絵文字は正規化せずそのまま渡す
             call!(
                 "notes/reactions/create",
-                serde_json::json!({ "noteId": note_id, "reaction": normalized_emoji }),
+                serde_json::json!({ "noteId": note_id, "reaction": emoji }),
                 |v: &serde_json::Value| v.clone()
             )
         }
