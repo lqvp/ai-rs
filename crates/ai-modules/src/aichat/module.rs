@@ -79,6 +79,9 @@ pub struct AichatState {
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
     pub in_flight_notes: InFlightNotes,
+    /// 共有 LLM 予算ガード (TS getLlmUsageGuard singleton parity) —
+    /// 会話と wander で同じインスタンスを使い日次上限の競合超過を防ぐ
+    pub llm_guard: Arc<super::llm_usage_guard::LlmUsageGuard>,
 }
 
 /// wander ティックの実行 (TS WanderRunner.runTick の parity)。
@@ -464,19 +467,14 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         "candidates": candidates_payload,
     });
 
-    let guard_llm = Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
-        PathBuf::from(&ctx.runtime.config.bot.memory_dir).join("aichat-llm-usage.json"),
-        cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
-            .and_then(|v| v.as_integer())
-            .unwrap_or(1000),
-        cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
-            .and_then(|v| v.as_integer())
-            .unwrap_or(5),
-        cfg_path(&ctx.runtime.config, "aichat.llmGuard.errorBackoffMinutes")
-            .and_then(|v| v.as_integer())
-            .unwrap_or(30),
-        true,
-    ));
+    // 共有ガード (TS singleton parity — 会話との予算競合を防ぐ)
+    let guard_llm = {
+        let guard = state_ref.lock().await;
+        match guard.as_ref() {
+            Some(st) => st.llm_guard.clone(),
+            None => return,
+        }
+    };
     let decision_json = super::structured_llm::call_structured_json(
         ctx,
         &guard_llm,
@@ -915,6 +913,19 @@ impl Module for AichatModule {
             turn_controller: SessionTurnController::new(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
             session_locks: Arc::new(SessionLocks::new()),
+            llm_guard: Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
+                PathBuf::from(&memory_dir).join("aichat-llm-usage.json"),
+                cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(1000),
+                cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(5),
+                cfg_path(&ctx.runtime.config, "aichat.llmGuard.errorBackoffMinutes")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(30),
+                true,
+            )),
             in_flight_notes: InFlightNotes::new(),
         };
         *self.state.lock().await = Some(state);
@@ -1087,6 +1098,33 @@ impl Module for AichatModule {
         if text.trim().is_empty() {
             return Ok(MentionResult::Pass);
         }
+
+        // 無視判定 (TS parity — startNewConversation 内の shouldIgnoreBeforeLlm 相当。
+        // オプトアウト/無視対象ユーザーには fallback でも返信しない)
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                if should_ignore_before_llm(
+                    &user_ref,
+                    &msg.user_id,
+                    false,
+                    &state.affinity_store,
+                    None,
+                    &[],
+                    true,
+                )
+                .await
+                {
+                    return Ok(MentionResult::handled());
+                }
+            }
+        }
         self.handle_chat_message(ctx, msg).await
     }
 
@@ -1228,7 +1266,27 @@ impl AichatModule {
                     ));
                 }
                 if let Some(r) = restrictive {
-                    msg_owned.visibility = Some(r);
+                    msg_owned.visibility = Some(r.clone());
+                    // specified へ落ちる場合は受信者リストを合流全体から union する
+                    // (先のノートの宛先が外れるとスレッドが壊れる)
+                    if r == "specified" {
+                        let mut ids: Vec<String> = Vec::new();
+                        for m in &batch.messages {
+                            for id in &m.visible_user_ids {
+                                if !ids.contains(id) {
+                                    ids.push(id.clone());
+                                }
+                            }
+                        }
+                        msg_owned.visible_user_ids = ids;
+                    }
+                }
+                // 引用の保存 (hardening — 最新メッセージに引用がなくても
+                // 合流内のいずれかにあれば生成へ引き継ぐ)
+                if msg_owned.quote_id.is_none() {
+                    if let Some(q) = batch.messages.iter().find_map(|m| m.quote_id.clone()) {
+                        msg_owned.quote_id = Some(q);
+                    }
                 }
             }
         }
@@ -1389,7 +1447,16 @@ impl AichatModule {
         .unwrap_or(true);
 
         let master_name = ctx.runtime.config.bot.master.clone().unwrap_or_default();
-        let is_master = msg.host.is_none() && msg.username == master_name;
+        // TS isVerifiedMasterUserId parity — ユーザー名または masterUserId で判定
+        let is_master = msg.host.is_none()
+            && (msg.username == master_name
+                || ctx
+                    .runtime
+                    .config
+                    .bot
+                    .master_user_id
+                    .as_deref()
+                    .is_some_and(|id| id == msg.user_id));
         let is_direct_mention = exist.from_mention && exist.is_fallback_mention != Some(true);
 
         // affinity/memory コンテキストの構築 (TS ChatHandler parity)
@@ -1473,20 +1540,15 @@ impl AichatModule {
         // LLM 生成 (providers/openai 経由)
         let integrations =
             super::tools::IntegrationConfig::from_toml(ctx.runtime.config.llm.as_ref());
-        let memory_dir2 = ctx.runtime.config.bot.memory_dir.clone();
-        let guard = std::sync::Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
-            PathBuf::from(&memory_dir2).join("aichat-llm-usage.json"),
-            cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(1000),
-            cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(5),
-            cfg_path(&ctx.runtime.config, "aichat.llmGuard.errorBackoffMinutes")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(30),
-            true,
-        ));
+        let _memory_dir2 = ctx.runtime.config.bot.memory_dir.clone();
+        // 共有ガード (TS singleton parity)
+        let guard = {
+            let g = self.state.lock().await;
+            match g.as_ref() {
+                Some(st) => st.llm_guard.clone(),
+                None => return Ok(MentionResult::Pass),
+            }
+        };
         // misskey/memory ツールの有効判定 (TS index.ts parity)
         let misskey_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.tools.misskey.enabled")
             .and_then(|v| v.as_bool())
