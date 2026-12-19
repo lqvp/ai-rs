@@ -190,3 +190,100 @@ pub fn is_safe_surface_note_for_follow_up(
     }
     true
 }
+
+/// マッチしたイベントフォロー候補 (TS MatchedEventFollowUp parity)
+#[derive(Debug, Clone)]
+pub struct MatchedEventFollowUp {
+    pub memory_id: String,
+    pub user_id: String,
+    pub summary: String,
+    pub last_confirmed_at: i64,
+}
+
+impl Clone for EventFollowUpStore {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+        }
+    }
+}
+
+/// TL 巡回で見かけたユーザー投稿に対する1回限りのイベント記憶フォロー候補を返す
+/// (TS matchActiveUserEventFollowUp parity)。
+/// 呼び出し側でノートの safe-surface 判定を済ませていること
+#[allow(clippy::too_many_arguments)]
+pub async fn match_active_user_event_follow_up(
+    memory_store: &super::memory::memory_store::AichatMemoryStore,
+    followup_store: &EventFollowUpStore,
+    user_id: &str,
+    enabled: bool,
+    max_per_day: i64,
+    user_cooldown_hours: i64,
+    min_age_hours: i64,
+    max_age_days: i64,
+    now_ms: i64,
+) -> Option<MatchedEventFollowUp> {
+    if !enabled {
+        return None;
+    }
+    let config = EventFollowUpConfig {
+        user_cooldown_hours,
+        max_per_day,
+        min_age_hours,
+        max_age_days,
+    };
+    let state = followup_store.load().await;
+    if !can_follow_up_user(&state, user_id, now_ms, &config) {
+        return None;
+    }
+
+    let entries = memory_store.get_entries().await;
+    let mut eligible: Vec<&super::memory::types::MemoryEntry> = entries
+        .iter()
+        .filter(|entry| {
+            if entry.user_id.as_deref() != Some(user_id) {
+                return false;
+            }
+            if entry.visibility.as_deref() != Some("public") {
+                return false;
+            }
+            // 直接会話 (T1) 由来のみ — migration/bot 観測は使わない (TS parity)
+            if entry.source.extraction != "conversation-extraction" {
+                return false;
+            }
+            if state.consumed_memory_ids.contains_key(&entry.id) {
+                return false;
+            }
+            if !is_eligible_event_memory(
+                &entry.status,
+                &entry.scope,
+                &entry.kind,
+                true,
+                &entry.content,
+                entry.last_confirmed_at,
+                now_ms,
+                &config,
+            ) {
+                return false;
+            }
+            if let Some(exp) = entry.expires_at {
+                if exp <= now_ms {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        b.importance
+            .cmp(&a.importance)
+            .then(b.last_confirmed_at.cmp(&a.last_confirmed_at))
+    });
+    let best = eligible.first()?;
+    Some(MatchedEventFollowUp {
+        memory_id: best.id.clone(),
+        user_id: user_id.to_string(),
+        summary: best.content.clone(),
+        last_confirmed_at: best.last_confirmed_at,
+    })
+}

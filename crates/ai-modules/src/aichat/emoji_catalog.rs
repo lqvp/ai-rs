@@ -192,6 +192,7 @@ fn sample_shuffled<T: Clone>(items: &[T], count: usize) -> Vec<T> {
         .collect()
 }
 
+#[derive(Clone)]
 pub struct EmojiCatalog {
     store: Arc<JsonFileStore<EmojiCacheFile>>,
     cache_ttl_ms: i64,

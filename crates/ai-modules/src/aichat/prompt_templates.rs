@@ -102,6 +102,7 @@ pub fn render_template(raw: &str, variables: &HashMap<String, String>, max_chars
 }
 
 /// テンプレートローダー。memoryDir/prompts/<name>.md があればそちらを優先
+#[derive(Clone)]
 pub struct PromptTemplateLoader {
     directory: PathBuf,
     ai_name: String,

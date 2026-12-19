@@ -3,7 +3,7 @@
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-fn today_key() -> String {
+pub fn today_key() -> String {
     chrono::Utc::now()
         .with_timezone(&chrono_tz::Asia::Tokyo)
         .format("%Y-%m-%d")
