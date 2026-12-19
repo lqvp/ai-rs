@@ -52,7 +52,6 @@ pub fn render_chart(chart: &Chart) -> Vec<u8> {
         chart_area_y += TITLE_TEXT_SIZE;
         chart_area_height -= TITLE_TEXT_SIZE;
     }
-    let _ = chart_area_x;
 
     // データが空だと以降の計算が 0 除算/Infinity になるため背景のみ返す (TS parity)
     if chart.datasets.is_empty() || chart.datasets[0].is_empty() {
