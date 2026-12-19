@@ -189,7 +189,8 @@ impl Capability for TimerCapability {
             ));
         };
         // TS scheduleTimer parity — メンション経路と同じ永続タイマーペイロード
-        self.runtime
+        let persisted = self
+            .runtime
             .set_timeout_with_persistence(
                 "timer",
                 std::time::Duration::from_millis(spec.ms),
@@ -203,6 +204,11 @@ impl Capability for TimerCapability {
                 })),
             )
             .await;
+        if !persisted {
+            return Ok(CapabilityResult::error(
+                "タイマーの保存に失敗しました。時間をおいて再度お試しください。",
+            ));
+        }
         let mut result = CapabilityResult::ok(format!(
             "{}後に通知するタイマーを設定しました。",
             spec.label

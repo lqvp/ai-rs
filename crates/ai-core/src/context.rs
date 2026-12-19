@@ -38,7 +38,7 @@ impl Runtime {
         module: &str,
         delay: std::time::Duration,
         data: Option<serde_json::Value>,
-    ) {
+    ) -> bool {
         let fire_at = chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
         let id = format!("{}-{}", module, random_hex32());
         let doc = ai_store::models::TimerDoc {
@@ -49,7 +49,9 @@ impl Runtime {
         };
         if let Err(e) = self.store.insert_timer(&doc).await {
             tracing::warn!(error = %e, "failed to persist timer");
+            return false;
         }
+        true
     }
 
     pub fn new(

@@ -1778,7 +1778,11 @@ impl Module for AichatModule {
         // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
         crate::capabilities::register_all_capabilities(
             ctx.runtime.clone(),
-            cfg_path(&ctx.runtime.config, "weather.place")
+            ctx.runtime
+                .config
+                .weather
+                .as_ref()
+                .and_then(|w| w.get("place"))
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
                 .unwrap_or_else(|| "東京都".to_string()),
         )
@@ -3715,8 +3719,25 @@ impl AichatModule {
             return Ok(MentionResult::handled_with_reaction(reaction));
         }
 
+        // metadataSuffix の付与 (TS chat-handler.ts:353-356 parity) —
+        // capability/MCP の出典表記を返信末尾に必ず添える
+        let mut outgoing_text = display_text.clone();
+        let mut suffix_parts: Vec<String> = Vec::new();
+        if !result.metadata_suffix.trim().is_empty() {
+            suffix_parts.push(result.metadata_suffix.trim().to_string());
+        }
+        if let Some(rt) = &capability_state {
+            let attributions = rt.get_attributions().await;
+            if !attributions.is_empty() {
+                suffix_parts.push(attributions.join("\n"));
+            }
+        }
+        if !suffix_parts.is_empty() {
+            outgoing_text = format!("{}\n{}", outgoing_text, suffix_parts.join("\n"));
+        }
+
         // 返信投稿
-        let posted = crate::util::reply_note(ctx, msg, display_text.clone(), None).await;
+        let posted = crate::util::reply_note(ctx, msg, outgoing_text.clone(), None).await;
         if posted.is_err() {
             return Ok(MentionResult::handled());
         }
