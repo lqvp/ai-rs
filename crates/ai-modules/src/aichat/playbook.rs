@@ -50,6 +50,7 @@ fn render_template(raw: &str, ai_name: &str, master: &str, max_chars: usize) -> 
     truncate_code_points(normalized.trim(), max_chars)
 }
 
+#[derive(Clone)]
 pub struct PlaybookLoader {
     file_path: PathBuf,
     ai_name: String,

@@ -166,3 +166,295 @@ pub fn passes_notification_gate(
     }
     true
 }
+
+/// 追いリプ実行のコアロジック (TS executeFollowUpInner parity)
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_follow_up(
+    ctx: &ai_core::context::ModuleContext,
+    in_flight_notes: &std::sync::Arc<super::session_lifecycle::InFlightNotes>,
+    followup_locks: &super::session_lifecycle::SessionLocks,
+    history_repo: &super::history_repository::ChatHistoryRepository,
+    playbook_loader: &super::playbook::PlaybookLoader,
+    llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
+    safety_controller: &super::guardrails::provenance_gate::AutonomySafetyController,
+    session_id: &str,
+    note_id: &str,
+    note_text: &str,
+    note_visibility: &str,
+    reactor_id: &str,
+    reactor_username: &str,
+    reactor_host: Option<&str>,
+    reaction: &str,
+    markers: &UserReplyMarkers,
+    followup_store: &ReactionFollowUpStore,
+    guardrail_config: &super::guardrails::provenance_gate::AutonomyGuardrailConfig,
+    now_ms: i64,
+) -> bool {
+    // セッション検証 (TS parity — 最新投稿へのリアクションのみ・followUpUsed なし)
+    let session = history_repo
+        .find_by_session_id(session_id)
+        .await
+        .or(history_repo.find_by_post_id(note_id).await);
+    let Some(session) = session else {
+        return false;
+    };
+    if session.is_chat.unwrap_or(false) || session.follow_up_used.unwrap_or(false) {
+        return false;
+    }
+    let latest_id = session
+        .latest_post_id
+        .clone()
+        .unwrap_or_else(|| session.post_id.clone());
+    if latest_id != note_id || markers.has(note_id, reactor_id).await {
+        return false;
+    }
+
+    // ユーザーごとのロック (TS followUpLocks parity — 同時リアクションで
+    // followUpUsed チェックをすり抜けるTOCTOUを防ぐ)
+    // チャットターンのロックと衝突しないよう prefix を付ける
+    let lock = followup_locks
+        .get_lock(&format!("followup:{reactor_id}"))
+        .await;
+    let _user_guard = lock.lock().await;
+
+    // ノート単位の single-flight — 別ユーザーの同時リアクションでも
+    // 1ノート1追いリプに制限する (TS より厳しい hardening)
+    if !in_flight_notes.try_acquire(note_id).await {
+        return false;
+    }
+    let result = execute_follow_up_inner(
+        ctx,
+        history_repo,
+        playbook_loader,
+        llm_guard,
+        safety_controller,
+        session_id,
+        note_id,
+        note_text,
+        note_visibility,
+        reactor_id,
+        reactor_username,
+        reactor_host,
+        reaction,
+        markers,
+        followup_store,
+        guardrail_config,
+        now_ms,
+    )
+    .await;
+    in_flight_notes.release(note_id).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_follow_up_inner(
+    ctx: &ai_core::context::ModuleContext,
+    history_repo: &super::history_repository::ChatHistoryRepository,
+    playbook_loader: &super::playbook::PlaybookLoader,
+    llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
+    safety_controller: &super::guardrails::provenance_gate::AutonomySafetyController,
+    session_id: &str,
+    note_id: &str,
+    note_text: &str,
+    note_visibility: &str,
+    reactor_id: &str,
+    reactor_username: &str,
+    reactor_host: Option<&str>,
+    reaction: &str,
+    markers: &UserReplyMarkers,
+    followup_store: &ReactionFollowUpStore,
+    guardrail_config: &super::guardrails::provenance_gate::AutonomyGuardrailConfig,
+    now_ms: i64,
+) -> bool {
+    use super::types::ChatHistoryItem;
+
+    // セッション再検証 — ロック取得中に状態が変わっている可能性がある
+    let session = history_repo
+        .find_by_session_id(session_id)
+        .await
+        .or(history_repo.find_by_post_id(note_id).await);
+    let Some(session) = session else {
+        return false;
+    };
+    if session.follow_up_used.unwrap_or(false) {
+        return false;
+    }
+
+    // LLM 判定 (TS parity — playbook + テンプレ + JSON出力)
+    let playbook_text = playbook_loader.load();
+    let task_instructions =
+        super::prompt_templates::default_template("reaction-followup").unwrap_or("");
+    let system_prompt = format!(
+        "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n【固定出力要件】必ずJSON1つだけを返してください。",
+        super::prompt_builder::SAFETY_CONSTRAINTS,
+        super::prompt_builder::format_temporal_context(
+            chrono::DateTime::from_timestamp_millis(now_ms)
+                .unwrap_or_else(chrono::Utc::now)
+                .with_timezone(&chrono_tz::Asia::Tokyo),
+        ),
+        super::prompt_builder::FACTUAL_GROUNDING_RULES,
+        super::prompt_builder::MISSKEY_FORMAT_CONSTRAINTS,
+        playbook_text,
+        task_instructions,
+    );
+    let recent: Vec<&ChatHistoryItem> = session
+        .history
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let user_payload = serde_json::json!({
+        "reaction": reaction,
+        "my_last_note": note_text.chars().take(200).collect::<String>(),
+        "recent_history": recent,
+    })
+    .to_string();
+    let options = super::structured_llm::StructuredCallOptions {
+        system: system_prompt,
+        user: user_payload,
+        user_content: None,
+        max_tokens: 256,
+        timeout_ms: Some(15_000),
+        temperature: None,
+        json_mode: None,
+    };
+    let Some(json) = super::structured_llm::call_structured_json(ctx, llm_guard, &options).await
+    else {
+        return false;
+    };
+    let (should_reply, text) = parse_reaction_follow_up_decision(&serde_json::Value::Object(json));
+    let Some(text) = text.filter(|_| should_reply) else {
+        return false;
+    };
+
+    // 再検証 (TS parity — LLM 応答待ちの間に状態が変わっていないか)
+    let fresh = history_repo
+        .find_by_session_id(session_id)
+        .await
+        .or(history_repo.find_by_post_id(note_id).await);
+    let Some(fresh) = fresh else {
+        return false;
+    };
+    let fresh_latest = fresh
+        .latest_post_id
+        .clone()
+        .unwrap_or_else(|| fresh.post_id.clone());
+    if fresh.follow_up_used.unwrap_or(false)
+        || fresh_latest != note_id
+        || markers.has(note_id, reactor_id).await
+    {
+        return false;
+    }
+
+    // 返信投稿 (TS parity — mention prefix + visibility 継承)
+    let mention_prefix = if let Some(host) = reactor_host {
+        format!("@{}@{}", reactor_username, host)
+    } else {
+        format!("@{}", reactor_username)
+    };
+    let body = text.trim();
+    let reply_text = if body.starts_with(&mention_prefix) {
+        body.to_string()
+    } else {
+        format!("{} {}", mention_prefix, body)
+    };
+    let post_not_public = ctx.runtime.api.force_non_public();
+    let visibility = if post_not_public || note_visibility == "home" {
+        "home"
+    } else {
+        "public"
+    };
+
+    // ガードレール (TS parity)
+    let d = safety_controller.check_autonomous_action(
+        "reactionFollowUp",
+        Some(reactor_id),
+        true,
+        guardrail_config,
+    );
+    match d {
+        super::guardrails::provenance_gate::AutonomyActionDecision::Allowed { dry_run } => {
+            if dry_run {
+                return false;
+            }
+        }
+        super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_) => {
+            return false;
+        }
+    }
+
+    let result = ctx
+        .runtime
+        .api
+        .create_note(ai_misskey::CreateNote {
+            text: Some(reply_text.clone()),
+            reply_id: Some(note_id.to_string()),
+            visibility: Some(visibility.to_string()),
+            ..Default::default()
+        })
+        .await;
+    let Ok(created) = result else {
+        return false;
+    };
+
+    // 履歴更新 (TS parity — followUpUsed + postId/latestPostId/postIds/
+    // snapshots/expiresAt/history すべて更新し、追いリプ本文も履歴に残す)
+    let mut updated = fresh.clone();
+    let mut next_history: Vec<super::types::ChatHistoryItem> =
+        fresh.history.clone().unwrap_or_default();
+    next_history.push(super::types::ChatHistoryItem {
+        role: "model".to_string(),
+        content: body.to_string(),
+        speaker_user_id: None,
+        context_only: None,
+        at: Some(now_ms),
+        system_note: None,
+    });
+    while next_history.len() > super::constants::DEFAULT_MAX_HISTORY_LENGTH {
+        next_history.remove(0);
+    }
+    let mut post_ids: Vec<String> = fresh
+        .post_ids
+        .clone()
+        .unwrap_or_else(|| vec![fresh.post_id.clone()]);
+    post_ids.push(created.id.clone());
+    while post_ids.len() > 3 {
+        post_ids.remove(0);
+    }
+    let mut snapshots = std::collections::HashMap::new();
+    for pid in &post_ids {
+        if let Some(snap) = fresh.history_snapshots.as_ref().and_then(|sn| sn.get(pid)) {
+            snapshots.insert(pid.clone(), snap.clone());
+        }
+    }
+    snapshots.insert(created.id.clone(), next_history.clone());
+    updated.follow_up_used = Some(true);
+    updated.post_id = created.id.clone();
+    updated.latest_post_id = Some(created.id.clone());
+    updated.post_ids = Some(post_ids);
+    updated.history = Some(next_history);
+    updated.history_snapshots = Some(snapshots);
+    updated.updated_at = Some(now_ms);
+    updated.expires_at = Some(now_ms + super::constants::TIMEOUT_TIME_MS);
+    history_repo.update(&updated).await;
+    followup_store.record_follow_up_at(reactor_id, now_ms).await;
+
+    let doc = ai_store::models::ContextDoc {
+        module: "aichat".to_string(),
+        key: Some(session_id.to_string()),
+        is_chat: false,
+        target_id: created.id.clone(),
+        data: Some(serde_json::json!({ "sessionId": session_id })),
+        created_at: now_ms,
+        expires_at: Some(now_ms + super::constants::TIMEOUT_TIME_MS),
+    };
+    if let Err(e) = ctx.runtime.store.save_context(&doc).await {
+        tracing::warn!(error = %e, "failed to save reaction-followup context");
+    }
+    true
+}

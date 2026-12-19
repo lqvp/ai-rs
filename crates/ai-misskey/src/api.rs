@@ -130,6 +130,11 @@ impl ApiClient {
     }
 
     /// 投稿。**非冪等なので自動リトライしない**。
+    /// 強制非公開モードかどうか (postNotPublic config 由来)
+    pub fn force_non_public(&self) -> bool {
+        self.force_non_public
+    }
+
     pub async fn create_note(&self, param: CreateNote) -> Result<Note, ApiError> {
         let mut param = param;
         // リプライは元投稿の公開範囲を継承するため visibility を上書きしない (TS 版互換)

@@ -25,7 +25,12 @@ fn now_ms() -> i64 {
 
 fn truncate(value: &str, max: usize) -> String {
     if value.len() > max {
-        format!("{}...", &value[..max])
+        // UTF-8 文字境界で切る (バイト切断はパニックする)
+        let mut end = max;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &value[..end])
     } else {
         value.to_string()
     }
@@ -310,6 +315,294 @@ pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
 
 /// streamable-http トランスポートによる MCP サーバー接続。
 /// JSON-RPC を素で実装 (initialize → tools/list → tools/call)
+/// stdio トランスポート用 MCP クライアント (TS parity — 子プロセスと
+/// 改行区切り JSON-RPC で通信する)。プロセスは最初の利用時に起動し、
+/// リクエスト単位で stdin/stdout をやり取りする
+pub struct StdioMcpClient {
+    command: String,
+    args: Vec<String>,
+    /// プロセスハンドル (終了検知用) と入出力パイプ。rpc はこの Mutex で
+    /// リクエスト〜レスポンスを直列化し、BufReader を使い回す
+    inner: Mutex<StdioState>,
+    next_id: std::sync::atomic::AtomicI64,
+}
+
+struct StdioState {
+    child: Option<tokio::process::Child>,
+    stdin: Option<tokio::process::ChildStdin>,
+    reader: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    initialized: bool,
+}
+
+impl StdioMcpClient {
+    pub fn new(command: String, args: Vec<String>) -> Self {
+        Self {
+            command,
+            args,
+            inner: Mutex::new(StdioState {
+                child: None,
+                stdin: None,
+                reader: None,
+                initialized: false,
+            }),
+            next_id: std::sync::atomic::AtomicI64::new(1),
+        }
+    }
+
+    /// 子プロセスが生きていれば再利用、死んでいれば再起動。
+    /// 呼び出し側は inner のロックを保持したまま使うこと
+    async fn ensure_spawned(
+        state: &mut StdioState,
+        command: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        if let Some(child) = state.child.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                return Ok(());
+            }
+            // 死んでいる — パイプごと破棄して再起動
+            state.stdin = None;
+            state.reader = None;
+            state.child = None;
+            state.initialized = false;
+        }
+        // 環境変数は最小限だけ渡す (SEC — Misskey トークン等が
+        // 外部 MCP サーバーへ漏れるのを防ぐ。TS より厳しい hardening)
+        let mut child = tokio::process::Command::new(command)
+            .args(args)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+            )
+            .env(
+                "HOME",
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("MCP stdio spawn failed: {e}"))?;
+        state.stdin = child.stdin.take();
+        state.reader = child.stdout.take().map(tokio::io::BufReader::new);
+        state.child = Some(child);
+        Ok(())
+    }
+
+    /// 1リクエストを送り、対応する id のレスポンスを1行読む。
+    /// inner のロックで直列化し、BufReader を使い回すため
+    /// 通知などの interleave データも失われない
+    /// stdin/reader を分割借用して1回のリクエスト往復を行う。
+    /// 呼び出し側は inner のロックを保持していること
+    async fn roundtrip(
+        state: &mut StdioState,
+        id: i64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        {
+            let stdin = state.stdin.as_mut().ok_or("MCP stdio stdin closed")?;
+            stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .map_err(|e| format!("MCP stdio write failed: {e}"))?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+        }
+        // stdin/reader は別フィールドの分割借用として同時に持つ
+        let state_ref = &mut *state;
+        let reader = state_ref.reader.as_mut().ok_or("MCP stdio stdout closed")?;
+        let mut stdin_ref = state_ref.stdin.as_mut();
+        let timeout = std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3);
+        let read_loop = async {
+            loop {
+                let mut buf = String::new();
+                let n = reader
+                    .read_line(&mut buf)
+                    .await
+                    .map_err(|e| format!("MCP stdio read failed: {e}"))?;
+                if n == 0 {
+                    return Err("MCP stdio process closed stdout".to_string());
+                }
+                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(buf.trim()) else {
+                    continue;
+                };
+                // method を持つものはサーバーからのリクエスト/通知でレスポンスではない。
+                // ping には空 result で応答し (応答しないとサーバー側が切断しうる)、
+                // それ以外は読み飛ばす
+                if parsed.get("method").is_some() {
+                    if parsed.get("method").and_then(|m| m.as_str()) == Some("ping") {
+                        // JSON-RPC の id は文字列も有効 — 値をそのまま echo する
+                        if let Some(ping_id) = parsed.get("id").cloned() {
+                            let pong = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": ping_id,
+                                "result": {},
+                            });
+                            if let Some(stdin) = stdin_ref.as_deref_mut() {
+                                let line = serde_json::to_string(&pong).unwrap_or_default();
+                                let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
+                                let _ = stdin.flush().await;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // id のない通知や別 id のレスポンスは読み飛ばす
+                if parsed.get("id").and_then(|i| i.as_i64()) != Some(id) {
+                    continue;
+                }
+                if let Some(error) = parsed.get("error") {
+                    return Err(format!("MCP error: {error}"));
+                }
+                return Ok(parsed
+                    .get("result")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null));
+            }
+        };
+        tokio::time::timeout(timeout, read_loop)
+            .await
+            .map_err(|_| "MCP stdio request timed out".to_string())?
+    }
+
+    /// initialized 通知を書くだけ (レスポンス不要)
+    async fn write_initialized_notification(state: &mut StdioState) {
+        use tokio::io::AsyncWriteExt;
+        if let Some(stdin) = state.stdin.as_mut() {
+            let note = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            });
+            let _ = stdin
+                .write_all(
+                    format!("{}\n", serde_json::to_string(&note).unwrap_or_default()).as_bytes(),
+                )
+                .await;
+            let _ = stdin.flush().await;
+        }
+    }
+
+    fn next_request_id(&self) -> i64 {
+        self.next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 1リクエストを送り、対応する id のレスポンスを1行読む。
+    /// inner のロックで直列化し、BufReader を使い回すため
+    /// 通知などの interleave データも失われない。
+    /// 子プロセスが再起動されて未初期化なら initialize 握手を先にやり直す
+    async fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        // ロックはリクエスト〜レスポンス完了まで保持 (直列化)
+        let mut guard = self.inner.lock().await;
+        Self::ensure_spawned(&mut guard, &self.command, &self.args).await?;
+        // respawn 直後など未初期化なら handshake を先に行う
+        if !guard.initialized && method != "initialize" {
+            let init_id = self.next_request_id();
+            Self::roundtrip(
+                &mut guard,
+                init_id,
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
+                }),
+            )
+            .await?;
+            Self::write_initialized_notification(&mut guard).await;
+            guard.initialized = true;
+        }
+        let id = self.next_request_id();
+        let result = Self::roundtrip(&mut guard, id, method, params).await?;
+        if method == "initialize" {
+            Self::write_initialized_notification(&mut guard).await;
+            guard.initialized = true;
+        }
+        Ok(result)
+    }
+
+    pub async fn initialize(&self) -> Result<(), String> {
+        self.rpc(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_tools(&self) -> Result<Vec<serde_json::Value>, String> {
+        let result = self.rpc("tools/list", serde_json::json!({})).await?;
+        Ok(result
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.rpc(
+            "tools/call",
+            serde_json::json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+        )
+        .await
+    }
+}
+
+/// トランスポート共通クライアント (HTTP / stdio)
+pub enum McpTransportClient {
+    Http(Arc<StreamableHttpMcpClient>),
+    Stdio(Arc<StdioMcpClient>),
+}
+
+impl McpTransportClient {
+    pub async fn initialize(&self) -> Result<(), String> {
+        match self {
+            Self::Http(c) => c.initialize().await,
+            Self::Stdio(c) => c.initialize().await,
+        }
+    }
+    pub async fn list_tools(&self) -> Result<Vec<serde_json::Value>, String> {
+        match self {
+            Self::Http(c) => c.list_tools().await,
+            Self::Stdio(c) => c.list_tools().await,
+        }
+    }
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Self::Http(c) => c.call_tool(name, arguments).await,
+            Self::Stdio(c) => c.call_tool(name, arguments).await,
+        }
+    }
+}
+
 pub struct StreamableHttpMcpClient {
     endpoint: String,
     headers: HashMap<String, String>,
@@ -457,7 +750,7 @@ impl StreamableHttpMcpClient {
 #[allow(dead_code)] // config は再接続判定用に保持
 struct ConnectedServer {
     config: McpServerConfig,
-    client: Arc<StreamableHttpMcpClient>,
+    client: Arc<McpTransportClient>,
     tools: Vec<ConnectedMcpTool>,
     discovered_at: i64,
 }
@@ -489,14 +782,12 @@ impl McpClientManager {
         config: &McpServerConfig,
     ) -> Result<Vec<ConnectedMcpTool>, String> {
         let transport = config.transport_type.as_deref().unwrap_or("");
-        if transport == "stdio" || transport == "sse" {
-            return Err(format!(
-                "MCP transport \"{transport}\" is not yet supported in the Rust port"
-            ));
+        if transport == "sse" {
+            return Err(
+                "MCP transport \"sse\" is not yet supported in the Rust port (use streamable-http)"
+                    .to_string(),
+            );
         }
-        let Some(url) = config.url.clone() else {
-            return Err("MCP server url is not configured".to_string());
-        };
 
         // キャッシュ確認 (TS parity — TTL 内なら再利用)
         {
@@ -519,10 +810,23 @@ impl McpClientManager {
             }
         }
 
-        let client = Arc::new(StreamableHttpMcpClient::new(
-            url,
-            config.headers.clone().unwrap_or_default(),
-        ));
+        // トランスポート別クライアント構築 (TS parity — stdio/streamable-http)
+        let client: Arc<McpTransportClient> = if transport == "stdio" {
+            let Some(command) = config.command.clone() else {
+                return Err("MCP stdio server command is not configured".to_string());
+            };
+            Arc::new(McpTransportClient::Stdio(Arc::new(StdioMcpClient::new(
+                command,
+                config.args.clone().unwrap_or_default(),
+            ))))
+        } else {
+            let Some(url) = config.url.clone() else {
+                return Err("MCP server url is not configured".to_string());
+            };
+            Arc::new(McpTransportClient::Http(Arc::new(
+                StreamableHttpMcpClient::new(url, config.headers.clone().unwrap_or_default()),
+            )))
+        };
         if let Err(e) = client.initialize().await {
             self.connect_failures
                 .lock()
@@ -739,6 +1043,62 @@ mod tests {
         assert!(out.get("$schema").is_none());
         assert!(out.get("x-custom").is_none());
         assert!(out.get("properties").is_some());
+    }
+
+    #[tokio::test]
+    async fn stdio_client_smoke() {
+        // 疑似 MCP サーバーをテスト固有の一時ディレクトリに生成して実行
+        // (共有 /tmp の固定パスは他ユーザーのコード実行リスクがあるため使わない)
+        let dir = std::env::temp_dir().join(format!("mcp-smoke-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let server_path = dir.join("fake_mcp.py");
+        std::fs::write(
+            &server_path,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if "id" not in req:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "echo", "description": "echo test", "inputSchema": {"type": "object"}}]}}
+    elif method == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "echo-ok"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write fake server");
+        let client = StdioMcpClient::new(
+            "python3".to_string(),
+            vec![server_path.to_string_lossy().to_string()],
+        );
+        client.initialize().await.expect("initialize");
+        let tools = client.list_tools().await.expect("list_tools");
+        assert!(tools
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("echo")));
+        let result = client
+            .call_tool("echo", serde_json::json!({"text": "hi"}))
+            .await
+            .expect("call_tool");
+        let text = result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str());
+        assert_eq!(text, Some("echo-ok"));
     }
 
     #[test]
