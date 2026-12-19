@@ -2393,6 +2393,51 @@ impl Module for AichatModule {
                 .await;
                 return Ok(ContextResult::handled());
             }
+            // チャット終了コマンド (TS contextHook parity) —
+            // セッションを削除し最終 memory 抽出を実行する
+            if is_chat_end_command(&normalized) && msg.is_chat {
+                let ending = {
+                    let guard = self.state.lock().await;
+                    match guard.as_ref() {
+                        Some(st) => {
+                            let history = st.history.clone();
+                            drop(guard);
+                            history.find_chat(&msg.user_id).await
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(ending) = ending {
+                    if ending.owner_user_id.as_deref() == Some(msg.user_id.as_str()) {
+                        let components = {
+                            let guard = self.state.lock().await;
+                            guard.as_ref().and_then(|st| {
+                                st.memory_store
+                                    .clone()
+                                    .map(|ms| (ms, st.affinity_store.clone(), st.llm_guard.clone()))
+                            })
+                        };
+                        if let Some((ms, af, lg)) = components {
+                            spawn_memory_extraction(ctx, &ms, &af, &lg, &ending, "expired");
+                        }
+                        let guard = self.state.lock().await;
+                        if let Some(st) = guard.as_ref() {
+                            st.history.remove(&ending).await;
+                        }
+                        let _ = crate::util::reply_note(
+                            ctx,
+                            msg,
+                            "藍チャットを終了しました。また何かあればお声がけくださいね！"
+                                .to_string(),
+                            None,
+                        )
+                        .await;
+                        return Ok(ContextResult::Handled {
+                            reaction: Some(super::constants::FALLBACK_REACTION.to_string()),
+                        });
+                    }
+                }
+            }
             let memory_components = {
                 let guard = self.state.lock().await;
                 guard.as_ref().and_then(|st| {
