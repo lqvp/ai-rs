@@ -220,3 +220,6 @@ unfollow = "✅ {user}のフォロー解除しました"
 userNotFound = "⚠️ ユーザー {user} が見つかりません"
 apiFailed = "❌ {user}の{action}に失敗しました"
 permissionDenied = "どなたさまですか？"
+
+[keyword]
+learned = "({keyword}..... {reading}..... 覚えました)"
