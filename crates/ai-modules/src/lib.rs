@@ -1,5 +1,6 @@
 //! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
 
+pub mod aichat;
 pub mod birthday;
 pub mod chart;
 pub mod check_custom_emojis;
@@ -16,6 +17,7 @@ pub mod kazutori;
 pub mod keyword;
 pub mod kiatsu;
 pub mod maze;
+pub mod misskey_actions;
 pub mod noting;
 pub mod ping;
 pub mod poll;
@@ -47,7 +49,8 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     // poll, earthquake_warning, kiatsu, weather, time-signal, info, update-checker
     vec![
         core::CoreModule::new(),
-        // aichat/misskey-actions は未移植 — 移植時にここへ挿入する
+        aichat::module::AichatModule::new(),
+        misskey_actions::MisskeyActionsModule::new(),
         reminder::ReminderModule::new(),
         reaction_config::ReactionConfigModule::new(),
         talk::TalkModule::new(),

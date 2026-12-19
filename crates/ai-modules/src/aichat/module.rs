@@ -1,0 +1,1886 @@
+//! aichat モジュール本体 (index.ts の移植)。
+//! メンション/返信/通知ハンドラとタイマー群を Rust の Module trait に配線する。
+
+use super::affinity_store::AffinityStore;
+use super::chat_handler::{apply_post_reply_update, prepare_chat_turn, sanitize_display_text};
+use super::constants::{TIMEOUT_TIME_MS, TYPE_AICHAT};
+use super::emoji_catalog::EmojiCatalog;
+use super::engagement::{
+    is_chat_end_command, is_opt_in_command, is_opt_out_command, normalized_command_text,
+    should_ignore_before_llm,
+};
+use super::guardrails::provenance_gate::AutonomySafetyController;
+use super::history_repository::ChatHistoryRepository;
+use super::playbook::PlaybookLoader;
+use super::presence_signaler::PresenceSignaler;
+use super::providers::openai::gen_text_by_openai_detailed;
+use super::session_lifecycle::{
+    find_context_session, resolve_reply_session, InFlightNotes, MessageRef, ReplySessionResolution,
+    SessionLocks,
+};
+use super::turn_controller::SessionTurnController;
+use super::wander_store::WanderStore;
+use ai_core::{ContextResult, InstallOutcome, MentionResult, Message, Module, ModuleContext};
+use async_trait::async_trait;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+/// config の aichat/llm セクションアクセス用ヘルパー (toml::Value 経由)
+fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::Value> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut current: Option<&toml::Value> = None;
+    for (i, part) in parts.iter().enumerate() {
+        current = match i {
+            0 => match *part {
+                "llm" => config.llm.as_ref(),
+                "aichat" => config.aichat.as_ref(),
+                "bot" => None, // bot は型付きなので別途処理
+                _ => None,
+            },
+            _ => current.and_then(|c| c.get(*part)),
+        };
+        if i == 0 && *part == "bot" {
+            return None;
+        }
+    }
+    current
+}
+
+type ToolExecBox = Box<
+    dyn Fn(
+            &str,
+            &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+        + Send
+        + Sync,
+>;
+
+const MODULE_KEY: &str = "aichat";
+const WANDER_TICK_SECS: u64 = 5 * 60;
+const SESSION_SWEEP_SECS: u64 = 60;
+
+pub struct AichatModule {
+    state: Arc<Mutex<Option<AichatState>>>,
+    turn_controller: Arc<super::turn_controller::SessionTurnController>,
+    coalesce_state: Arc<super::turn_controller::CoalesceState<ai_core::Message>>,
+}
+
+pub struct AichatState {
+    pub history: ChatHistoryRepository,
+    pub affinity_store: Arc<AffinityStore>,
+    pub playbook_loader: PlaybookLoader,
+    pub emoji_catalog: EmojiCatalog,
+    pub wander_store: WanderStore,
+    pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
+    pub safety_controller: AutonomySafetyController,
+    pub turn_controller: SessionTurnController,
+    pub presence_signaler: Arc<PresenceSignaler>,
+    pub session_locks: Arc<SessionLocks>,
+    pub in_flight_notes: InFlightNotes,
+    /// 共有 LLM 予算ガード (TS getLlmUsageGuard singleton parity) —
+    /// 会話と wander で同じインスタンスを使い日次上限の競合超過を防ぐ
+    pub llm_guard: Arc<super::llm_usage_guard::LlmUsageGuard>,
+}
+
+/// wander ティックの実行 (TS WanderRunner.runTick の parity)。
+/// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
+async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<AichatState>>>) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // wander 有効判定 (TS parity)
+    let wander_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !wander_enabled {
+        return;
+    }
+
+    let options = super::wander_scheduler::WanderSchedulerOptions {
+        active_hours_start: cfg_path(&ctx.runtime.config, "aichat.wander.activeHoursStart")
+            .and_then(|v| v.as_integer()),
+        active_hours_end: cfg_path(&ctx.runtime.config, "aichat.wander.activeHoursEnd")
+            .and_then(|v| v.as_integer()),
+        min_gap_minutes: cfg_path(&ctx.runtime.config, "aichat.wander.minGapMinutes")
+            .and_then(|v| v.as_integer()),
+        min_runs_per_hour: cfg_path(&ctx.runtime.config, "aichat.wander.minRunsPerHour")
+            .and_then(|v| v.as_integer()),
+        max_runs_per_hour: cfg_path(&ctx.runtime.config, "aichat.wander.maxRunsPerHour")
+            .and_then(|v| v.as_integer()),
+    };
+
+    let decision = {
+        let guard = state_ref.lock().await;
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let mut rng_state = rand::random::<u64>();
+        state
+            .wander_store
+            .check_and_commit_schedule_tick(now_ms, &options, move || {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng_state >> 11) as f64 / (1u64 << 53) as f64
+            })
+            .await
+    };
+
+    if !decision.run {
+        return;
+    }
+
+    // ガードレール設定 (TS wander.ts parity — kill switch / dry_run / budgets / circuit breaker)
+    let guardrail_config = super::guardrails::provenance_gate::AutonomyGuardrailConfig {
+        dry_run: cfg_path(&ctx.runtime.config, "aichat.guardrails.dryRun")
+            .and_then(|v| v.as_bool()),
+        features: cfg_path(&ctx.runtime.config, "aichat.guardrails.features")
+            .and_then(|v| v.as_table())
+            .map(|t| {
+                t.iter()
+                    .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+                    .collect()
+            }),
+        max_autonomous_actions_per_hour: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.maxAutonomousActionsPerHour",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        max_autonomous_actions_per_day: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.maxAutonomousActionsPerDay",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        max_autonomous_per_user_per_day: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.maxAutonomousPerUserPerDay",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        circuit_breaker_trip_count: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.circuitBreakerTripCount",
+        )
+        .and_then(|v| v.as_integer())
+        .map(|v| v as usize),
+        circuit_breaker_cooldown_minutes: cfg_path(
+            &ctx.runtime.config,
+            "aichat.guardrails.circuitBreakerCooldownMinutes",
+        )
+        .and_then(|v| v.as_integer()),
+    };
+
+    // サーキットブレーカー作動中はスキップ (TS parity)
+    {
+        let guard = state_ref.lock().await;
+        if let Some(state) = guard.as_ref() {
+            if state.safety_controller.is_circuit_open(now_ms) {
+                tracing::info!("TL巡回: サーキットブレーカー作動中のためスキップします");
+                return;
+            }
+        }
+    }
+
+    // タイムライン取得 (TS parity — timeline種別に応じたエンドポイント)
+    let timeline_kind = cfg_path(&ctx.runtime.config, "aichat.wander.timeline")
+        .and_then(|v| v.as_str())
+        .unwrap_or("hybrid")
+        .to_string();
+    let endpoint = match timeline_kind.as_str() {
+        "home" => "notes/timeline",
+        "local" => "notes/local-timeline",
+        "global" => "notes/global-timeline",
+        _ => "notes/hybrid-timeline",
+    };
+    let notes_limit = cfg_path(&ctx.runtime.config, "aichat.wander.notesLimit")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(30);
+
+    let notes: Vec<serde_json::Value> = match ctx
+        .runtime
+        .api
+        .api::<serde_json::Value>(endpoint, &serde_json::json!({ "limit": notes_limit }), true)
+        .await
+    {
+        Ok(serde_json::Value::Array(arr)) => arr,
+        _ => return,
+    };
+
+    // 候補フィルタ (TS parity — bot投稿/restricted/古いノート/自分を除外)
+    let max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.maxNoteAgeMinutes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(60)
+        * 60_000;
+    let self_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
+    let candidates: Vec<&serde_json::Value> = notes
+        .iter()
+        .filter(|note| {
+            let user = note.get("user");
+            let is_bot = user
+                .and_then(|u| u.get("isBot"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let user_id = user
+                .and_then(|u| u.get("id"))
+                .and_then(|i| i.as_str())
+                .unwrap_or("");
+            let visibility = note
+                .get("visibility")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let created_at = note.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
+            let age_ok = chrono::DateTime::parse_from_rfc3339(created_at)
+                .map(|dt| now_ms - dt.timestamp_millis() < max_age_ms)
+                .unwrap_or(false);
+            !is_bot
+                && !user_id.is_empty()
+                && user_id != self_id
+                && (visibility == "public" || visibility == "home")
+                && age_ok
+                && note
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    // 候補の詳細フィルタと準備 (TS executeWander parity)
+    struct PreparedCandidate {
+        note_id: String,
+        #[allow(dead_code)]
+        user_id: String,
+        #[allow(dead_code)]
+        username: String,
+        acct: String,
+        text: String,
+        can_react: bool,
+        can_reply: bool,
+        affinity_score: i64,
+    }
+
+    let heated_re = regex::Regex::new(
+        "(?:死にたい|消えたい|限界だ|ムカつく|許せない|炎上|晒し|ブロックした|通報した|訃報|葬式)",
+    )
+    .unwrap();
+
+    let reaction_max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.reactionMaxAgeMinutes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(180)
+        * 60_000;
+    let reply_max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.replyMaxAgeMinutes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(60)
+        * 60_000;
+    let user_react_cooldown_ms = cfg_path(
+        &ctx.runtime.config,
+        "aichat.wander.userReactionCooldownMinutes",
+    )
+    .and_then(|v| v.as_integer())
+    .unwrap_or(60)
+        * 60_000;
+    let user_reply_cooldown_min = cfg_path(
+        &ctx.runtime.config,
+        "aichat.wander.userReplyCooldownMinutes",
+    )
+    .and_then(|v| v.as_integer())
+    .unwrap_or(360);
+    let min_affinity = cfg_path(&ctx.runtime.config, "aichat.wander.minAffinity")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0);
+
+    let mut prepared: Vec<PreparedCandidate> = Vec::new();
+    {
+        let guard = state_ref.lock().await;
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let wander_state = state.wander_store.load().await;
+        let acted: std::collections::HashSet<&String> =
+            wander_state.acted_note_ids.iter().collect();
+
+        for note in &candidates {
+            let note_id = note
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string();
+            let user = note.get("user").cloned().unwrap_or_default();
+            let user_id = user
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string();
+            let username = user
+                .get("username")
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let host = user
+                .get("host")
+                .and_then(|h| h.as_str())
+                .map(|h| h.to_string());
+            let text = note
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            // TS parity の除外条件
+            if note.get("cw").is_some_and(|c| !c.is_null()) {
+                continue;
+            }
+            if note.get("replyId").is_some_and(|r| !r.is_null())
+                || note.get("renoteId").is_some_and(|r| !r.is_null())
+            {
+                continue;
+            }
+            if text.contains('@') {
+                continue;
+            }
+            if note.get("myReaction").is_some_and(|r| !r.is_null()) {
+                continue;
+            }
+            if acted.contains(&note_id) {
+                continue;
+            }
+            if state.history.find_by_post_id(&note_id).await.is_some()
+                || state
+                    .history
+                    .find_by_original_note_id(&note_id)
+                    .await
+                    .is_some()
+            {
+                continue;
+            }
+            let created_ms = note
+                .get("createdAt")
+                .and_then(|c| c.as_str())
+                .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            let age_ms = (now_ms - created_ms).max(0);
+            if age_ms > reaction_max_age_ms {
+                continue;
+            }
+
+            let acct = super::affinity_store::normalize_acct(&username, &host);
+            let user_ref = super::affinity_store::AffinityUserRef {
+                id: Some(user_id.clone()),
+                username: username.clone(),
+                host: host.clone(),
+                is_bot: false,
+            };
+            let entry = state.affinity_store.get_entry(&user_ref, false, None).await;
+            if entry.opted_out.unwrap_or(false) || entry.score < min_affinity {
+                continue;
+            }
+
+            let last_react = wander_state
+                .user_last_react_at
+                .get(&acct)
+                .copied()
+                .unwrap_or(0);
+            let last_reply = wander_state
+                .user_last_reply_at
+                .get(&acct)
+                .copied()
+                .unwrap_or(0);
+            let no_response_until = wander_state
+                .user_no_response_until
+                .get(&acct)
+                .copied()
+                .unwrap_or(0);
+            if no_response_until > now_ms {
+                continue;
+            }
+            let reply_cooldown_ms = if entry.score >= 30 {
+                user_reply_cooldown_min.min(180) * 60_000
+            } else {
+                user_reply_cooldown_min * 60_000
+            };
+
+            let is_heated = heated_re.is_match(&text);
+            let can_react = now_ms - last_react >= user_react_cooldown_ms;
+            let can_reply = !is_heated
+                && age_ms <= reply_max_age_ms
+                && entry.score >= 0
+                && now_ms - last_reply >= reply_cooldown_ms;
+
+            if !can_react && !can_reply {
+                continue;
+            }
+            prepared.push(PreparedCandidate {
+                note_id,
+                user_id,
+                username,
+                acct,
+                text,
+                can_react,
+                can_reply,
+                affinity_score: entry.score,
+            });
+        }
+    }
+
+    if prepared.is_empty() {
+        return;
+    }
+
+    // 最大候補数で切る (TS parity — pick は affinity 重み付き)
+    prepared.sort_by_key(|c| std::cmp::Reverse(c.affinity_score));
+    prepared.truncate(10);
+
+    // LLM 意思決定 (structured json — TS parity)
+    let candidates_payload: Vec<serde_json::Value> = prepared
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            serde_json::json!({
+                "index": i,
+                "acct": c.acct,
+                "text": c.text.chars().take(300).collect::<String>(),
+                "canReact": c.can_react,
+                "canReply": c.can_reply,
+            })
+        })
+        .collect();
+
+    let wander_template = super::prompt_templates::default_template("wander").unwrap_or("");
+    let playbook_text = {
+        let guard = state_ref.lock().await;
+        guard
+            .as_ref()
+            .map(|st| st.playbook_loader.load())
+            .unwrap_or_default()
+    };
+    let system_prompt = format!(
+        "{}\n\n{}\n\n【固定出力要件】必ずJSON1つだけを返してください。",
+        playbook_text, wander_template
+    );
+    let user_payload = serde_json::json!({
+        "candidates": candidates_payload,
+    });
+
+    // 共有ガード (TS singleton parity — 会話との予算競合を防ぐ)
+    let guard_llm = {
+        let guard = state_ref.lock().await;
+        match guard.as_ref() {
+            Some(st) => st.llm_guard.clone(),
+            None => return,
+        }
+    };
+    let decision_json = super::structured_llm::call_structured_json(
+        ctx,
+        &guard_llm,
+        &super::structured_llm::StructuredCallOptions {
+            system: system_prompt,
+            user: serde_json::to_string(&user_payload).unwrap_or_default(),
+            user_content: None,
+            max_tokens: 800,
+            timeout_ms: Some(30_000),
+            temperature: Some(0.7),
+            json_mode: None,
+        },
+    )
+    .await;
+    let Some(decision_json) = decision_json else {
+        return;
+    };
+    let decision = super::wander::parse_wander_decision(
+        &serde_json::Value::Object(decision_json),
+        prepared.len(),
+    );
+
+    // アクション実行 (TS parity — budget capped)
+    let max_reactions = cfg_path(&ctx.runtime.config, "aichat.wander.maxReactionsPerRun")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(3) as usize;
+    let mut acted_ids: Vec<String> = Vec::new();
+    let mut reacted_accts: Vec<String> = Vec::new();
+    let mut replied_accts: Vec<String> = Vec::new();
+    let mut used_emojis: Vec<String> = Vec::new();
+    let mut recent_items: Vec<super::wander_store::WanderRecentItem> = Vec::new();
+    let now_iso = chrono::Utc::now().to_rfc3339();
+
+    let reactions_feature_enabled = {
+        let guard = state_ref.lock().await;
+        guard
+            .as_ref()
+            .map(|st| {
+                st.safety_controller
+                    .is_feature_enabled("wanderReaction", &guardrail_config)
+            })
+            .unwrap_or(true)
+    };
+
+    for (index, emoji) in decision.reactions.iter().take(max_reactions) {
+        if !reactions_feature_enabled {
+            break;
+        }
+        let Some(candidate) = prepared.get(*index) else {
+            continue;
+        };
+        if !candidate.can_react {
+            continue;
+        }
+        // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
+        let reaction_decision = {
+            let guard = state_ref.lock().await;
+            guard.as_ref().map(|st| {
+                let d = st.safety_controller.check_autonomous_action(
+                    "wanderReaction",
+                    Some(&candidate.user_id),
+                    true,
+                    &guardrail_config,
+                );
+                // ブロック時は違反を記録 — 閾数到達でサーキットブレーカー作動 (TS parity)
+                if matches!(
+                    d,
+                    super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
+                ) {
+                    st.safety_controller
+                        .record_guardrail_trip(&guardrail_config);
+                }
+                d
+            })
+        };
+        let (reaction_allowed, reaction_dry_run) = match &reaction_decision {
+            Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                dry_run,
+            }) => (true, *dry_run),
+            Some(_) => (false, false),
+            None => (true, false),
+        };
+        if !reaction_allowed || reaction_dry_run {
+            continue;
+        }
+        let result = ctx
+            .runtime
+            .api
+            .create_reaction(
+                &candidate.note_id,
+                &ai_misskey::types::Reaction::Unicode(emoji.clone()),
+            )
+            .await;
+        if result.is_ok() {
+            acted_ids.push(candidate.note_id.clone());
+            reacted_accts.push(candidate.acct.clone());
+            used_emojis.push(emoji.clone());
+            recent_items.push(super::wander_store::WanderRecentItem {
+                at: now_iso.clone(),
+                kind: "react".to_string(),
+                target_acct: Some(candidate.acct.clone()),
+                summary: format!("{} へ {}", candidate.acct, emoji),
+            });
+        }
+    }
+
+    let reply_feature_enabled = {
+        let guard = state_ref.lock().await;
+        guard
+            .as_ref()
+            .map(|st| {
+                st.safety_controller
+                    .is_feature_enabled("wanderReply", &guardrail_config)
+            })
+            .unwrap_or(true)
+    };
+
+    if let Some(reply) = &decision.reply {
+        if let Some(candidate) = prepared.get(reply.index) {
+            if candidate.can_reply && reply_feature_enabled {
+                // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
+                let action_decision = {
+                    let guard = state_ref.lock().await;
+                    guard
+                        .as_ref()
+                        .map(|st| {
+                            let d = st.safety_controller.check_autonomous_action(
+                                "wanderReply",
+                                Some(&candidate.user_id),
+                                true,
+                                &guardrail_config,
+                            );
+                            if matches!(
+                                d,
+                                super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(
+                                    _
+                                )
+                            ) {
+                                st.safety_controller
+                                    .record_guardrail_trip(&guardrail_config);
+                            }
+                            d
+                        })
+                        .unwrap_or(
+                            super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                                dry_run: false,
+                            },
+                        )
+                };
+                let (reply_allowed, reply_dry_run) = match &action_decision {
+                    super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                        dry_run,
+                    } => (true, *dry_run),
+                    _ => (false, false),
+                };
+                // visibility 継承 (TS parity — 対象が home なら home、public なら public)
+                let target_visibility = candidates
+                    .iter()
+                    .find(|n| {
+                        n.get("id").and_then(|i| i.as_str()) == Some(candidate.note_id.as_str())
+                    })
+                    .and_then(|n| n.get("visibility"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("public");
+                // 対象の visibility をそのまま継承する (2値化すると followers 等で
+                // 公開範囲が広がってしまう — hardening)
+                let reply_visibility = target_visibility;
+                let append_hashtag = cfg_path(&ctx.runtime.config, "aichat.wander.appendHashtag")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let final_text = if append_hashtag {
+                    format!("{} #aichat", reply.text.trim())
+                } else {
+                    reply.text.trim().to_string()
+                };
+                if reply_allowed && !reply_dry_run {
+                    let result = ctx
+                        .runtime
+                        .api
+                        .create_note(ai_misskey::CreateNote {
+                            text: Some(final_text.clone()),
+                            reply_id: Some(candidate.note_id.clone()),
+                            visibility: Some(reply_visibility.to_string()),
+                            extra: {
+                                // specified への返信は visibleUserIds を引き継ぐ
+                                let mut extra = serde_json::Map::new();
+                                if reply_visibility == "specified" {
+                                    if let Some(ids) = candidates
+                                        .iter()
+                                        .find(|n| {
+                                            n.get("id").and_then(|i| i.as_str())
+                                                == Some(candidate.note_id.as_str())
+                                        })
+                                        .and_then(|n| n.get("visibleUserIds"))
+                                        .and_then(|v| v.as_array())
+                                    {
+                                        extra.insert(
+                                            "visibleUserIds".to_string(),
+                                            serde_json::Value::Array(ids.clone()),
+                                        );
+                                    }
+                                }
+                                extra
+                            },
+                            ..Default::default()
+                        })
+                        .await;
+                    if result.is_ok() {
+                        acted_ids.push(candidate.note_id.clone());
+                        replied_accts.push(candidate.acct.clone());
+                        recent_items.push(super::wander_store::WanderRecentItem {
+                            at: now_iso.clone(),
+                            kind: "reply".to_string(),
+                            target_acct: Some(candidate.acct.clone()),
+                            summary: reply.text.chars().take(80).collect(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 自律投稿 (TS parity — cooldown + probability gate)
+    if let Some(post) = &decision.post {
+        let posts_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enablePosts")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && {
+                let guard = state_ref.lock().await;
+                guard
+                    .as_ref()
+                    .map(|st| {
+                        st.safety_controller
+                            .is_feature_enabled("wanderPost", &guardrail_config)
+                    })
+                    .unwrap_or(true)
+            };
+        if posts_enabled {
+            // 投稿のガードレール判定 (TS parity — dry_run/budget を投稿にも適用)
+            let post_decision = {
+                let guard = state_ref.lock().await;
+                guard.as_ref().map(|st| {
+                    let d = st.safety_controller.check_autonomous_action(
+                        "wanderPost",
+                        None,
+                        true,
+                        &guardrail_config,
+                    );
+                    if matches!(
+                        d,
+                        super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
+                    ) {
+                        st.safety_controller
+                            .record_guardrail_trip(&guardrail_config);
+                    }
+                    d
+                })
+            };
+            let (post_allowed, post_dry_run) = match &post_decision {
+                Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                    dry_run,
+                }) => (true, *dry_run),
+                Some(_) => (false, false),
+                None => (true, false),
+            };
+            if post_allowed && !post_dry_run {
+                let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
+                    choices: p.choices.clone(),
+                    multiple: Some(p.multiple),
+                    expires_at: None,
+                    expired_after: None,
+                });
+                let result = ctx
+                    .runtime
+                    .api
+                    .create_note(ai_misskey::CreateNote {
+                        text: Some(post.text.clone()),
+                        poll,
+                        ..Default::default()
+                    })
+                    .await;
+                if result.is_ok() {
+                    recent_items.push(super::wander_store::WanderRecentItem {
+                        at: now_iso.clone(),
+                        kind: "post".to_string(),
+                        target_acct: None,
+                        summary: post.text.chars().take(80).collect(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 状態記録 (TS recordActions parity)
+    {
+        let guard = state_ref.lock().await;
+        if let Some(state) = guard.as_ref() {
+            state
+                .wander_store
+                .record_actions(&super::wander_store::RecordActionsParams {
+                    now_ms,
+                    last_post_at: decision.post.as_ref().map(|_| now_iso.clone()),
+                    recent_items,
+                    acted_note_ids: acted_ids,
+                    replied_accts,
+                    reacted_accts,
+                    used_emojis,
+                })
+                .await;
+        }
+    }
+}
+
+/// master 判定の共通ヘルパー (TS isMasterUser parity — ユーザー名またはユーザーID)
+fn check_is_master(ctx: &ModuleContext, msg: &Message) -> bool {
+    // follow.rs::is_master と同じ canonical ロジック —
+    // masterUserId が設定されていれば ID のみで判定し、なければユーザー名で判定する
+    if msg.host.is_some() {
+        return false;
+    }
+    if let Some(id) = ctx
+        .runtime
+        .config
+        .bot
+        .master_user_id
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return msg.user_id == id;
+    }
+    match &ctx.runtime.config.bot.master {
+        Some(master) => msg.username == *master,
+        None => false,
+    }
+}
+
+impl AichatModule {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(None)),
+            turn_controller: Arc::new(super::turn_controller::SessionTurnController::new()),
+            coalesce_state: Arc::new(super::turn_controller::CoalesceState::default()),
+        })
+    }
+
+    /// state への参照をクローンで取得 (各ハンドラから利用)
+    async fn with_state<R>(&self, f: impl FnOnce(&AichatState) -> R) -> Option<R> {
+        let guard = self.state.lock().await;
+        guard.as_ref().map(f)
+    }
+}
+
+#[async_trait]
+impl Module for AichatModule {
+    fn name(&self) -> &'static str {
+        MODULE_KEY
+    }
+
+    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
+        // 有効判定 (TS parity — enabled=false または API 設定なしで無効)
+        let enabled = cfg_path(&ctx.runtime.config, "aichat.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !enabled {
+            tracing::info!("aichat機能が無効になっています");
+            return Ok(InstallOutcome::Disabled);
+        }
+
+        let api_key = cfg_path(&ctx.runtime.config, "llm.openai.apiKey")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let base_url = cfg_path(&ctx.runtime.config, "llm.openai.baseUrl")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if api_key.is_none() && base_url.is_none() {
+            tracing::info!("OpenAI互換APIが設定されていないためaichat機能を無効化します");
+            return Ok(InstallOutcome::Disabled);
+        }
+
+        let memory_dir = ctx.runtime.config.bot.memory_dir.clone();
+
+        let ai_name = ctx
+            .runtime
+            .config
+            .bot
+            .names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "藍".to_string());
+        let master_name = ctx
+            .runtime
+            .config
+            .bot
+            .master
+            .clone()
+            .unwrap_or_else(|| "admin".to_string());
+
+        let playbook_path = cfg_path(&ctx.runtime.config, "aichat.playbookPath")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&memory_dir).join("PLAYBOOK.md"));
+
+        let ignore_threshold = cfg_path(&ctx.runtime.config, "aichat.affinity.ignoreThreshold")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(-30);
+        let decay_idle_days = cfg_path(&ctx.runtime.config, "aichat.affinity.decayIdleDays")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(7);
+        let decay_interval_days =
+            cfg_path(&ctx.runtime.config, "aichat.affinity.decayIntervalDays")
+                .and_then(|v| v.as_integer())
+                .unwrap_or(3);
+
+        let cache_ttl_hours = cfg_path(&ctx.runtime.config, "aichat.emojis.cacheTtlHours")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(6);
+        let nsfw_categories: Vec<String> =
+            cfg_path(&ctx.runtime.config, "aichat.emojis.nsfwCategories")
+                .and_then(|v| v.as_array().cloned())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        let state = AichatState {
+            history: ChatHistoryRepository::new(
+                PathBuf::from(&memory_dir).join("aichat-hist.json"),
+            ),
+            affinity_store: Arc::new(AffinityStore::with_options(
+                PathBuf::from(&memory_dir).join("aichat-affinity.json"),
+                ignore_threshold,
+                decay_idle_days,
+                decay_interval_days,
+            )),
+            playbook_loader: PlaybookLoader::new(playbook_path, Some(ai_name), Some(master_name)),
+            emoji_catalog: EmojiCatalog::new(
+                PathBuf::from(&memory_dir).join("aichat-emojis-cache.json"),
+                cache_ttl_hours,
+                nsfw_categories,
+            ),
+            wander_store: WanderStore::new(PathBuf::from(&memory_dir).join("aichat-wander.json")),
+            memory_store: {
+                let memory_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if memory_enabled {
+                    Some(super::memory::memory_store::AichatMemoryStore::new(
+                        PathBuf::from(&memory_dir).join("aichat-memory.json"),
+                    ))
+                } else {
+                    None
+                }
+            },
+            safety_controller: AutonomySafetyController::new(),
+            turn_controller: SessionTurnController::new(),
+            presence_signaler: Arc::new(PresenceSignaler::new()),
+            session_locks: Arc::new(SessionLocks::new()),
+            llm_guard: Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
+                PathBuf::from(&memory_dir).join("aichat-llm-usage.json"),
+                cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(1000),
+                cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(5),
+                cfg_path(&ctx.runtime.config, "aichat.llmGuard.errorBackoffMinutes")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(30),
+                true,
+            )),
+            in_flight_notes: InFlightNotes::new(),
+        };
+        *self.state.lock().await = Some(state);
+
+        // 定期タスク — wander ティックとセッションスイープ (TS parity)
+        ctx.every(Duration::from_secs(WANDER_TICK_SECS), {
+            let state_ref = self.state.clone();
+            move |ctx2| {
+                let state_ref = state_ref.clone();
+                async move {
+                    let has_state = state_ref.lock().await.is_some();
+                    if !has_state {
+                        return;
+                    }
+                    run_wander_tick(&ctx2, &state_ref).await;
+                }
+            }
+        });
+
+        ctx.every(Duration::from_secs(SESSION_SWEEP_SECS), {
+            let state_ref = self.state.clone();
+            move |_ctx| {
+                let state_ref = state_ref.clone();
+                async move {
+                    let guard = state_ref.lock().await;
+                    if let Some(state) = guard.as_ref() {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        // 期限切れセッションの削除 (TS sweepExpiredSessions parity)
+                        for expired in state.history.find_expired(now_ms).await {
+                            state.history.remove(&expired).await;
+                        }
+                        // 使用済みロックの掃除 (強参照がテーブルのみのものを除去)
+                        state.session_locks.cleanup().await;
+                    }
+                }
+            }
+        });
+
+        tracing::info!("aichatモジュールをインストールしました");
+        Ok(InstallOutcome::Active)
+    }
+
+    async fn on_mention(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+    ) -> anyhow::Result<MentionResult> {
+        if self.with_state(|_| ()).await.is_none() {
+            return Ok(MentionResult::Pass);
+        }
+
+        let text = msg.text.clone().unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(MentionResult::Pass);
+        }
+
+        // 起動ゲート (TS mentionHook parity) —
+        // ボット名キーワードを含むか、裸の先頭メンションの場合のみ aichat が応答する。
+        // それ以外のメンションは後続モジュール (ping/dice等) のコマンドとして素通しする
+        let bot_names: Vec<String> = ctx.runtime.config.bot.names.clone();
+        let keywords: Vec<String> = std::iter::once(MODULE_KEY.to_string())
+            .chain(bot_names.iter().cloned())
+            .collect();
+        let server_host = ctx
+            .runtime
+            .config
+            .server
+            .host
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let is_bare_leading = ai_core::mentions::has_leading_mention_of(
+            &text,
+            ctx.runtime.bot_username.as_deref().unwrap_or_default(),
+            &server_host,
+        ) && text.split_whitespace().all(|tok| tok.starts_with('@'));
+        let command_text = text.to_lowercase();
+        let includes_keyword = keywords
+            .iter()
+            .filter(|k| !k.is_empty())
+            .any(|k| command_text.contains(&k.to_lowercase()));
+        if !is_bare_leading && !includes_keyword {
+            return Ok(MentionResult::Pass);
+        }
+
+        // エンゲージメントコマンド — aichat終了/オプトアウト等 (TS parity)
+        let normalized = normalized_command_text(&text);
+        if is_opt_out_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "分かりました。今後はメンションされても反応しないようにしますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(MentionResult::handled());
+        }
+        if is_opt_in_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "分かりました。これからはまた反応しますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(MentionResult::handled());
+        }
+        if is_chat_end_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "はい、ここで会話を終わりにしますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(MentionResult::handled());
+        }
+
+        // 無視判定 (TS shouldIgnoreBeforeLlm parity)
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                if should_ignore_before_llm(
+                    &user_ref,
+                    &msg.user_id,
+                    check_is_master(ctx, msg),
+                    &state.affinity_store,
+                    None,
+                    &[],
+                    true,
+                )
+                .await
+                {
+                    return Ok(MentionResult::Pass);
+                }
+            }
+        }
+
+        // LLM パイプライン (TS index.ts mention hook の parity)
+        self.handle_chat_message(ctx, msg).await
+    }
+
+    /// fallback mention (TS fallbackMentionHook parity) —
+    /// respondToAllMentions/orchestrator 有効時は全メンションで会話を開始する
+    async fn on_fallback_mention(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+    ) -> anyhow::Result<MentionResult> {
+        if self.with_state(|_| ()).await.is_none() {
+            return Ok(MentionResult::Pass);
+        }
+        let orchestrator_enabled = cfg_path(&ctx.runtime.config, "aichat.orchestrator.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let respond_all = cfg_path(&ctx.runtime.config, "aichat.respondToAllMentions")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !respond_all && !orchestrator_enabled {
+            return Ok(MentionResult::Pass);
+        }
+        let text = msg.text.clone().unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(MentionResult::Pass);
+        }
+
+        // 無視判定 (TS parity — startNewConversation 内の shouldIgnoreBeforeLlm 相当。
+        // オプトアウト/無視対象ユーザーには fallback でも返信しない)
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                if should_ignore_before_llm(
+                    &user_ref,
+                    &msg.user_id,
+                    check_is_master(ctx, msg),
+                    &state.affinity_store,
+                    None,
+                    &[],
+                    true,
+                )
+                .await
+                {
+                    return Ok(MentionResult::handled());
+                }
+            }
+        }
+        self.handle_chat_message(ctx, msg).await
+    }
+
+    /// 返信継続 (TS reply subscription parity)。
+    /// ボットの返信へのリプライは同じセッションで会話を継続する
+    async fn on_context_reply(
+        &self,
+        ctx: &ModuleContext,
+        _key: Option<&str>,
+        msg: &Message,
+        _data: Option<&serde_json::Value>,
+    ) -> anyhow::Result<ContextResult> {
+        if self.with_state(|_| ()).await.is_none() {
+            return Ok(ContextResult::Pass);
+        }
+        let text = msg.text.clone().unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(ContextResult::Pass);
+        }
+
+        // エンゲージメントコマンド (TS parity — 継続中も終了/オプトアウトは効く)
+        let normalized = normalized_command_text(&text);
+        if is_opt_out_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "分かりました。今後はメンションされても反応しないようにしますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(ContextResult::handled());
+        }
+        if is_chat_end_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "はい、ここで会話を終わりにしますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(ContextResult::handled());
+        }
+
+        // 無視判定
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                if should_ignore_before_llm(
+                    &user_ref,
+                    &msg.user_id,
+                    check_is_master(ctx, msg),
+                    &state.affinity_store,
+                    None,
+                    &[],
+                    true,
+                )
+                .await
+                {
+                    return Ok(ContextResult::handled());
+                }
+            }
+        }
+
+        // mention と同じパイプラインで処理 (セッションは replyId から解決される)
+        match self.handle_chat_message(ctx, msg).await? {
+            MentionResult::Handled { .. } => Ok(ContextResult::handled()),
+            _ => Ok(ContextResult::Pass),
+        }
+    }
+}
+
+impl AichatModule {
+    /// チャットメッセージの完全処理パイプライン。
+    /// セッション解決 → 生成 → 返信投稿 → 履歴更新 (TS parity)
+    async fn handle_chat_message(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+    ) -> anyhow::Result<MentionResult> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // 連投 coalesce (TS index.ts parity — 設定で有効時のみ)
+        let coalesce_window_check = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0);
+        let coalesce_enabled = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+            && coalesce_window_check > 0;
+        let mut msg_owned = msg.clone();
+        if coalesce_enabled {
+            let coalesce_cfg = super::turn_controller::CoalesceConfig {
+                // TS parity — デフォルトは 0 (無効)。config.aichat.conversation.coalesceWindowMs 相当
+                coalesce_window_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(0) as u64,
+                coalesce_max_wait_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.maxWaitMs")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(8000) as u64,
+                max_abort_retries: cfg_path(
+                    &ctx.runtime.config,
+                    "aichat.turnCoalesce.maxAbortRetries",
+                )
+                .and_then(|v| v.as_integer())
+                .unwrap_or(3) as u32,
+            };
+            // 可視性/宛先が異なるメッセージは合流しない (SEC hardening —
+            // 宛先の異なるノートが混ざると内容が受信者外へ漏れる)
+            let audience_key = {
+                // 宛先はソートして正規化 — 順序差だけで別バッチにならないように
+                let mut ids = msg.visible_user_ids.clone();
+                ids.sort();
+                format!(
+                    "{}:{}",
+                    msg.visibility.as_deref().unwrap_or("dm"),
+                    ids.join(",")
+                )
+            };
+            let session_key = format!(
+                "{}|{}",
+                msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone()),
+                audience_key
+            );
+            let batch = self
+                .turn_controller
+                .collect_or_coalesce(
+                    &session_key,
+                    msg_owned.clone(),
+                    &coalesce_cfg,
+                    &self.coalesce_state,
+                )
+                .await;
+            let Some(batch) = batch else {
+                // supersede された — より新しいメッセージが処理を引き継ぐ (TS parity)
+                return Ok(MentionResult::handled());
+            };
+            if batch.was_coalesced {
+                msg_owned.text = Some(batch.merged_text);
+                // 合流メッセージ全体で最も制限の厳しい可視性を適用する。
+                // (TS を超える hardening — 宛先限定の内容が公開返信へ漏れるのを防ぐ。
+                //  TS は latestMessage の可視性のみ見るため同様の隙間があるが、
+                //  プライバシー影響が大きいためこちらで防衛する)
+                let mut restrictive: Option<String> = None;
+                for m in &batch.messages {
+                    // visibility を持たないメッセージ (チャット/DM) は fold から除外する。
+                    // None を specified 扱いすると DM 会話の返信が宛先なし specified 化して壊れる
+                    let Some(v) = m.visibility.clone() else {
+                        continue;
+                    };
+                    restrictive = Some(super::chat_handler::merge_restrictive_visibility(
+                        restrictive.as_deref(),
+                        Some(v.as_str()),
+                    ));
+                }
+                if let Some(r) = restrictive {
+                    msg_owned.visibility = Some(r.clone());
+                    // specified へ落ちる場合は受信者リストを合流全体から union する
+                    // (先のノートの宛先が外れるとスレッドが壊れる)
+                    if r == "specified" {
+                        let mut ids: Vec<String> = Vec::new();
+                        for m in &batch.messages {
+                            for id in &m.visible_user_ids {
+                                if !ids.contains(id) {
+                                    ids.push(id.clone());
+                                }
+                            }
+                        }
+                        msg_owned.visible_user_ids = ids;
+                    }
+                }
+                // 引用の保存 (hardening — 最新メッセージに引用がなくても
+                // 合流内のいずれかにあれば生成へ引き継ぐ)
+                if msg_owned.quote_id.is_none() {
+                    if let Some(q) = batch.messages.iter().find_map(|m| m.quote_id.clone()) {
+                        msg_owned.quote_id = Some(q);
+                    }
+                }
+            }
+        }
+        let msg = &msg_owned;
+
+        // 重複到着ガード
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                if !state.in_flight_notes.try_acquire(&msg.id).await {
+                    return Ok(MentionResult::handled());
+                }
+            }
+        }
+        let result = self.process_chat_turn(ctx, msg, now_ms).await;
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                state.in_flight_notes.release(&msg.id).await;
+            }
+        }
+        result
+    }
+
+    async fn process_chat_turn(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        now_ms: i64,
+    ) -> anyhow::Result<MentionResult> {
+        // セッションロック (TS parity — 同一セッションの並行ターンを直列化し、
+        // history の read-modify-write 競合を防ぐ)
+        let session_lock = {
+            let guard = self.state.lock().await;
+            guard.as_ref().map(|st| {
+                // lock key は reply 継続なら reply_id、それ以外は user_id
+                let key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
+                let locks = st.session_locks.clone();
+                (locks, key)
+            })
+        };
+        let lock_arc = if let Some((locks, key)) = session_lock {
+            Some(locks.get_lock(&key).await)
+        } else {
+            None
+        };
+        let _turn_guard = match &lock_arc {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+
+        let guard = self.state.lock().await;
+        let Some(_state_ref) = guard.as_ref() else {
+            return Ok(MentionResult::Pass);
+        };
+        let history_repo = guard.as_ref().unwrap().history.clone();
+        let playbook_text = guard.as_ref().unwrap().playbook_loader.load();
+        drop(guard);
+
+        // セッション検索 (TS findContextSession parity)
+        let exist = find_context_session(
+            &history_repo,
+            None,
+            msg.is_chat,
+            &msg.user_id,
+            msg.reply_id.as_deref(),
+        )
+        .await;
+
+        let mut exist = match exist {
+            Some(e) => {
+                // 分岐解決 (TS resolveReplySession parity)
+                let msg_ref = MessageRef {
+                    user_id: msg.user_id.clone(),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_chat: msg.is_chat,
+                    reply_id: msg.reply_id.clone(),
+                };
+                match resolve_reply_session(&e, &msg_ref, false) {
+                    ReplySessionResolution::Ok { session, .. } => session,
+                    ReplySessionResolution::SnapshotMissing { .. } => e,
+                }
+            }
+            None => {
+                // 新規セッション (TS parity)
+                super::history_repository::AiChatHist {
+                    post_id: msg.id.clone(),
+                    latest_post_id: None,
+                    session_id: Some(uuid::Uuid::new_v4().to_string()),
+                    created_at: now_ms,
+                    updated_at: Some(now_ms),
+                    expires_at: Some(now_ms + TIMEOUT_TIME_MS),
+                    r#type: TYPE_AICHAT.to_string(),
+                    from_mention: true,
+                    is_fallback_mention: Some(false),
+                    is_chat: Some(msg.is_chat),
+                    chat_user_id: if msg.is_chat {
+                        Some(msg.user_id.clone())
+                    } else {
+                        None
+                    },
+                    original_note_id: Some(msg.id.clone()),
+                    post_ids: Some(vec![msg.id.clone()]),
+                    api: None,
+                    history: Some(Vec::new()),
+                    history_entry_count: Some(0),
+                    history_snapshots: None,
+                    youtube_urls: None,
+                    grounding: Some(false),
+                    timeline_context: None,
+                    visibility: None,
+                    owner_user_id: Some(msg.user_id.clone()),
+                    owner_acct: Some(msg.acct()),
+                    owner_responded: Some(false),
+                    follow_up_used: Some(false),
+                    friend_name: None,
+                }
+            }
+        };
+
+        // LLM 設定の解決
+        let llm_cfg = cfg_path(&ctx.runtime.config, "llm.openai.baseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://api.openai.com")
+            .to_string();
+        let api_key = cfg_path(&ctx.runtime.config, "llm.openai.apiKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if llm_cfg.starts_with("https://api.openai.com") && api_key.is_empty() {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "ごめんなさい、設定が足りなくてお返事できないみたいです…".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(MentionResult::handled());
+        }
+
+        // ターン準備 (TS ChatHandler parity)
+        let web_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.chat.webSearch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_downgrade_turns = cfg_path(
+            &ctx.runtime.config,
+            "aichat.conversation.autoDowngradeVisibilityAfterTurns",
+        )
+        .and_then(|v| v.as_integer())
+        .unwrap_or(3);
+        let enable_horizon_guidance = cfg_path(
+            &ctx.runtime.config,
+            "aichat.conversation.enableHorizonGuidance",
+        )
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+        let is_master = check_is_master(ctx, msg);
+        let is_direct_mention = exist.from_mention && exist.is_fallback_mention != Some(true);
+
+        // affinity/memory コンテキストの構築 (TS ChatHandler parity)
+        let raw_text = msg.text.clone().unwrap_or_default();
+        let query_hint: String = raw_text.chars().take(200).collect();
+        let (affinity_context, memory_context) = {
+            let guard = self.state.lock().await;
+            let mut affinity_text = String::new();
+            let mut memory_text = String::new();
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                let entry = state
+                    .affinity_store
+                    .get_entry(&user_ref, is_master, None)
+                    .await;
+                let ignore_threshold =
+                    cfg_path(&ctx.runtime.config, "aichat.affinity.ignoreThreshold")
+                        .and_then(|v| v.as_integer())
+                        .unwrap_or(-30);
+                affinity_text = super::affinity_store::format_affinity_prompt_context(
+                    &entry,
+                    is_master,
+                    ignore_threshold,
+                );
+                if let Some(store) = &state.memory_store {
+                    memory_text = super::memory::memory_context::build_memory_prompt_context(
+                        store,
+                        &super::memory::memory_context::BuildMemoryContextOptions {
+                            user_id: msg.user_id.clone(),
+                            query_text: query_hint.clone(),
+                            max_user_entries: cfg_path(
+                                &ctx.runtime.config,
+                                "aichat.memory.maxInjectedUserEntries",
+                            )
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(4) as usize,
+                            max_observations: cfg_path(
+                                &ctx.runtime.config,
+                                "aichat.memory.maxInjectedObservations",
+                            )
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(2) as usize,
+                            include_private: msg.is_chat,
+                            now: now_ms,
+                        },
+                    )
+                    .await;
+                }
+            }
+            (affinity_text, memory_text)
+        };
+
+        let prep = prepare_chat_turn(
+            &mut exist,
+            None,
+            msg.text.as_deref().unwrap_or(""),
+            MODULE_KEY,
+            msg.is_chat,
+            &msg.user_id,
+            msg.visibility.as_deref(),
+            is_direct_mention,
+            now_ms,
+            auto_downgrade_turns,
+            enable_horizon_guidance,
+            None,
+            &playbook_text,
+            &affinity_context,
+            &memory_context,
+            &llm_cfg,
+            &api_key,
+            "",
+            web_tools_enabled,
+            Some(&msg.username),
+        );
+
+        // LLM 生成 (providers/openai 経由)
+        let integrations =
+            super::tools::IntegrationConfig::from_toml(ctx.runtime.config.llm.as_ref());
+        let _memory_dir2 = ctx.runtime.config.bot.memory_dir.clone();
+        // 共有ガード (TS singleton parity)
+        let guard = {
+            let g = self.state.lock().await;
+            match g.as_ref() {
+                Some(st) => st.llm_guard.clone(),
+                None => return Ok(MentionResult::Pass),
+            }
+        };
+        // misskey/memory ツールの有効判定 (TS index.ts parity)
+        let misskey_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.tools.misskey.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        // 第三者コンテキスト判定 (TS hasThirdPartyContext parity) —
+        // 引用/返信チェーン/履歴に他人の発言が混ざる場合は攻撃面になるため
+        // memory ツールとリアクションツールを無効化する
+        let memory_ref_re =
+            regex::Regex::new("(?i)(?:memory|メモリ|記憶|覚えて|覚えている|覚えてる|思い出して)")
+                .unwrap();
+        let history_items: &[super::types::ChatHistoryItem] =
+            prep.ai_chat.history.as_deref().unwrap_or(&[]);
+        let has_explicit_memory_reference = memory_ref_re.is_match(&prep.ai_chat.question)
+            || history_items.iter().rev().take(8).any(|item| {
+                if item.role != "user" || item.context_only == Some(true) {
+                    return false;
+                }
+                let is_direct_turn = item.speaker_user_id.as_deref() == Some(msg.user_id.as_str())
+                    || (item.speaker_user_id.is_none() && msg.is_chat);
+                is_direct_turn && memory_ref_re.is_match(&item.content)
+            });
+        let has_third_party_context = msg.quote_id.is_some()
+            || history_items.iter().any(|item| {
+                item.role == "user"
+                    && item.context_only == Some(true)
+                    && item
+                        .speaker_user_id
+                        .as_deref()
+                        .is_some_and(|id| id != msg.user_id)
+            });
+
+        let memory_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.readEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+            && has_explicit_memory_reference
+            && !has_third_party_context;
+
+        let provider_ctx = super::providers::openai::OpenaiProviderContext {
+            integrations: &integrations,
+            guard: guard.clone(),
+            is_master,
+            is_verified_master_user_id: is_master,
+            user_id: Some(msg.user_id.clone()),
+            is_chat: msg.is_chat,
+            note_id: Some(msg.id.clone()),
+            reply_id: msg.reply_id.clone(),
+            quote_id: msg.quote_id.clone(),
+            allow_web_tools: web_tools_enabled,
+            max_rounds: None,
+            integrations_allow_misskey_tools: misskey_tools_enabled,
+            // TS parity — リアクションは master の直接依頼かつ
+            // 第三者コンテキストがない場合のみ許可 (注入経由のbot操作防止)
+            misskey_allow_reaction: cfg_path(
+                &ctx.runtime.config,
+                "aichat.tools.misskey.allowReaction",
+            )
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+                && is_master
+                && !has_third_party_context,
+            include_memory_tools: memory_tools_enabled,
+            mcp_runtime: None,
+            extra_system_sections: Vec::new(),
+            misskey_api: None,
+        };
+
+        let files: Vec<super::types::Base64File> = Vec::new();
+
+        // misskey ツール executor — api クライアントを包む (TS parity)。
+        // 入力を即座にクローンするため future は 'static
+        let api_for_exec = ctx.runtime.api.clone();
+        let allow_reaction_exec = provider_ctx.misskey_allow_reaction;
+        let misskey_exec = move |name: &str, arguments: &str| {
+            let api = api_for_exec.clone();
+            let name = name.to_string();
+            let arguments = arguments.to_string();
+            let fut = async move {
+                super::misskey_tools::execute_misskey_tool_call(
+                    &name,
+                    &arguments,
+                    allow_reaction_exec,
+                    move |endpoint: String, params: serde_json::Value| {
+                        let api = api.clone();
+                        async move {
+                            api.api::<serde_json::Value>(&endpoint, &params, false)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await
+            };
+            Box::pin(fut)
+                as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+        };
+
+        // memory ツール executor (TS index.ts parity — affinity/memory 両方のopt-outを確認)
+        let memory_exec_opt: Option<(
+            super::memory::memory_store::AichatMemoryStore,
+            Arc<super::affinity_store::AffinityStore>,
+        )> = {
+            let guard = self.state.lock().await;
+            guard.as_ref().and_then(|state| {
+                state
+                    .memory_store
+                    .clone()
+                    .map(|ms| (ms, state.affinity_store.clone()))
+            })
+        };
+        // private memory 漏えい検査の共有シンク (TS onPrivateMemoriesRead parity)
+        let private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let memory_exec = memory_exec_opt
+            .as_ref()
+            .map(|(store, affinity)| -> ToolExecBox {
+                let store = store.clone();
+                let affinity = affinity.clone();
+                let sink = private_memory_sink.clone();
+                let closure_inner = move |name: &str, arguments: &str| {
+                    let store = store.clone();
+                    let affinity = affinity.clone();
+                    let sink = sink.clone();
+                    let name = name.to_string();
+                    let arguments = arguments.to_string();
+                    let fut = async move {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        // OpenaiToolCall を再構築して executor に渡す
+                        let call = super::types::OpenaiToolCall {
+                            id: format!("memory-{now}"),
+                            r#type: "function".to_string(),
+                            function: super::types::OpenaiToolCallFunction {
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                            },
+                        };
+                        // user参照解決 — 引数JSONから user を読み取り affinity で解決
+                        let user_ref_str = serde_json::from_str::<serde_json::Value>(&arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("user")
+                                    .and_then(|u| u.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .unwrap_or_default();
+                        let affinity2 = affinity.clone();
+                        let resolve_fut = async move {
+                            affinity2.resolve_user_reference(&user_ref_str).await.map(
+                                |(user_id, acct)| {
+                                    super::memory::memory_tools::MemoryToolUserResolution {
+                                        user_id,
+                                        acct: Some(acct),
+                                    }
+                                },
+                            )
+                        };
+                        let store2 = store.clone();
+                        let user_id_for_optout =
+                            serde_json::from_str::<serde_json::Value>(&arguments)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("user")
+                                        .and_then(|u| u.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_default();
+                        let affinity3 = affinity.clone();
+                        let optout_fut = async move {
+                            // userId 解決が必要 — 解決できなければ opted-out 扱いしない
+                            if let Some((uid, _)) =
+                                affinity3.resolve_user_reference(&user_id_for_optout).await
+                            {
+                                store2.is_memory_opted_out(&uid).await
+                                    || affinity3.is_user_opted_out(&uid).await
+                            } else {
+                                false
+                            }
+                        };
+                        super::memory::memory_tools::execute_memory_tool_call(
+                            &call,
+                            &store,
+                            resolve_fut,
+                            optout_fut,
+                            move |private_contents: Vec<String>| {
+                                // 同期コールバック — try_lock で即時記録する
+                                // (読み手は生成完了後のみロックするため実質競合しない。
+                                //  spawn だと漏えい検査との間にレースが生じる)
+                                if let Ok(mut guard) = sink.try_lock() {
+                                    guard.extend(private_contents);
+                                }
+                            },
+                            now,
+                        )
+                        .await
+                    };
+                    Box::pin(fut)
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = String> + Send + 'static>,
+                        >
+                };
+                Box::new(closure_inner)
+            });
+
+        let result = gen_text_by_openai_detailed(
+            ctx,
+            &prep.ai_chat,
+            &files,
+            &provider_ctx,
+            if memory_tools_enabled {
+                memory_exec.as_deref()
+            } else {
+                None
+            },
+            if misskey_tools_enabled {
+                Some(&misskey_exec)
+            } else {
+                None
+            },
+            &private_memory_sink,
+        )
+        .await;
+
+        if result.error {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "ごめんなさい、少し調子が悪いみたいです…また後で話しかけてください。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(MentionResult::handled());
+        }
+
+        let display_text = sanitize_display_text(&result.text, Some(&msg.username));
+
+        // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
+        if display_text.contains("[[IGNORE]]") {
+            return Ok(MentionResult::handled());
+        }
+        if display_text.contains("[[REACT_ONLY]]") {
+            return Ok(MentionResult::handled_with_reaction("❤️"));
+        }
+
+        // 返信投稿
+        let posted = crate::util::reply_note(ctx, msg, display_text.clone(), None).await;
+        if posted.is_err() {
+            return Ok(MentionResult::handled());
+        }
+
+        // セッション更新 (TS applyPostReplyUpdate parity)
+        let reply_id = posted
+            .ok()
+            .map(|n| n.id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let update = apply_post_reply_update(
+            &exist,
+            &prep.model_question,
+            &display_text,
+            &reply_id,
+            &msg.user_id,
+            msg.is_chat,
+            prep.is_empty_mention_invocation,
+            None,
+            now_ms,
+            &llm_cfg,
+        );
+        // 返信継続の subscribe (TS subscribeReply parity)
+        {
+            let now = chrono::Utc::now().timestamp_millis();
+            let doc = ai_store::models::ContextDoc {
+                module: MODULE_KEY.to_string(),
+                key: update.session.session_id.clone(),
+                is_chat: msg.is_chat,
+                target_id: reply_id.clone(),
+                data: Some(serde_json::json!({
+                    "sessionId": update.session.session_id.clone(),
+                })),
+                created_at: now,
+                expires_at: Some(now + TIMEOUT_TIME_MS),
+            };
+            if let Err(e) = ctx.runtime.store.save_context(&doc).await {
+                tracing::warn!(error = %e, "failed to save aichat context");
+            }
+        }
+
+        if history_repo
+            .find_by_session_id(update.session.session_id.as_deref().unwrap_or(""))
+            .await
+            .is_some()
+        {
+            history_repo.update(&update.session).await;
+        } else {
+            history_repo.insert(update.session.clone()).await;
+        }
+
+        Ok(MentionResult::handled())
+    }
+}
