@@ -15,22 +15,24 @@ serde_json.workspace = true
 async-trait.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
-tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
 regex = "1"
+toml.workspace = true
 emojis = "0.9"
 unicode-segmentation = "1"
-unicode-normalization = "0.1"
-url = "2"
-toml.workspace = true
-uuid = { version = "1", features = ["v4"] }
 rand.workspace = true
 reqwest.workspace = true
 sysinfo = "0.33"
 lindera = { version = "7", features = ["embed-ipadic"] }
+xmltree = "0.10"
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["rt"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio-util = { version = "0.7", features = ["rt"] }
 tokio = { workspace = true, features = ["full"] }
