@@ -8,6 +8,7 @@ pub mod engagement;
 pub mod history_repository;
 pub mod json_file_store;
 pub mod llm_usage_guard;
+pub mod mcp_tools;
 pub mod memory;
 pub mod misskey_tools;
 pub mod openai_settings;
