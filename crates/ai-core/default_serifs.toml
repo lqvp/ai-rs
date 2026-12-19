@@ -157,3 +157,57 @@ doneWithName = [
   "{name}、さすがですっ！",
   "{name}、えらすぎます...！",
 ]
+
+[coreTalk]
+helloWithName = "こんにちは、{name}♪"
+hello = "こんにちは♪"
+helloNightWithName = "こんばんは、{name}♪"
+helloNight = "こんばんは♪"
+goodMorningWithName = "おはようございます、{name}！{tension}"
+goodMorning = "おはようございます！{tension}"
+goodNightWithName = "おやすみなさい、{name}！"
+goodNight = "おやすみなさい！"
+omedetoWithName = "ありがとうございます、{name}♪"
+omedeto = "ありがとうございます♪"
+eraitGeneral = ["今日もえらいです！", "今日もえらいですよ～♪"]
+eraitGeneralWithName = ["{name}、今日もえらいです！", "{name}、今日もえらいですよ～♪"]
+eraitSpecify = ["{thing}てえらいです！", "{thing}てえらいですよ～♪"]
+eraitSpecifyWithName = ["{name}、{thing}てえらいです！", "{name}、{thing}てえらいですよ～♪"]
+okaeriLove = ["おかえりなさい♪", "おかえりなさいませっ、ご主人様っ。"]
+okaeriLoveWithName = ["おかえりなさい、{name}♪", "おかえりなさいませっ、{name}っ。"]
+okaeriLove2WithName = "おかえりなさいませ♡♡♡{name}っっ♡♡♡♡♡"
+okaeriLove2 = "おかえりなさいませ♡♡♡ご主人様っっ♡♡♡♡♡"
+okaeriNormalWithName = "おかえりなさい、{name}！"
+okaeriNormal = "おかえりなさい！"
+itterassyaiLoveWithName = "いってらっしゃい、{name}♪"
+itterassyaiLove = "いってらっしゃい♪"
+itterassyaiNormalWithName = "いってらっしゃい、{name}！"
+itterassyaiNormal = "いってらっしゃい！"
+nadenadeNormal = "ひゃっ…！ びっくりしました"
+nadenadeLove2 = ["わわっ… 恥ずかしいです", "あうぅ… 恥ずかしいです…", "ふやぁ…？"]
+nadenadeLove3 = ["んぅ… ありがとうございます♪", "わっ、なんだか落ち着きますね♪", "くぅんっ… 安心します…", "眠くなってきました…"]
+nadenadeHate1 = "…っ！ やめてほしいです..."
+nadenadeHate2 = "触らないでください"
+nadenadeHate3 = "近寄らないでください"
+nadenadeHate4 = "やめてください。通報しますよ？"
+kawaiiNormal = ["ありがとうございます♪", "照れちゃいます..."]
+kawaiiLove = ["嬉しいです♪", "照れちゃいます..."]
+kawaiiHate = "…ありがとうございます"
+sukiNormal = "えっ… ありがとうございます…♪"
+sukiLoveWithName = "私もその… {name}のこと好きですよ！"
+sukiHate = ""
+hugNormal = "ぎゅー..."
+hugLove = "ぎゅーっ♪"
+hugHate = "離れてください..."
+humuLove = "え、えっと…… ふみふみ……… どうですか…？"
+humuNormal = "えぇ... それはちょっと..."
+humuHate = "……"
+batouLove = "えっと…、お、おバカさん…？"
+batouNormal = "(じとー…)"
+batouHate = "…頭大丈夫ですか？"
+itaiWithName = "{name}、大丈夫ですか…？ いたいのいたいの飛んでけっ！"
+itai = "大丈夫ですか…？ いたいのいたいの飛んでけっ！"
+oteNormal = "くぅん... 私わんちゃんじゃないですよ...？"
+oteLove1 = "わん！"
+oteLove2 = "わんわん♪"
+shutdown = "私まだ眠くないですよ...？"

@@ -67,6 +67,47 @@ impl Bot {
     /// メンションパイプライン。設計書 §3.3 の順序:
     /// 1. コンテキスト一致の確認 → 2. モジュール順に mention → 3. fallback → 4. reaction
     pub async fn handle_mention(&self, msg: &crate::module::Message) {
+        // 0. friend の upsert (TS 版は Message 作成時に new Friend され、
+        // コンストラクタが doc を upsert する挙動に相当)。最終対話時刻も更新する
+        {
+            let now = chrono::Utc::now().timestamp_millis();
+            let store = self.runtime.store.clone();
+            let user_id = msg.user_id.clone();
+            let username = msg.username.clone();
+            let host = msg.host.clone();
+            let res = store
+                .update_friend(&user_id, move |doc| {
+                    doc.last_interacted_at = now;
+                })
+                .await;
+            match res {
+                Ok(Some(_)) => {}
+                _ => {
+                    // 未登録なら作成
+                    let doc = ai_store::models::FriendDoc {
+                        user_id: user_id.clone(),
+                        user: ai_store::models::FriendUser {
+                            id: user_id,
+                            username,
+                            host,
+                            name: None,
+                            birthday: None,
+                        },
+                        love: 0,
+                        married: false,
+                        name: None,
+                        last_interacted_at: now,
+                        per_modules_data: None,
+                        today_love_increments: 0,
+                        last_love_incremented_at: None,
+                        transfer_code: None,
+                        reversi_strength: None,
+                    };
+                    let _ = store.save_friend(&doc).await;
+                }
+            }
+        }
+
         // 1. コンテキスト (返信待ち) 一致の確認
         if let Some((module, ctx, key, data)) = self.match_context(msg).await {
             match module
