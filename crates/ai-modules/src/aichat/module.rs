@@ -1670,6 +1670,99 @@ impl Module for AichatModule {
             )),
             in_flight_notes: std::sync::Arc::new(InFlightNotes::new()),
         };
+        // legacy memory 移行 (TS runLegacyMemoryImport parity) —
+        // memory.json/aichat-affinity.json から1回だけ取り込む
+        if let Some(memory_store) = &state.memory_store {
+            let store = memory_store.clone();
+            let memory_dir2 = memory_dir.clone();
+            let llm_guard = state.llm_guard.clone();
+            let ctxm = ctx.clone();
+            ctx.spawn(async move {
+                let current = store.load().await;
+                let already_done = current
+                    .ok()
+                    .map(|f| f.legacy_import_completed_at.is_some())
+                    .unwrap_or(false);
+                if already_done {
+                    return;
+                }
+                let mut imported: Vec<super::memory::types::MemoryEntry> = Vec::new();
+                let mut retryable_read_failure = false;
+                for file_name in ["memory.json", "aichat-affinity.json"] {
+                    let path = PathBuf::from(&memory_dir2).join(file_name);
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => {
+                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                if file_name == "memory.json" {
+                                    imported.extend(
+                                        super::memory::memory_migration::migrate_legacy_aichat_memory(&json),
+                                    );
+                                } else {
+                                    let users = json
+                                        .get("users")
+                                        .and_then(|u| u.as_object())
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let tuples: Vec<(String, Option<String>, Option<String>)> =
+                                        users
+                                            .iter()
+                                            .map(|(acct, v)| {
+                                                (
+                                                    acct.clone(),
+                                                    v.get("userId")
+                                                        .and_then(|x| x.as_str())
+                                                        .map(|s| s.to_string()),
+                                                    v.get("notes")
+                                                        .and_then(|x| x.as_str())
+                                                        .map(|s| s.to_string()),
+                                                )
+                                            })
+                                            .collect();
+                                    imported.extend(
+                                        super::memory::memory_migration::migrate_affinity_notes(&tuples),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                retryable_read_failure = true;
+                                tracing::warn!(%file_name, "legacy memory migration source read failed");
+                            }
+                        }
+                    }
+                }
+                if !imported.is_empty() {
+                    let result = store.upsert_entries(imported.clone()).await;
+                    tracing::info!(
+                        candidates = imported.len(),
+                        inserted = result.inserted,
+                        "legacy memory migration done"
+                    );
+                    // プロフィール要約の再生成 (TS parity — 失敗しても起動を止めない)
+                    let user_ids: std::collections::HashSet<String> = imported
+                        .iter()
+                        .filter(|e| {
+                            e.user_id.is_some()
+                                && e.status == "active"
+                                && e.scope != "bot"
+                        })
+                        .filter_map(|e| e.user_id.clone())
+                        .collect();
+                    let store_arc = std::sync::Arc::new(store.clone());
+                    let extractor = super::memory::memory_extractor::AichatMemoryExtractor::new(store_arc);
+                    for user_id in user_ids {
+                        let _ = extractor
+                            .regenerate_profile_summary(&ctxm, &llm_guard, &user_id)
+                            .await;
+                    }
+                }
+                if !retryable_read_failure {
+                    store.mark_legacy_import_completed().await;
+                }
+            });
+        }
+
         *self.state.lock().await = Some(state);
 
         // 定期タスク — wander ティックとセッションスイープ (TS parity)
@@ -2727,7 +2820,21 @@ impl AichatModule {
             misskey_api: None,
         };
 
-        let files: Vec<super::types::Base64File> = Vec::new();
+        // 添付画像の取得 (TS fetchNoteFiles parity — マルチモーダル入力。
+        // チャットは対象外、取得失敗は画像なしで続行)
+        let mut files: Vec<super::types::Base64File> = if msg.is_chat {
+            Vec::new()
+        } else {
+            super::media::fetch_note_files(&ctx.runtime.api, &msg.id, true).await
+        };
+        // 引用元の画像も添付 (TS quotedFiles parity)
+        if let Some(quote_id) = &msg.quote_id {
+            if quote_id != &msg.id {
+                let mut quoted =
+                    super::media::fetch_note_files(&ctx.runtime.api, quote_id, true).await;
+                files.append(&mut quoted);
+            }
+        }
 
         // misskey ツール executor — api クライアントを包む (TS parity)。
         // 入力を即座にクローンするため future は 'static
@@ -3072,6 +3179,24 @@ impl AichatModule {
             };
             if let Err(e) = ctx.runtime.store.save_context(&doc).await {
                 tracing::warn!(error = %e, "failed to save aichat context");
+            }
+            // ユーザー入力ノート自体も同じコンテキストへ登録 (TS subscribeUserNoteAsContext
+            // parity — ユーザーが自分のノートに連続リプライをぶら下げても拾えるように)
+            if !msg.is_chat {
+                let user_doc = ai_store::models::ContextDoc {
+                    module: MODULE_KEY.to_string(),
+                    key: update.session.session_id.clone(),
+                    is_chat: false,
+                    target_id: msg.id.clone(),
+                    data: Some(serde_json::json!({
+                        "sessionId": update.session.session_id.clone(),
+                    })),
+                    created_at: now,
+                    expires_at: Some(now + TIMEOUT_TIME_MS),
+                };
+                if let Err(e) = ctx.runtime.store.save_context(&user_doc).await {
+                    tracing::warn!(error = %e, "failed to save user note context");
+                }
             }
         }
 

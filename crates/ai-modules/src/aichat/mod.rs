@@ -18,6 +18,7 @@ pub mod json_file_store;
 pub mod keyword_composition;
 pub mod llm_usage_guard;
 pub mod mcp_tools;
+pub mod media;
 pub mod memory;
 pub mod misskey_tools;
 pub mod note_context;
