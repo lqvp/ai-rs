@@ -55,7 +55,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         fortune::FortuneModule::new(),
         guessing_game::GuessingGameModule::new(),
         kazutori::KazutoriModule::new(),
-        // reversi は未マージ — マージ後にここへ挿入する
+        reversi::ReversiModule::new(),
         timer::TimerModule::new(),
         dice::DiceModule::new(),
         ping::PingModule::new(),
