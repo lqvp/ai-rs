@@ -5,6 +5,7 @@
 pub mod affinity_store;
 pub mod auto_note;
 pub mod autonomous_bus;
+pub mod chat_handler;
 pub mod constants;
 pub mod conversation_horizon;
 pub mod emoji_catalog;

@@ -155,7 +155,10 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
             if choices.len() >= 2 {
                 Some(WanderPollSpec {
                     choices,
-                    multiple: poll_obj.get("multiple").and_then(|m| m.as_bool()).unwrap_or(false),
+                    multiple: poll_obj
+                        .get("multiple")
+                        .and_then(|m| m.as_bool())
+                        .unwrap_or(false),
                 })
             } else {
                 None
@@ -186,7 +189,11 @@ pub fn sample_reaction_budget(rng: f64) -> usize {
 }
 
 /// 重み付きシャッフル (TS weightedShuffle parity)
-pub fn weighted_shuffle<T: Clone>(items: &[T], weights: &[f64], mut rng: impl FnMut() -> f64) -> Vec<T> {
+pub fn weighted_shuffle<T: Clone>(
+    items: &[T],
+    weights: &[f64],
+    mut rng: impl FnMut() -> f64,
+) -> Vec<T> {
     let mut keyed: Vec<(f64, T)> = items
         .iter()
         .zip(weights.iter())
