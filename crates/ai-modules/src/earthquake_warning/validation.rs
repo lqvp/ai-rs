@@ -1,0 +1,440 @@
+//! validation.ts の移植。受信データの検証と報告判定の純粋関数群。
+
+use super::format::{convert_intensity_to_number, convert_p2p_scale, get_earthquake_magnitude};
+use super::types::{
+    P2PQuakeEarthquakeData, WolfxEarthquakeData, WolfxEarthquakeListEntry, WolfxTsunamiData,
+};
+
+/// 必須フィールドと型の検証 (TS parity — validateEarthquakeData)
+pub fn validate_earthquake_data(data: &serde_json::Value) -> bool {
+    let Some(record) = data.as_object() else {
+        return false;
+    };
+    const REQUIRED: [&str; 9] = [
+        "type",
+        "EventID",
+        "AnnouncedTime",
+        "Hypocenter",
+        "Latitude",
+        "Longitude",
+        "Serial",
+        "Depth",
+        "MaxIntensity",
+    ];
+    for field in REQUIRED {
+        if !record.contains_key(field) {
+            return false;
+        }
+    }
+
+    if !record["EventID"].is_string()
+        || !record["Hypocenter"].is_string()
+        || !record["MaxIntensity"].is_string()
+        || !record["Serial"].is_number()
+    {
+        return false;
+    }
+
+    let magnitude = record.get("Magnitude").or_else(|| record.get("Magunitude"));
+    let magnitude_valid = magnitude
+        .and_then(|m| m.as_f64())
+        .map(|m| m.is_finite())
+        .unwrap_or(false);
+    let lat_valid = record["Latitude"].as_f64().is_some();
+    let lon_valid = record["Longitude"].as_f64().is_some();
+    let depth_valid = record["Depth"].as_f64().is_some();
+
+    magnitude_valid && lat_valid && lon_valid && depth_valid
+}
+
+/// P2P 津波データの検証 (TS parity)
+pub fn validate_tsunami_data(data: &serde_json::Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    if !obj.get("id").map(|v| v.is_string()).unwrap_or(false) {
+        return false;
+    }
+    if obj.get("code").and_then(|v| v.as_i64()) != Some(552) {
+        return false;
+    }
+    if !obj.get("time").map(|v| v.is_string()).unwrap_or(false) {
+        return false;
+    }
+    if !obj
+        .get("cancelled")
+        .map(|v| v.is_boolean())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(issue) = obj.get("issue").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if !issue.get("time").map(|v| v.is_string()).unwrap_or(false)
+        || !issue.get("type").map(|v| v.is_string()).unwrap_or(false)
+    {
+        return false;
+    }
+    if let Some(areas) = obj.get("areas") {
+        if !areas.is_array() {
+            return false;
+        }
+    }
+    true
+}
+
+/// P2P 地震データの検証 (TS parity)
+pub fn validate_p2p_quake_earthquake_data(data: &serde_json::Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    if !obj.get("id").map(|v| v.is_string()).unwrap_or(false)
+        || obj.get("code").and_then(|v| v.as_i64()) != Some(551)
+    {
+        return false;
+    }
+    let Some(issue) = obj.get("issue").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if !issue.get("time").map(|v| v.is_string()).unwrap_or(false)
+        || !issue.get("type").map(|v| v.is_string()).unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(eq) = obj.get("earthquake").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if !eq.get("time").map(|v| v.is_string()).unwrap_or(false)
+        || !eq.get("maxScale").map(|v| v.is_number()).unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(hypo) = eq.get("hypocenter").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if !hypo.get("name").map(|v| v.is_string()).unwrap_or(false)
+        || !hypo.get("depth").map(|v| v.is_number()).unwrap_or(false)
+        || !hypo.get("latitude").map(|v| v.is_number()).unwrap_or(false)
+        || !hypo
+            .get("longitude")
+            .map(|v| v.is_number())
+            .unwrap_or(false)
+        || !hypo
+            .get("magnitude")
+            .map(|v| v.is_number())
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    if let Some(points) = obj.get("points") {
+        if !points.is_array() {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct ReportThreshold {
+    /// これ未満の震度は報告しない
+    pub min_intensity: i64,
+    /// 震度4未満の場合に要求するマグニチュード
+    pub min_magnitude_for_weak: f64,
+}
+
+pub fn should_report_p2p_quake_earthquake(
+    data: &P2PQuakeEarthquakeData,
+    threshold: &ReportThreshold,
+) -> bool {
+    let Some(eq) = &data.earthquake else {
+        return false;
+    };
+    let intensity_value = convert_intensity_to_number(&convert_p2p_scale(eq.max_scale));
+    if intensity_value < threshold.min_intensity {
+        return false;
+    }
+    let magnitude = eq
+        .hypocenter
+        .as_ref()
+        .map(|h| h.magnitude)
+        .unwrap_or(f64::NAN);
+    !(intensity_value < 4 && magnitude.is_finite() && magnitude < threshold.min_magnitude_for_weak)
+}
+
+pub fn should_report_earthquake(data: &WolfxEarthquakeData, threshold: &ReportThreshold) -> bool {
+    let intensity_value = convert_intensity_to_number(&data.max_intensity);
+    if intensity_value < threshold.min_intensity {
+        return false;
+    }
+    if intensity_value < 4 && get_earthquake_magnitude(data) < threshold.min_magnitude_for_weak {
+        return false;
+    }
+    true
+}
+
+/// 確定済み地震情報を単独ノートとして報告するか (TS parity)
+pub fn should_report_earthquake_info(
+    entry: &WolfxEarthquakeListEntry,
+    threshold: &ReportThreshold,
+) -> bool {
+    let intensity_value = convert_intensity_to_number(&entry.shindo);
+    if intensity_value < threshold.min_intensity {
+        return false;
+    }
+    let magnitude: f64 = entry.magnitude.parse().unwrap_or(f64::NAN);
+    !(intensity_value < 4 && magnitude.is_finite() && magnitude < threshold.min_magnitude_for_weak)
+}
+
+/// 分+震源地のキー (TS parity — 数字以外を除去して先頭12桁)
+pub fn earthquake_minute_location_key(time: &str, location: &str) -> String {
+    let digits: String = time.chars().filter(|c| c.is_ascii_digit()).collect();
+    let minute: String = digits.chars().take(12).collect();
+    format!("{minute}|{location}")
+}
+
+pub fn validate_wolfx_special_eq_data(data: &serde_json::Value) -> bool {
+    if !data.is_object() {
+        return false;
+    }
+    if let Some(reports) = data.get("reports") {
+        if !reports.is_array() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn validate_wolfx_tsunami_data(data: &serde_json::Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    if !obj.get("status").map(|v| v.is_string()).unwrap_or(false) {
+        return false;
+    }
+    if let Some(trusted) = obj.get("trusted") {
+        if !trusted.is_boolean() {
+            return false;
+        }
+    }
+    if let Some(valid_until) = obj.get("validUntil") {
+        if !valid_until.is_null() && !valid_until.is_string() {
+            return false;
+        }
+    }
+    if let Some(areas) = obj.get("areas") {
+        if !areas.is_array() {
+            return false;
+        }
+    }
+    if let Some(observations) = obj.get("observations") {
+        if !observations.is_array() {
+            return false;
+        }
+    }
+    true
+}
+
+/// trusted かつ validUntil が未来か (TS parity)
+pub fn is_trusted_wolfx_tsunami(data: &WolfxTsunamiData, now_ms: i64) -> bool {
+    if data.trusted != Some(true) {
+        return false;
+    }
+    let Some(valid_until) = &data.valid_until else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(valid_until)
+        .map(|dt| dt.timestamp_millis() > now_ms)
+        .unwrap_or(false)
+}
+
+pub fn is_reportable_wolfx_tsunami(data: &WolfxTsunamiData) -> bool {
+    matches!(data.status.as_str(), "active" | "forecast_only" | "cleared")
+}
+
+/// 署名 — validUntil は揺れるため除く (TS parity)。
+/// struct は Serialize を持たないため受信 JSON (raw) から構築する
+pub fn wolfx_tsunami_signature(raw: &serde_json::Value) -> String {
+    let mut report = raw
+        .get("report")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = report.as_object_mut() {
+        obj.remove("validUntil");
+    }
+    serde_json::json!([
+        raw.get("status")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        report,
+        raw.get("areas")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+        raw.get("observations")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+        raw.get("comments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+        raw.get("text")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("")),
+    ])
+    .to_string()
+}
+
+pub fn wolfx_tsunami_event_key(data: &WolfxTsunamiData) -> String {
+    data.report
+        .as_ref()
+        .and_then(|r| r.event_ids.as_ref().and_then(|ids| ids.first()).cloned())
+        .or_else(|| data.report.as_ref().and_then(|r| r.id.clone()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub fn validate_earthquake_list_entry(data: &serde_json::Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    let non_empty_str = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    };
+    non_empty_str("Title")
+        && non_empty_str("EventID")
+        && obj.get("time").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("time_full").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("location").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("magnitude").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("shindo").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("depth").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("latitude").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("longitude").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("info").map(|v| v.is_string()).unwrap_or(false)
+}
+
+/// No1〜No50 を数値順に抽出 (TS parity)
+pub fn extract_earthquake_list_entries(data: &serde_json::Value) -> Vec<WolfxEarthquakeListEntry> {
+    let Some(obj) = data.as_object() else {
+        return Vec::new();
+    };
+    let re = regex::Regex::new(r"^No\d+$").unwrap();
+    let mut keys: Vec<&String> = obj.keys().filter(|k| re.is_match(k)).collect();
+    keys.sort_by_key(|k| k[2..].parse::<i64>().unwrap_or(0));
+    keys.iter()
+        .filter_map(|k| obj.get(*k))
+        .filter(|v| validate_earthquake_list_entry(v))
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect()
+}
+
+pub fn earthquake_info_signature(entry: &WolfxEarthquakeListEntry) -> String {
+    serde_json::json!([
+        entry.title,
+        entry.time_full,
+        entry.location,
+        entry.magnitude,
+        entry.shindo,
+        entry.depth,
+        entry.latitude,
+        entry.longitude,
+        entry.info,
+    ])
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minute_location_key() {
+        assert_eq!(
+            earthquake_minute_location_key("2024/01/01 12:34:56", "test"),
+            "202401011234|test"
+        );
+    }
+
+    #[test]
+    fn validate_wolfx_required() {
+        let good = serde_json::json!({
+            "type": "jma_eq",
+            "EventID": "20240101120000",
+            "AnnouncedTime": "2024/01/01 12:00:00",
+            "Hypocenter": "テスト",
+            "Latitude": 35.0,
+            "Longitude": 139.0,
+            "Serial": 1,
+            "Depth": 10,
+            "MaxIntensity": "4",
+            "Magnitude": 5.0
+        });
+        assert!(validate_earthquake_data(&good));
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove("Hypocenter");
+        assert!(!validate_earthquake_data(&bad));
+    }
+
+    #[test]
+    fn extract_entries_sorted() {
+        let data = serde_json::json!({
+            "No2": {
+                "Title": "t", "EventID": "e2", "time": "", "time_full": "",
+                "location": "", "magnitude": "", "shindo": "", "depth": "",
+                "latitude": "", "longitude": "", "info": ""
+            },
+            "No1": {
+                "Title": "t", "EventID": "e1", "time": "", "time_full": "",
+                "location": "", "magnitude": "", "shindo": "", "depth": "",
+                "latitude": "", "longitude": "", "info": ""
+            }
+        });
+        let entries = extract_earthquake_list_entries(&data);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event_id, "e1");
+        assert_eq!(entries[1].event_id, "e2");
+    }
+
+    #[test]
+    fn report_threshold() {
+        let data = WolfxEarthquakeData {
+            data_type: "jma_eq".into(),
+            title: String::new(),
+            code_type: String::new(),
+            issue: None,
+            event_id: "e".into(),
+            serial: 1.0,
+            announced_time: String::new(),
+            origin_time: String::new(),
+            hypocenter: String::new(),
+            latitude: 0.0,
+            longitude: 0.0,
+            magnitude: Some(4.0),
+            magunitude: None,
+            depth: 10.0,
+            max_intensity: "3".into(),
+            accuracy: None,
+            max_int_change: None,
+            warn_area: None,
+            is_sea: false,
+            is_sea_camel: false,
+            is_training: false,
+            is_assumption: false,
+            is_warn: false,
+            is_final: false,
+            is_cancel: false,
+            original_text: String::new(),
+        };
+        let th = ReportThreshold {
+            min_intensity: 3,
+            min_magnitude_for_weak: 4.5,
+        };
+        // 震度3・M4.0 → 弱い地震のM要件 (4.5) を満たさないので報告しない
+        assert!(!should_report_earthquake(&data, &th));
+        let th2 = ReportThreshold {
+            min_intensity: 3,
+            min_magnitude_for_weak: 3.5,
+        };
+        assert!(should_report_earthquake(&data, &th2));
+    }
+}

@@ -1,0 +1,2062 @@
+//! earthquake_warning モジュール。TS 版 `src/modules/earthquake_warning/` の移植。
+//!
+//! Wolfx (jma_eew/jma_eqlist/jma_tsunami/jma_special_eq) + P2PQuake + 気象庁XML
+//! の計6経路から地震/津波情報を受けて投稿する。状態機械・イベントライフサイクル・
+//! 重複排除・スレッド返信の仕様はすべて TS parity。
+//!
+//! TS 版はチャネルごとに Promise チェーンで直列化していたが、Rust 版は
+//! 全状態を1つの tokio Mutex で保持する。TS より強い直列化だが、
+//! 地震情報は低頻度なため実害はなく、イベント間の状態不整合は防げる。
+
+pub mod format;
+pub mod jma_xml;
+pub mod socket;
+pub mod types;
+pub mod validation;
+
+use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
+use async_trait::async_trait;
+use format::{
+    append_source_footer, generate_earthquake_info_message, generate_earthquake_message,
+    generate_p2p_quake_earthquake_info_message, generate_tsunami_message,
+    generate_wolfx_special_eq_message, generate_wolfx_tsunami_message, get_earthquake_magnitude,
+    parse_jst_date_time, WOLFX_SOURCE_FOOTER,
+};
+use jma_xml::{
+    format_jma_xml_supplement_message, is_jma_xml_supplemental_report, parse_jma_xml_feed,
+    parse_jma_xml_report, JmaXmlFeedEntry, JmaXmlReport,
+};
+use serde::{Deserialize, Serialize};
+use socket::{spawn_managed_socket, HeartbeatOptions, ManagedSocketOptions, SocketEvent};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use types::{
+    P2PQuakeEarthquakeData, P2PQuakeTsunamiData, WolfxEarthquakeData, WolfxEarthquakeListEntry,
+    WolfxSpecialEqData, WolfxTsunamiData,
+};
+use validation::{
+    earthquake_info_signature, earthquake_minute_location_key, extract_earthquake_list_entries,
+    is_reportable_wolfx_tsunami, is_trusted_wolfx_tsunami, should_report_earthquake,
+    should_report_earthquake_info, should_report_p2p_quake_earthquake, validate_earthquake_data,
+    validate_p2p_quake_earthquake_data, validate_tsunami_data, validate_wolfx_tsunami_data,
+    wolfx_tsunami_event_key, wolfx_tsunami_signature, ReportThreshold,
+};
+
+const STALE_NEW_EVENT_MS: i64 = 10 * 60 * 1000;
+const TERMINAL_EVENT_TTL_MS: i64 = 60 * 60 * 1000;
+const ACTIVE_EVENT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+const EARTHQUAKE_INFO_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EarthquakeEvent {
+    #[serde(rename = "eventId", default)]
+    pub event_id: String,
+    #[serde(rename = "initialPostId", default)]
+    pub initial_post_id: String,
+    #[serde(rename = "latestPostId", default)]
+    pub latest_post_id: String,
+    #[serde(rename = "lastUpdate", default)]
+    pub last_update: i64,
+    #[serde(rename = "reportCount", default)]
+    pub report_count: i64,
+    #[serde(rename = "lastSerial", default)]
+    pub last_serial: f64,
+    #[serde(rename = "isFinal", default)]
+    pub is_final: bool,
+    #[serde(rename = "isCancel", default)]
+    pub is_cancel: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EarthquakeInfoEvent {
+    #[serde(rename = "eventId", default)]
+    pub event_id: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(rename = "initialPostId")]
+    pub initial_post_id: Option<String>,
+    #[serde(rename = "lastUpdate", default)]
+    pub last_update: i64,
+    #[serde(rename = "suppressedByDetail", default)]
+    pub suppressed_by_detail: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WolfxTsunamiEvent {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(rename = "initialPostId")]
+    pub initial_post_id: Option<String>,
+    #[serde(rename = "latestPostId")]
+    pub latest_post_id: Option<String>,
+    #[serde(rename = "lastUpdate", default)]
+    pub last_update: i64,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WolfxSpecialEqEvent {
+    #[serde(default)]
+    pub product: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(rename = "initialPostId")]
+    pub initial_post_id: Option<String>,
+    #[serde(rename = "latestPostId")]
+    pub latest_post_id: Option<String>,
+    #[serde(rename = "lastUpdate", default)]
+    pub last_update: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PendingJmaXmlEntry {
+    pub entry_json: serde_json::Value,
+    pub report_json: serde_json::Value,
+    #[serde(rename = "firstAttempt", default)]
+    pub first_attempt: i64,
+    #[serde(rename = "lastAttempt", default)]
+    pub last_attempt: i64,
+}
+
+/// 永続化される状態 (TS EarthquakeWarningData parity)。
+/// WolfxEarthquakeData は Serialize 非対応のため raw JSON で保持する
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedData {
+    #[serde(rename = "activeEvents", default)]
+    active_events: HashMap<String, EarthquakeEvent>,
+    #[serde(rename = "lastEarthquakeData", default)]
+    last_earthquake_data: HashMap<String, serde_json::Value>,
+    #[serde(rename = "processedTsunamiIds", default)]
+    processed_tsunami_ids: HashMap<String, i64>,
+    #[serde(rename = "processedEarthquakeIds", default)]
+    processed_earthquake_ids: HashMap<String, i64>,
+    #[serde(rename = "detailedEarthquakeKeys", default)]
+    detailed_earthquake_keys: HashMap<String, i64>,
+    #[serde(rename = "earthquakeInfoEvents", default)]
+    earthquake_info_events: HashMap<String, EarthquakeInfoEvent>,
+    #[serde(rename = "wolfxTsunamiEvents", default)]
+    wolfx_tsunami_events: HashMap<String, WolfxTsunamiEvent>,
+    #[serde(rename = "wolfxSpecialEqEvents", default)]
+    wolfx_special_eq_events: HashMap<String, WolfxSpecialEqEvent>,
+    #[serde(rename = "detailedEarthquakePosts", default)]
+    detailed_earthquake_posts: HashMap<String, String>,
+    #[serde(rename = "processedJmaXmlIds", default)]
+    processed_jma_xml_ids: HashMap<String, i64>,
+    #[serde(rename = "pendingJmaXmlEntries", default)]
+    pending_jma_xml_entries: HashMap<String, PendingJmaXmlEntry>,
+}
+
+/// 揮発状態を含む全体 (TS のフィールド群 parity)
+#[derive(Default)]
+struct EqState {
+    persisted: PersistedData,
+    failed_jma_xml_ids: HashMap<String, i64>,
+    wolfx_tsunami_skip_log_signatures: HashMap<String, String>,
+    wolfx_tsunami_started_at: i64,
+    wolfx_tsunami_trusted_until: i64,
+    has_wolfx_special_eq_baseline: bool,
+    has_earthquake_info_baseline: bool,
+}
+
+pub struct EarthquakeWarningModule {
+    state: Arc<Mutex<EqState>>,
+}
+
+impl EarthquakeWarningModule {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(EqState::default())),
+        })
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn eq_config(ctx: &ModuleContext, key: &str) -> Option<toml::Value> {
+    ctx.runtime
+        .config
+        .earthquake_warning
+        .as_ref()
+        .and_then(|v| v.get(key))
+        .cloned()
+}
+
+fn config_str(ctx: &ModuleContext, key: &str) -> Option<String> {
+    eq_config(ctx, key).and_then(|v| v.as_str().map(|s| s.to_string()))
+}
+
+fn config_i64(ctx: &ModuleContext, key: &str) -> Option<i64> {
+    eq_config(ctx, key).and_then(|v| v.as_integer())
+}
+
+fn config_f64(ctx: &ModuleContext, key: &str) -> Option<f64> {
+    eq_config(ctx, key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+}
+
+fn config_bool(ctx: &ModuleContext, key: &str) -> Option<bool> {
+    eq_config(ctx, key).and_then(|v| v.as_bool())
+}
+
+fn report_threshold(ctx: &ModuleContext) -> ReportThreshold {
+    ReportThreshold {
+        min_intensity: config_i64(ctx, "minIntensityThreshold").unwrap_or(3),
+        min_magnitude_for_weak: config_f64(ctx, "minMagnitudeForWeak").unwrap_or(4.0),
+    }
+}
+
+fn user_agent_http(ctx: &ModuleContext) -> String {
+    ctx.runtime
+        .config
+        .bot
+        .user_agent
+        .as_ref()
+        .and_then(|u| u.http.clone())
+        .unwrap_or_else(|| "Misskey-Ai-Bot(https://github.com/lqvp/ai)".to_string())
+}
+
+fn user_agent_ws(ctx: &ModuleContext) -> Option<String> {
+    ctx.runtime
+        .config
+        .bot
+        .user_agent
+        .as_ref()
+        .and_then(|u| u.websocket.clone())
+}
+
+async fn post_note(
+    ctx: &ModuleContext,
+    text: &str,
+    reply_id: Option<String>,
+) -> Result<String, String> {
+    ctx.runtime
+        .api
+        .create_note(ai_misskey::CreateNote {
+            text: Some(text.to_string()),
+            reply_id,
+            ..Default::default()
+        })
+        .await
+        .map(|n| n.id)
+        .map_err(|e| e.to_string())
+}
+
+async fn persist_state(ctx: &ModuleContext, state: &EqState) {
+    if let Err(e) = ctx
+        .runtime
+        .store
+        .set_module_data("earthquake_warning", &state.persisted)
+        .await
+    {
+        tracing::warn!(error = %e, "earthquake: failed to persist state");
+    }
+}
+
+async fn restore_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
+    let data: Option<PersistedData> = ctx
+        .runtime
+        .store
+        .get_module_data("earthquake_warning")
+        .await
+        .ok()
+        .flatten();
+    if let Some(data) = data {
+        state.lock().await.persisted = data;
+    }
+}
+
+fn socket_options(ctx: &ModuleContext, url: String, label: &str) -> ManagedSocketOptions {
+    ManagedSocketOptions {
+        url,
+        label: label.to_string(),
+        user_agent: user_agent_ws(ctx),
+        max_reconnect_attempts: config_i64(ctx, "websocketReconnectMaxAttempts")
+            .map(|v| v as u32)
+            .unwrap_or(10),
+        reconnect_delay_ms: config_i64(ctx, "websocketReconnectDelay")
+            .map(|v| v as u64)
+            .unwrap_or(5000),
+        max_reconnect_delay_ms: config_i64(ctx, "maxReconnectDelay")
+            .map(|v| v as u64)
+            .unwrap_or(300_000),
+        heartbeat: Some(HeartbeatOptions {
+            interval_ms: config_i64(ctx, "heartbeatIntervalMs")
+                .map(|v| v as u64)
+                .unwrap_or(60_000),
+            timeout_ms: config_i64(ctx, "heartbeatTimeoutMs")
+                .map(|v| v as u64)
+                .unwrap_or(120_000),
+        }),
+    }
+}
+
+fn is_heartbeat(v: &serde_json::Value) -> bool {
+    v.get("type").and_then(|t| t.as_str()) == Some("heartbeat")
+}
+
+// ===== EEW (jma_eew) ハンドラ =====
+
+fn is_stale_new_event(data: &WolfxEarthquakeData) -> bool {
+    let Some(announced) = parse_jst_date_time(&data.announced_time) else {
+        return false;
+    };
+    now_ms() - announced.timestamp_millis() > STALE_NEW_EVENT_MS
+}
+
+async fn process_new_earthquake(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &WolfxEarthquakeData,
+) {
+    let message = generate_earthquake_message(data, true);
+    let final_message = if data.is_final {
+        format!("【最終報】\n{message}")
+    } else {
+        message
+    };
+
+    match post_note(ctx, &final_message, None).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted.last_earthquake_data.insert(
+                data.event_id.clone(),
+                serde_json::to_value(data).unwrap_or_default(),
+            );
+            st.persisted.active_events.insert(
+                data.event_id.clone(),
+                EarthquakeEvent {
+                    event_id: data.event_id.clone(),
+                    initial_post_id: post_id.clone(),
+                    latest_post_id: post_id,
+                    last_update: now_ms(),
+                    report_count: 1,
+                    last_serial: data.serial,
+                    is_final: data.is_final,
+                    is_cancel: data.is_cancel,
+                },
+            );
+            persist_state(ctx, &st).await;
+            tracing::info!(hypocenter = %data.hypocenter, "earthquake: new report posted");
+        }
+        Err(e) => {
+            // 初期投稿失敗時はプレースホルダを除去 (TS parity)
+            let mut st = state.lock().await;
+            st.persisted.active_events.remove(&data.event_id);
+            persist_state(ctx, &st).await;
+            tracing::warn!(error = %e, "earthquake: initial post failed");
+        }
+    }
+}
+
+async fn process_update_report(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &WolfxEarthquakeData,
+    existing: &EarthquakeEvent,
+) {
+    let report_number = existing.report_count + 1;
+    let message = format!(
+        "【続報 #{report_number}】\n{}",
+        generate_earthquake_message(data, false)
+    );
+    let reply_id = if !existing.latest_post_id.is_empty() {
+        Some(existing.latest_post_id.clone())
+    } else if !existing.initial_post_id.is_empty() {
+        Some(existing.initial_post_id.clone())
+    } else {
+        None
+    };
+
+    match post_note(ctx, &message, reply_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted.last_earthquake_data.insert(
+                data.event_id.clone(),
+                serde_json::to_value(data).unwrap_or_default(),
+            );
+            if let Some(event) = st.persisted.active_events.get_mut(&data.event_id) {
+                event.latest_post_id = post_id;
+                event.last_update = now_ms();
+                event.report_count = report_number;
+                event.last_serial = data.serial;
+            }
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: update posted");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: update post failed"),
+    }
+}
+
+async fn process_cancellation(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &WolfxEarthquakeData,
+    existing: &EarthquakeEvent,
+) {
+    let message = append_source_footer(
+        "さきほどの緊急地震速報は取り消されました。最新の公式情報を確認してください。",
+        WOLFX_SOURCE_FOOTER,
+    );
+    let reply_id = if !existing.latest_post_id.is_empty() {
+        Some(existing.latest_post_id.clone())
+    } else if !existing.initial_post_id.is_empty() {
+        Some(existing.initial_post_id.clone())
+    } else {
+        None
+    };
+
+    match post_note(ctx, &message, reply_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            if let Some(event) = st.persisted.active_events.get_mut(&data.event_id) {
+                event.latest_post_id = post_id;
+                event.is_cancel = true;
+                event.last_update = now_ms();
+                event.last_serial = data.serial;
+            }
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: cancellation posted");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: cancellation post failed"),
+    }
+}
+
+async fn process_final_report(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &WolfxEarthquakeData,
+    existing: &EarthquakeEvent,
+) {
+    let message = format!("【最終報】\n{}", generate_earthquake_message(data, false));
+    let reply_id = if !existing.latest_post_id.is_empty() {
+        Some(existing.latest_post_id.clone())
+    } else if !existing.initial_post_id.is_empty() {
+        Some(existing.initial_post_id.clone())
+    } else {
+        None
+    };
+
+    match post_note(ctx, &message, reply_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted.last_earthquake_data.insert(
+                data.event_id.clone(),
+                serde_json::to_value(data).unwrap_or_default(),
+            );
+            if let Some(event) = st.persisted.active_events.get_mut(&data.event_id) {
+                event.latest_post_id = post_id;
+                event.is_final = true;
+                event.last_update = now_ms();
+                event.last_serial = data.serial;
+            }
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: final report posted");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: final report post failed"),
+    }
+}
+
+/// EEW データの処理 (TS processEarthquakeData parity)
+async fn process_earthquake_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &WolfxEarthquakeData,
+) {
+    // トレーニング・試験データは無視 (TS parity)
+    if data.is_training
+        || data
+            .issue
+            .as_ref()
+            .map(|i| !i.status.is_empty() && i.status != "通常")
+            .unwrap_or(false)
+    {
+        tracing::info!("earthquake: training/test data skipped");
+        return;
+    }
+
+    let event_id = data.event_id.clone();
+    let existing_event = {
+        let st = state.lock().await;
+        st.persisted.active_events.get(&event_id).cloned()
+    };
+
+    if existing_event.is_none() && is_stale_new_event(data) {
+        tracing::info!(hypocenter = %data.hypocenter, "earthquake: stale new event ignored");
+        return;
+    }
+
+    let Some(existing) = existing_event else {
+        if data.is_cancel {
+            tracing::info!("earthquake: cancel for untracked event ignored");
+            return;
+        }
+        let threshold = report_threshold(ctx);
+        if !should_report_earthquake(data, &threshold) {
+            tracing::info!(hypocenter = %data.hypocenter, mag = get_earthquake_magnitude(data), "earthquake: below report threshold");
+            return;
+        }
+
+        // 楽観ロック: プレースホルダを先に置く (TS parity)
+        {
+            let mut st = state.lock().await;
+            st.persisted.active_events.insert(
+                event_id.clone(),
+                EarthquakeEvent {
+                    event_id: event_id.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        process_new_earthquake(ctx, state, data).await;
+        return;
+    };
+
+    if data.serial <= existing.last_serial {
+        tracing::info!(
+            event_id,
+            serial = data.serial,
+            "earthquake: already-processed serial ignored"
+        );
+        return;
+    }
+    if existing.is_cancel {
+        tracing::info!("earthquake: report for cancelled event ignored");
+        return;
+    }
+    if existing.is_final && !data.is_cancel {
+        tracing::info!("earthquake: report for finalized event ignored");
+        return;
+    }
+
+    if data.is_cancel && !existing.is_cancel {
+        process_cancellation(ctx, state, data, &existing).await;
+    } else if data.is_final && !existing.is_final {
+        process_final_report(ctx, state, data, &existing).await;
+    } else {
+        process_update_report(ctx, state, data, &existing).await;
+    }
+}
+
+async fn handle_earthquake_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    raw: &serde_json::Value,
+) {
+    if !validate_earthquake_data(raw) {
+        tracing::warn!("earthquake: invalid data, skipping");
+        return;
+    }
+    let Ok(data) = serde_json::from_value::<WolfxEarthquakeData>(raw.clone()) else {
+        tracing::warn!("earthquake: deserialize failed");
+        return;
+    };
+    // TS はイベントごとに直列化するが、ここでは状態ロックで全体が
+    // 自然に直列化されるため特別な仕組みは不要
+    process_earthquake_data(ctx, state, &data).await;
+}
+
+// ===== 地震情報 (jma_eqlist) ハンドラ =====
+
+async fn mark_earthquake_info_baseline(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &serde_json::Value,
+) {
+    let entries = extract_earthquake_list_entries(data);
+    let mut st = state.lock().await;
+    for entry in entries {
+        let detail_key = earthquake_minute_location_key(
+            if entry.time_full.is_empty() {
+                &entry.time
+            } else {
+                &entry.time_full
+            },
+            &entry.location,
+        );
+        let detail_post_id = st
+            .persisted
+            .detailed_earthquake_posts
+            .get(&detail_key)
+            .cloned();
+        if let Some(dp) = &detail_post_id {
+            st.persisted
+                .detailed_earthquake_posts
+                .insert(format!("event:{}", entry.event_id), dp.clone());
+        }
+        let existing = st
+            .persisted
+            .earthquake_info_events
+            .get(&entry.event_id)
+            .cloned();
+        st.persisted.earthquake_info_events.insert(
+            entry.event_id.clone(),
+            EarthquakeInfoEvent {
+                event_id: entry.event_id.clone(),
+                signature: earthquake_info_signature(&entry),
+                initial_post_id: existing
+                    .as_ref()
+                    .and_then(|e| e.initial_post_id.clone())
+                    .or(detail_post_id.clone()),
+                last_update: existing
+                    .as_ref()
+                    .map(|e| e.last_update)
+                    .unwrap_or_else(now_ms),
+                suppressed_by_detail: existing
+                    .as_ref()
+                    .map(|e| e.suppressed_by_detail)
+                    .unwrap_or(detail_post_id.is_some()),
+            },
+        );
+    }
+    st.has_earthquake_info_baseline = true;
+    persist_state(ctx, &st).await;
+}
+
+async fn initialize_earthquake_info_baseline(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
+    let url = config_str(ctx, "wolfxEarthquakeInfoSnapshotUrl")
+        .unwrap_or_else(|| "https://api.wolfx.jp/jma_eqlist.json".to_string());
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(user_agent_http(ctx))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: http client build failed");
+            return;
+        }
+    };
+    match client.get(&url).send().await {
+        Ok(res) => match res.json::<serde_json::Value>().await {
+            Ok(payload) => {
+                mark_earthquake_info_baseline(ctx, state, &payload).await;
+                tracing::info!("earthquake: eqlist baseline initialized");
+            }
+            Err(e) => tracing::warn!(error = %e, "earthquake: eqlist baseline parse failed"),
+        },
+        Err(e) => tracing::warn!(error = %e, "earthquake: eqlist baseline fetch failed"),
+    }
+}
+
+async fn process_earthquake_info_entry(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    entry: &WolfxEarthquakeListEntry,
+) {
+    let signature = earthquake_info_signature(entry);
+    let existing = {
+        let st = state.lock().await;
+        st.persisted
+            .earthquake_info_events
+            .get(&entry.event_id)
+            .cloned()
+    };
+    if existing.as_ref().map(|e| e.signature.as_str()) == Some(signature.as_str()) {
+        return;
+    }
+
+    let detail_key = earthquake_minute_location_key(
+        if entry.time_full.is_empty() {
+            &entry.time
+        } else {
+            &entry.time_full
+        },
+        &entry.location,
+    );
+    let detail_post_id = {
+        let st = state.lock().await;
+        st.persisted
+            .detailed_earthquake_posts
+            .get(&detail_key)
+            .cloned()
+    };
+
+    // 詳細投稿済みならそちらへ集約 (TS parity — suppressedByDetail)
+    if detail_post_id.is_some()
+        && existing
+            .as_ref()
+            .and_then(|e| e.initial_post_id.clone())
+            .is_none()
+        && !existing
+            .as_ref()
+            .map(|e| e.suppressed_by_detail)
+            .unwrap_or(false)
+    {
+        let mut st = state.lock().await;
+        st.persisted.detailed_earthquake_posts.insert(
+            format!("event:{}", entry.event_id),
+            detail_post_id.clone().unwrap(),
+        );
+        st.persisted.earthquake_info_events.insert(
+            entry.event_id.clone(),
+            EarthquakeInfoEvent {
+                event_id: entry.event_id.clone(),
+                signature,
+                initial_post_id: detail_post_id,
+                last_update: now_ms(),
+                suppressed_by_detail: true,
+            },
+        );
+        persist_state(ctx, &st).await;
+        return;
+    }
+
+    let earthquake_thread_post_id = {
+        let st = state.lock().await;
+        st.persisted
+            .active_events
+            .get(&entry.event_id)
+            .and_then(|e| {
+                if !e.latest_post_id.is_empty() {
+                    Some(e.latest_post_id.clone())
+                } else if !e.initial_post_id.is_empty() {
+                    Some(e.initial_post_id.clone())
+                } else {
+                    None
+                }
+            })
+    };
+
+    // EEW初報ID確定前は保留 (TS parity)
+    let has_active_event = {
+        let st = state.lock().await;
+        st.persisted.active_events.contains_key(&entry.event_id)
+    };
+    if has_active_event && earthquake_thread_post_id.is_none() {
+        tracing::info!(event_id = %entry.event_id, "earthquake: info deferred until EEW initial post");
+        return;
+    }
+
+    let thread_post_id = existing
+        .as_ref()
+        .and_then(|e| e.initial_post_id.clone())
+        .or(earthquake_thread_post_id);
+    let threshold = report_threshold(ctx);
+    let should_post = thread_post_id.is_some() || should_report_earthquake_info(entry, &threshold);
+
+    if !should_post {
+        let mut st = state.lock().await;
+        st.persisted.earthquake_info_events.insert(
+            entry.event_id.clone(),
+            EarthquakeInfoEvent {
+                event_id: entry.event_id.clone(),
+                signature,
+                initial_post_id: existing.as_ref().and_then(|e| e.initial_post_id.clone()),
+                last_update: now_ms(),
+                suppressed_by_detail: existing
+                    .as_ref()
+                    .map(|e| e.suppressed_by_detail)
+                    .unwrap_or(false),
+            },
+        );
+        persist_state(ctx, &st).await;
+        tracing::info!(location = %entry.location, "earthquake: info below threshold, skipped");
+        return;
+    }
+
+    let text = generate_earthquake_info_message(entry);
+    match post_note(ctx, &text, thread_post_id.clone()).await {
+        Ok(post_id) => {
+            let thread = thread_post_id.unwrap_or(post_id);
+            let mut st = state.lock().await;
+            st.persisted.earthquake_info_events.insert(
+                entry.event_id.clone(),
+                EarthquakeInfoEvent {
+                    event_id: entry.event_id.clone(),
+                    signature,
+                    initial_post_id: Some(thread.clone()),
+                    last_update: now_ms(),
+                    suppressed_by_detail: false,
+                },
+            );
+            st.persisted
+                .detailed_earthquake_keys
+                .insert(detail_key.clone(), now_ms());
+            st.persisted
+                .detailed_earthquake_posts
+                .insert(detail_key, thread.clone());
+            st.persisted
+                .detailed_earthquake_posts
+                .insert(format!("event:{}", entry.event_id), thread);
+            persist_state(ctx, &st).await;
+            tracing::info!(location = %entry.location, "earthquake: info posted");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: info post failed"),
+    }
+}
+
+async fn process_earthquake_info_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &serde_json::Value,
+) {
+    let has_baseline = state.lock().await.has_earthquake_info_baseline;
+    if !has_baseline {
+        // 初回 payload をそのまま投稿すると過去50件が流れるため必ず基準化 (TS parity)
+        mark_earthquake_info_baseline(ctx, state, data).await;
+        tracing::info!("earthquake: first eqlist payload used as baseline");
+        return;
+    }
+    for entry in extract_earthquake_list_entries(data) {
+        process_earthquake_info_entry(ctx, state, &entry).await;
+    }
+}
+
+// ===== Wolfx 津波ハンドラ =====
+
+async fn process_wolfx_tsunami_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    raw: &serde_json::Value,
+) {
+    if !validate_wolfx_tsunami_data(raw) {
+        tracing::warn!("earthquake: invalid wolfx tsunami data");
+        return;
+    }
+    let Ok(data) = serde_json::from_value::<WolfxTsunamiData>(raw.clone()) else {
+        return;
+    };
+
+    // trusted 期間の更新 (TS parity)
+    if data.trusted == Some(true) {
+        if let Some(valid_until) = &data.valid_until {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(valid_until) {
+                let mut st = state.lock().await;
+                st.wolfx_tsunami_trusted_until =
+                    st.wolfx_tsunami_trusted_until.max(dt.timestamp_millis());
+            }
+        }
+    }
+
+    let key = wolfx_tsunami_event_key(&data);
+    let signature = wolfx_tsunami_signature(raw);
+    let existing = {
+        let st = state.lock().await;
+        st.persisted.wolfx_tsunami_events.get(&key).cloned()
+    };
+    if existing.as_ref().map(|e| e.signature.as_str()) == Some(signature.as_str()) {
+        return;
+    }
+
+    let is_cancellation = data.report.as_ref().map(|r| r.status.as_deref())
+        == Some(Some("cancelled"))
+        && existing
+            .as_ref()
+            .and_then(|e| e.latest_post_id.clone())
+            .is_some();
+
+    if !is_cancellation {
+        let skip_message = if !is_reportable_wolfx_tsunami(&data) {
+            Some(format!(
+                "投稿対象外の津波状態をスキップしました: {}",
+                data.status
+            ))
+        } else if !is_trusted_wolfx_tsunami(&data, now_ms()) {
+            Some(format!(
+                "信頼期限切れ/未確認の津波情報をスキップしました: {}",
+                data.status
+            ))
+        } else {
+            None
+        };
+        if let Some(msg) = skip_message {
+            let skip_signature = format!("{signature}:{msg}");
+            let mut st = state.lock().await;
+            if st.wolfx_tsunami_skip_log_signatures.get(&key) != Some(&skip_signature) {
+                tracing::info!("{msg}");
+                st.wolfx_tsunami_skip_log_signatures
+                    .insert(key, skip_signature);
+            }
+            return;
+        }
+    }
+
+    // findTsunamiReplyTarget parity — eventIds の EEW スレッドを探す
+    let tsunami_reply_target = {
+        let ids = data
+            .report
+            .as_ref()
+            .and_then(|r| r.event_ids.clone())
+            .unwrap_or_default();
+        let st = state.lock().await;
+        ids.iter().find_map(|id| {
+            st.persisted.active_events.get(id).and_then(|e| {
+                if !e.latest_post_id.is_empty() {
+                    Some(e.latest_post_id.clone())
+                } else if !e.initial_post_id.is_empty() {
+                    Some(e.initial_post_id.clone())
+                } else {
+                    None
+                }
+            })
+        })
+    };
+
+    let reply_id = existing
+        .as_ref()
+        .and_then(|e| e.latest_post_id.clone().or(e.initial_post_id.clone()))
+        .or(tsunami_reply_target);
+
+    let text = if is_cancellation {
+        append_source_footer(
+            "さきほどの津波情報は取り消されました。最新の公式情報を確認してください。",
+            WOLFX_SOURCE_FOOTER,
+        )
+    } else {
+        generate_wolfx_tsunami_message(&data)
+    };
+
+    match post_note(ctx, &text, reply_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.wolfx_tsunami_skip_log_signatures.remove(&key);
+            st.persisted.wolfx_tsunami_events.insert(
+                key.clone(),
+                WolfxTsunamiEvent {
+                    key: key.clone(),
+                    signature,
+                    initial_post_id: existing
+                        .as_ref()
+                        .and_then(|e| e.initial_post_id.clone())
+                        .or(Some(post_id.clone())),
+                    latest_post_id: Some(post_id),
+                    last_update: now_ms(),
+                    status: data.status.clone(),
+                },
+            );
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: wolfx tsunami posted");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: wolfx tsunami post failed"),
+    }
+}
+
+// ===== Wolfx 特別地震情報ハンドラ =====
+
+fn special_eq_signature(report: &types::WolfxSpecialEqReport, appendix: Option<&str>) -> String {
+    // TS parity: JSON.stringify([report, appendix])
+    serde_json::json!([serde_json::to_value(report).unwrap_or_default(), appendix]).to_string()
+}
+
+async fn initialize_wolfx_special_eq_baseline(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
+    let url = config_str(ctx, "wolfxSpecialEqSnapshotUrl")
+        .unwrap_or_else(|| "https://api.wolfx.jp/jma_special_eq.json".to_string());
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(user_agent_http(ctx))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let payload: serde_json::Value = match client.get(&url).send().await {
+        Ok(res) => match res.json().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "earthquake: special eq baseline parse failed");
+                return;
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: special eq baseline fetch failed");
+            return;
+        }
+    };
+    let Ok(data) = serde_json::from_value::<WolfxSpecialEqData>(payload) else {
+        return;
+    };
+    let mut st = state.lock().await;
+    for report in data.reports.clone().unwrap_or_default() {
+        let Some(product) = report.product.clone() else {
+            continue;
+        };
+        let appendix = report
+            .appendix
+            .as_ref()
+            .and_then(|a| a.as_u64())
+            .and_then(|i| data.appendices.as_ref().and_then(|arr| arr.get(i as usize)))
+            .map(|s| s.as_str());
+        let existing = st.persisted.wolfx_special_eq_events.get(&product).cloned();
+        st.persisted.wolfx_special_eq_events.insert(
+            product.clone(),
+            WolfxSpecialEqEvent {
+                product,
+                signature: special_eq_signature(&report, appendix),
+                initial_post_id: existing.as_ref().and_then(|e| e.initial_post_id.clone()),
+                latest_post_id: existing.as_ref().and_then(|e| e.latest_post_id.clone()),
+                last_update: existing
+                    .as_ref()
+                    .map(|e| e.last_update)
+                    .unwrap_or_else(now_ms),
+            },
+        );
+    }
+    st.has_wolfx_special_eq_baseline = true;
+    persist_state(ctx, &st).await;
+}
+
+async fn process_wolfx_special_eq_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    raw: &serde_json::Value,
+) {
+    if !validation::validate_wolfx_special_eq_data(raw) {
+        return;
+    }
+    let Ok(payload) = serde_json::from_value::<WolfxSpecialEqData>(raw.clone()) else {
+        return;
+    };
+
+    let has_baseline = state.lock().await.has_wolfx_special_eq_baseline;
+    if !has_baseline {
+        let mut st = state.lock().await;
+        for report in payload.reports.clone().unwrap_or_default() {
+            let Some(product) = report.product.clone() else {
+                continue;
+            };
+            let appendix = report
+                .appendix
+                .as_ref()
+                .and_then(|a| a.as_u64())
+                .and_then(|i| {
+                    payload
+                        .appendices
+                        .as_ref()
+                        .and_then(|arr| arr.get(i as usize))
+                })
+                .map(|s| s.as_str());
+            st.persisted.wolfx_special_eq_events.insert(
+                product.clone(),
+                WolfxSpecialEqEvent {
+                    product,
+                    signature: special_eq_signature(&report, appendix),
+                    last_update: now_ms(),
+                    ..Default::default()
+                },
+            );
+        }
+        st.has_wolfx_special_eq_baseline = true;
+        persist_state(ctx, &st).await;
+        return;
+    }
+
+    for report in payload.reports.clone().unwrap_or_default() {
+        let Some(product) = report.product.clone() else {
+            continue;
+        };
+        let appendix = report
+            .appendix
+            .as_ref()
+            .and_then(|a| a.as_u64())
+            .and_then(|i| {
+                payload
+                    .appendices
+                    .as_ref()
+                    .and_then(|arr| arr.get(i as usize))
+            })
+            .map(|s| s.as_str());
+        let signature = special_eq_signature(&report, appendix);
+        let existing = {
+            let st = state.lock().await;
+            st.persisted.wolfx_special_eq_events.get(&product).cloned()
+        };
+        if existing.as_ref().map(|e| e.signature.as_str()) == Some(signature.as_str()) {
+            continue;
+        }
+
+        let reply_id = existing
+            .as_ref()
+            .and_then(|e| e.latest_post_id.clone().or(e.initial_post_id.clone()));
+        let text = generate_wolfx_special_eq_message(&report, appendix);
+        match post_note(ctx, &text, reply_id).await {
+            Ok(post_id) => {
+                let mut st = state.lock().await;
+                st.persisted.wolfx_special_eq_events.insert(
+                    product.clone(),
+                    WolfxSpecialEqEvent {
+                        product: product.clone(),
+                        signature,
+                        initial_post_id: existing
+                            .as_ref()
+                            .and_then(|e| e.initial_post_id.clone())
+                            .or(Some(post_id.clone())),
+                        latest_post_id: Some(post_id),
+                        last_update: now_ms(),
+                    },
+                );
+                persist_state(ctx, &st).await;
+                tracing::info!("earthquake: special eq posted");
+            }
+            Err(e) => tracing::warn!(error = %e, "earthquake: special eq post failed"),
+        }
+    }
+}
+
+// ===== P2P ハンドラ =====
+
+/// Wolfx 津波が使えない間だけ P2P 津波へ落とす (TS parity)
+async fn should_use_p2p_tsunami_fallback(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) -> bool {
+    if config_bool(ctx, "wolfxTsunamiEnabled") == Some(false) {
+        return true;
+    }
+    let st = state.lock().await;
+    let now = now_ms();
+    if now - st.wolfx_tsunami_started_at < 10_000 {
+        return false;
+    }
+    let heartbeat_timeout_ms = config_i64(ctx, "heartbeatTimeoutMs").unwrap_or(120_000);
+    // socket 側で heartbeat 監視しているため、ここでは trustedUntil のみ見る
+    // (TS は isOpen + heartbeat も見るが、接続状態は socket task が張り直すので
+    //  実質 trustedUntil がフォールバックの決定要素になる)
+    let _ = heartbeat_timeout_ms;
+    now >= st.wolfx_tsunami_trusted_until
+}
+
+async fn handle_tsunami_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    raw: &serde_json::Value,
+) {
+    if !validate_tsunami_data(raw) {
+        tracing::warn!("earthquake: invalid p2p tsunami data");
+        return;
+    }
+    let Ok(data) = serde_json::from_value::<P2PQuakeTsunamiData>(raw.clone()) else {
+        return;
+    };
+
+    {
+        let st = state.lock().await;
+        if st.persisted.processed_tsunami_ids.contains_key(&data.id) {
+            return;
+        }
+    }
+
+    {
+        let mut st = state.lock().await;
+        st.persisted
+            .processed_tsunami_ids
+            .insert(data.id.clone(), now_ms());
+    }
+
+    let message = generate_tsunami_message(&data);
+    match post_note(ctx, &message, None).await {
+        Ok(_) => {
+            let mut st = state.lock().await;
+            // pruneProcessedTsunamiIds parity
+            if st.persisted.processed_tsunami_ids.len() >= 500 {
+                let expiry = now_ms() - 24 * 60 * 60 * 1000;
+                let expiry_keys: Vec<String> =
+                    st.persisted.processed_tsunami_ids.keys().cloned().collect();
+                for k in expiry_keys {
+                    if st
+                        .persisted
+                        .processed_tsunami_ids
+                        .get(&k)
+                        .map(|t| *t < expiry)
+                        .unwrap_or(false)
+                    {
+                        st.persisted.processed_tsunami_ids.remove(&k);
+                    }
+                }
+            }
+            persist_state(ctx, &st).await;
+            tracing::info!(id = %data.id, "earthquake: p2p tsunami posted");
+        }
+        Err(e) => {
+            // 投稿失敗時は再受信で再試行できるようにする (TS parity)
+            let mut st = state.lock().await;
+            st.persisted.processed_tsunami_ids.remove(&data.id);
+            persist_state(ctx, &st).await;
+            tracing::warn!(error = %e, "earthquake: p2p tsunami post failed");
+        }
+    }
+}
+
+fn find_matching_earthquake_event(
+    st: &EqState,
+    data: &P2PQuakeEarthquakeData,
+) -> Option<EarthquakeEvent> {
+    let eq = data.earthquake.as_ref()?;
+    let hypocenter = eq.hypocenter.as_ref()?;
+    let minute: String = eq
+        .time
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(12)
+        .collect();
+    let mut best: Option<EarthquakeEvent> = None;
+
+    for event in st.persisted.active_events.values() {
+        if !event.event_id.starts_with(&minute) {
+            continue;
+        }
+        let event_hypocenter = st
+            .persisted
+            .last_earthquake_data
+            .get(&event.event_id)
+            .and_then(|v| v.get("Hypocenter"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !event_hypocenter.is_empty()
+            && event_hypocenter != hypocenter.name
+            && !event_hypocenter.contains(&hypocenter.name)
+            && !hypocenter.name.contains(&event_hypocenter)
+        {
+            continue;
+        }
+        if best
+            .as_ref()
+            .map(|b| event.last_update > b.last_update)
+            .unwrap_or(true)
+        {
+            best = Some(event.clone());
+        }
+    }
+    best
+}
+
+async fn handle_p2p_quake_earthquake_data(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    raw: &serde_json::Value,
+) {
+    if !validate_p2p_quake_earthquake_data(raw) {
+        tracing::warn!("earthquake: invalid p2p earthquake data");
+        return;
+    }
+    let Ok(data) = serde_json::from_value::<P2PQuakeEarthquakeData>(raw.clone()) else {
+        return;
+    };
+    let Some(eq) = &data.earthquake else { return };
+    let Some(hypocenter) = &eq.hypocenter else {
+        return;
+    };
+
+    if config_bool(ctx, "earthquakeInfoEnabled") == Some(false) {
+        return;
+    }
+    let issue_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
+    if !["DetailScale", "ScaleAndDestination"].contains(&issue_type) {
+        let mut st = state.lock().await;
+        st.persisted
+            .processed_earthquake_ids
+            .insert(data.id.clone(), now_ms());
+        persist_state(ctx, &st).await;
+        return;
+    }
+
+    {
+        let st = state.lock().await;
+        if st.persisted.processed_earthquake_ids.contains_key(&data.id) {
+            return;
+        }
+    }
+
+    let detail_key = earthquake_minute_location_key(&eq.time, &hypocenter.name);
+    let (matched_event, detail_post) = {
+        let st = state.lock().await;
+        (
+            find_matching_earthquake_event(&st, &data),
+            st.persisted
+                .detailed_earthquake_posts
+                .get(&detail_key)
+                .cloned(),
+        )
+    };
+    let reply_id = matched_event
+        .as_ref()
+        .and_then(|e| {
+            if !e.latest_post_id.is_empty() {
+                Some(e.latest_post_id.clone())
+            } else if !e.initial_post_id.is_empty() {
+                Some(e.initial_post_id.clone())
+            } else {
+                None
+            }
+        })
+        .or(detail_post);
+    let threshold = report_threshold(ctx);
+    let should_post = reply_id.is_some() || should_report_p2p_quake_earthquake(&data, &threshold);
+
+    {
+        let mut st = state.lock().await;
+        st.persisted
+            .processed_earthquake_ids
+            .insert(data.id.clone(), now_ms());
+        st.persisted
+            .detailed_earthquake_keys
+            .insert(detail_key.clone(), now_ms());
+    }
+
+    if !should_post {
+        let st = state.lock().await;
+        persist_state(ctx, &st).await;
+        tracing::info!(hypocenter = %hypocenter.name, "earthquake: p2p detail below threshold");
+        return;
+    }
+
+    let text = generate_p2p_quake_earthquake_info_message(&data);
+    match post_note(ctx, &text, reply_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted
+                .detailed_earthquake_posts
+                .insert(detail_key, post_id);
+            persist_state(ctx, &st).await;
+            tracing::info!(hypocenter = %hypocenter.name, "earthquake: p2p detail posted");
+        }
+        Err(e) => {
+            let mut st = state.lock().await;
+            st.persisted.processed_earthquake_ids.remove(&data.id);
+            st.persisted.detailed_earthquake_keys.remove(&detail_key);
+            persist_state(ctx, &st).await;
+            tracing::warn!(error = %e, "earthquake: p2p detail post failed");
+        }
+    }
+}
+
+// ===== JMA XML フィード =====
+
+fn find_jma_xml_reply_target(
+    st: &EqState,
+    event_id: Option<&str>,
+    origin_time: Option<&str>,
+    hypocenter_name: Option<&str>,
+) -> Option<String> {
+    if let Some(event_id) = event_id {
+        if let Some(event) = st.persisted.active_events.get(event_id) {
+            if !event.latest_post_id.is_empty() {
+                return Some(event.latest_post_id.clone());
+            }
+            if !event.initial_post_id.is_empty() {
+                return Some(event.initial_post_id.clone());
+            }
+        }
+        if let Some(info) = st.persisted.earthquake_info_events.get(event_id) {
+            if let Some(post) = &info.initial_post_id {
+                return Some(post.clone());
+            }
+        }
+        if let Some(post) = st
+            .persisted
+            .detailed_earthquake_posts
+            .get(&format!("event:{event_id}"))
+        {
+            return Some(post.clone());
+        }
+    }
+    if let (Some(origin), Some(hypo)) = (origin_time, hypocenter_name) {
+        let key = earthquake_minute_location_key(origin, hypo);
+        return st.persisted.detailed_earthquake_posts.get(&key).cloned();
+    }
+    None
+}
+
+async fn post_jma_xml_report(
+    ctx: &ModuleContext,
+    report: &JmaXmlReport,
+    reply_id: Option<String>,
+) -> Result<String, String> {
+    let text = format_jma_xml_supplement_message(report);
+    post_note(ctx, &text, reply_id).await
+}
+
+async fn defer_jma_xml_report(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    entry: &JmaXmlFeedEntry,
+    report: &JmaXmlReport,
+) {
+    let mut st = state.lock().await;
+    st.persisted.processed_jma_xml_ids.remove(&entry.id);
+    let now = now_ms();
+    let first_attempt = st
+        .persisted
+        .pending_jma_xml_entries
+        .get(&entry.id)
+        .map(|p| p.first_attempt)
+        .unwrap_or(now);
+    st.persisted.pending_jma_xml_entries.insert(
+        entry.id.clone(),
+        PendingJmaXmlEntry {
+            entry_json: serde_json::json!({
+                "id": entry.id,
+                "title": entry.title,
+                "updated": entry.updated,
+                "url": entry.url,
+                "product": entry.product,
+            }),
+            report_json: serde_json::json!({
+                "id": report.id,
+                "url": report.url,
+                "product": report.product,
+                "title": report.title,
+                "controlStatus": report.control_status,
+                "reportDateTime": report.report_date_time,
+                "eventId": report.event_id,
+                "infoType": report.info_type,
+                "serial": report.serial,
+                "originTime": report.origin_time,
+                "hypocenterName": report.hypocenter_name,
+                "magnitude": report.magnitude,
+                "maxIntensity": report.max_intensity,
+                "maxLongPeriod": report.max_long_period,
+                "longPeriodAreas": report.long_period_areas,
+                "longPeriodAreaCount": report.long_period_area_count,
+                "comments": report.comments,
+                "headlineText": report.headline_text,
+                "bodyText": report.body_text,
+            }),
+            first_attempt,
+            last_attempt: now,
+        },
+    );
+    persist_state(ctx, &st).await;
+}
+
+fn report_from_json(v: &serde_json::Value) -> JmaXmlReport {
+    // 永続化した JSON から復元
+    let s = |key: &str| v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string());
+    let arr = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    JmaXmlReport {
+        id: s("id").unwrap_or_default(),
+        url: s("url").unwrap_or_default(),
+        product: s("product").unwrap_or_default(),
+        title: s("title").unwrap_or_default(),
+        control_status: s("controlStatus"),
+        report_date_time: s("reportDateTime"),
+        event_id: s("eventId"),
+        info_type: s("infoType"),
+        serial: s("serial"),
+        origin_time: s("originTime"),
+        hypocenter_name: s("hypocenterName"),
+        magnitude: s("magnitude"),
+        max_intensity: s("maxIntensity"),
+        max_long_period: s("maxLongPeriod"),
+        long_period_areas: arr("longPeriodAreas"),
+        long_period_area_count: v
+            .get("longPeriodAreaCount")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as usize,
+        comments: arr("comments"),
+        headline_text: s("headlineText"),
+        body_text: s("bodyText"),
+    }
+}
+
+fn entry_from_json(v: &serde_json::Value) -> JmaXmlFeedEntry {
+    let s = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    JmaXmlFeedEntry {
+        id: s("id"),
+        title: s("title"),
+        updated: s("updated"),
+        url: s("url"),
+        product: s("product"),
+    }
+}
+
+async fn fetch_text(ctx: &ModuleContext, url: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(user_agent_http(ctx))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client.get(url).send().await.map_err(|e| e.to_string())?;
+    res.text().await.map_err(|e| e.to_string())
+}
+
+async fn process_jma_xml_entry(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    entry: &JmaXmlFeedEntry,
+) {
+    {
+        let mut st = state.lock().await;
+        st.persisted
+            .processed_jma_xml_ids
+            .insert(entry.id.clone(), now_ms());
+    }
+
+    let report = match fetch_text(ctx, &entry.url).await {
+        Ok(xml) => parse_jma_xml_report(&xml, entry),
+        Err(e) => {
+            let mut st = state.lock().await;
+            st.persisted.processed_jma_xml_ids.remove(&entry.id);
+            st.failed_jma_xml_ids.insert(entry.id.clone(), now_ms());
+            persist_state(ctx, &st).await;
+            tracing::warn!(error = %e, "earthquake: jma xml fetch failed");
+            return;
+        }
+    };
+
+    if !is_jma_xml_supplemental_report(&report) {
+        let st = state.lock().await;
+        persist_state(ctx, &st).await;
+        return;
+    }
+
+    let reply_id = {
+        let st = state.lock().await;
+        find_jma_xml_reply_target(
+            &st,
+            report.event_id.as_deref(),
+            report.origin_time.as_deref(),
+            report.hypocenter_name.as_deref(),
+        )
+    };
+    let Some(reply_id) = reply_id else {
+        defer_jma_xml_report(ctx, state, entry, &report).await;
+        tracing::info!("earthquake: jma xml supplement deferred (no reply target yet)");
+        return;
+    };
+
+    match post_jma_xml_report(ctx, &report, Some(reply_id)).await {
+        Ok(_) => {
+            let mut st = state.lock().await;
+            st.persisted.pending_jma_xml_entries.remove(&entry.id);
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: jma xml supplement posted");
+        }
+        Err(e) => {
+            defer_jma_xml_report(ctx, state, entry, &report).await;
+            tracing::warn!(error = %e, "earthquake: jma xml post failed");
+        }
+    }
+}
+
+async fn process_pending_jma_xml_entry(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    id: &str,
+    _entry: &JmaXmlFeedEntry,
+    report: &JmaXmlReport,
+) {
+    let reply_id = {
+        let st = state.lock().await;
+        find_jma_xml_reply_target(
+            &st,
+            report.event_id.as_deref(),
+            report.origin_time.as_deref(),
+            report.hypocenter_name.as_deref(),
+        )
+    };
+    let Some(reply_id) = reply_id else {
+        let mut st = state.lock().await;
+        if let Some(p) = st.persisted.pending_jma_xml_entries.get_mut(id) {
+            p.last_attempt = now_ms();
+        }
+        persist_state(ctx, &st).await;
+        return;
+    };
+
+    match post_jma_xml_report(ctx, report, Some(reply_id)).await {
+        Ok(_) => {
+            let mut st = state.lock().await;
+            st.persisted.pending_jma_xml_entries.remove(id);
+            st.persisted
+                .processed_jma_xml_ids
+                .insert(id.to_string(), now_ms());
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: pending jma xml supplement posted");
+        }
+        Err(e) => {
+            let mut st = state.lock().await;
+            if let Some(p) = st.persisted.pending_jma_xml_entries.get_mut(id) {
+                p.last_attempt = now_ms();
+            }
+            persist_state(ctx, &st).await;
+            tracing::warn!(error = %e, "earthquake: pending jma xml post failed");
+        }
+    }
+}
+
+async fn initialize_jma_xml_baseline(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
+    {
+        let st = state.lock().await;
+        if !st.persisted.processed_jma_xml_ids.is_empty()
+            || !st.persisted.detailed_earthquake_posts.is_empty()
+            || !st.persisted.earthquake_info_events.is_empty()
+        {
+            return;
+        }
+    }
+    let url = config_str(ctx, "jmaXmlFeedUrl")
+        .unwrap_or_else(|| "https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml".to_string());
+    match fetch_text(ctx, &url).await {
+        Ok(xml) => {
+            let mut st = state.lock().await;
+            for entry in parse_jma_xml_feed(&xml) {
+                st.persisted
+                    .processed_jma_xml_ids
+                    .insert(entry.id, now_ms());
+            }
+            persist_state(ctx, &st).await;
+            tracing::info!("earthquake: jma xml baseline initialized");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: jma xml baseline fetch failed"),
+    }
+}
+
+async fn process_jma_xml_feed(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
+    let now = now_ms();
+    let stale_before = now - 24 * 60 * 60 * 1000;
+
+    // 失敗/保留のクリーンアップ (TS parity)
+    {
+        let mut st = state.lock().await;
+        let failed_ids: Vec<String> = st.failed_jma_xml_ids.keys().cloned().collect();
+        for id in failed_ids {
+            if st
+                .failed_jma_xml_ids
+                .get(&id)
+                .map(|t| *t < stale_before)
+                .unwrap_or(false)
+            {
+                st.failed_jma_xml_ids.remove(&id);
+            }
+        }
+        let pending_ids: Vec<String> = st
+            .persisted
+            .pending_jma_xml_entries
+            .keys()
+            .cloned()
+            .collect();
+        for id in pending_ids {
+            let stale = st
+                .persisted
+                .pending_jma_xml_entries
+                .get(&id)
+                .map(|p| p.first_attempt < stale_before)
+                .unwrap_or(false);
+            if stale {
+                st.persisted.pending_jma_xml_entries.remove(&id);
+            }
+        }
+    }
+
+    // 保留分の再処理 (60秒以上前のもの、古い順)
+    let due: Vec<(String, JmaXmlFeedEntry, JmaXmlReport)> = {
+        let st = state.lock().await;
+        let mut items: Vec<_> = st
+            .persisted
+            .pending_jma_xml_entries
+            .iter()
+            .filter(|(_, p)| now - p.last_attempt >= 60 * 1000)
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    entry_from_json(&p.entry_json),
+                    report_from_json(&p.report_json),
+                )
+            })
+            .collect();
+        items.sort_by_key(|(_, _, r)| {
+            r.report_date_time
+                .as_deref()
+                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0)
+        });
+        items
+    };
+    for (id, entry, report) in due {
+        process_pending_jma_xml_entry(ctx, state, &id, &entry, &report).await;
+    }
+
+    let url = config_str(ctx, "jmaXmlFeedUrl")
+        .unwrap_or_else(|| "https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml".to_string());
+    let xml = match fetch_text(ctx, &url).await {
+        Ok(x) => x,
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: jma xml feed fetch failed");
+            return;
+        }
+    };
+
+    let mut entries: Vec<JmaXmlFeedEntry> = {
+        let st = state.lock().await;
+        parse_jma_xml_feed(&xml)
+            .into_iter()
+            .filter(|e| ["VXSE53", "VXSE61", "VXSE62"].contains(&e.product.as_str()))
+            .filter(|e| !st.persisted.processed_jma_xml_ids.contains_key(&e.id))
+            .filter(|e| !st.persisted.pending_jma_xml_entries.contains_key(&e.id))
+            .filter(|e| {
+                st.failed_jma_xml_ids
+                    .get(&e.id)
+                    .map(|t| now - t >= 10 * 60 * 1000)
+                    .unwrap_or(true)
+            })
+            .collect()
+    };
+    entries.sort_by_key(|e| e.updated.clone());
+    entries.truncate(3);
+
+    for entry in entries {
+        process_jma_xml_entry(ctx, state, &entry).await;
+    }
+}
+
+// ===== クリーンアップ (TS cleanupState parity) =====
+
+async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
+    let now = now_ms();
+    let mut st = state.lock().await;
+    st.wolfx_tsunami_skip_log_signatures.clear();
+
+    let expired_events: Vec<String> = st
+        .persisted
+        .active_events
+        .iter()
+        .filter(|(_, e)| {
+            let ttl = if e.is_final || e.is_cancel {
+                TERMINAL_EVENT_TTL_MS
+            } else {
+                ACTIVE_EVENT_TTL_MS
+            };
+            now - e.last_update > ttl
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired_events {
+        st.persisted.active_events.remove(&id);
+        st.persisted.last_earthquake_data.remove(&id);
+    }
+
+    let info_ids: Vec<String> = st
+        .persisted
+        .earthquake_info_events
+        .keys()
+        .cloned()
+        .collect();
+    for id in info_ids {
+        let expired = st
+            .persisted
+            .earthquake_info_events
+            .get(&id)
+            .map(|e| now - e.last_update > EARTHQUAKE_INFO_TTL_MS)
+            .unwrap_or(false);
+        if expired {
+            st.persisted.earthquake_info_events.remove(&id);
+        }
+    }
+
+    // event: プレフィックスの detailPost は対応する info event が残っている間だけ
+    let orphan_keys: Vec<String> = st
+        .persisted
+        .detailed_earthquake_posts
+        .keys()
+        .filter(|k| {
+            k.starts_with("event:") && !st.persisted.earthquake_info_events.contains_key(&k[6..])
+        })
+        .cloned()
+        .collect();
+    for key in orphan_keys {
+        st.persisted.detailed_earthquake_posts.remove(&key);
+    }
+
+    let pe_ids: Vec<String> = st
+        .persisted
+        .processed_earthquake_ids
+        .keys()
+        .cloned()
+        .collect();
+    for id in pe_ids {
+        let expired = st
+            .persisted
+            .processed_earthquake_ids
+            .get(&id)
+            .map(|t| now - *t > EARTHQUAKE_INFO_TTL_MS)
+            .unwrap_or(false);
+        if expired {
+            st.persisted.processed_earthquake_ids.remove(&id);
+        }
+    }
+
+    let expired_detail_keys: Vec<String> = st
+        .persisted
+        .detailed_earthquake_keys
+        .iter()
+        .filter(|(_, t)| now - *t > EARTHQUAKE_INFO_TTL_MS)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired_detail_keys {
+        st.persisted.detailed_earthquake_keys.remove(&key);
+        st.persisted.detailed_earthquake_posts.remove(&key);
+    }
+
+    let ts_keys: Vec<String> = st.persisted.wolfx_tsunami_events.keys().cloned().collect();
+    for key in ts_keys {
+        let expired = st
+            .persisted
+            .wolfx_tsunami_events
+            .get(&key)
+            .map(|e| now - e.last_update > EARTHQUAKE_INFO_TTL_MS)
+            .unwrap_or(false);
+        if expired {
+            st.persisted.wolfx_tsunami_events.remove(&key);
+        }
+    }
+
+    let pt_ids: Vec<String> = st.persisted.processed_tsunami_ids.keys().cloned().collect();
+    for id in pt_ids {
+        let expired = st
+            .persisted
+            .processed_tsunami_ids
+            .get(&id)
+            .map(|t| now - *t > 24 * 60 * 60 * 1000)
+            .unwrap_or(false);
+        if expired {
+            st.persisted.processed_tsunami_ids.remove(&id);
+        }
+    }
+
+    persist_state(ctx, &st).await;
+}
+
+// ===== メッセージディスパッチ =====
+
+/// 1つの websocket チャネルの受信ループ。
+/// メッセージの type に応じてハンドラへ振り分ける
+async fn run_socket_loop(
+    ctx: ModuleContext,
+    state: Arc<Mutex<EqState>>,
+    options: ManagedSocketOptions,
+    kind: SocketKind,
+) {
+    let shutdown = ctx.runtime.shutdown_token();
+    let mut rx = spawn_managed_socket(options, shutdown);
+    while let Some(event) = rx.recv().await {
+        match event {
+            SocketEvent::Message(text) => {
+                let parsed: serde_json::Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if is_heartbeat(&parsed)
+                    || parsed.get("type").and_then(|t| t.as_str()) == Some("pong")
+                {
+                    continue;
+                }
+                let msg_type = parsed.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match kind {
+                    SocketKind::Eew => {
+                        if msg_type == "jma_eew" {
+                            handle_earthquake_data(&ctx, &state, &parsed).await;
+                        }
+                    }
+                    SocketKind::EqList => {
+                        if msg_type == "jma_eqlist" {
+                            process_earthquake_info_data(&ctx, &state, &parsed).await;
+                        }
+                    }
+                    SocketKind::Tsunami => {
+                        if msg_type == "jma_tsunami" {
+                            process_wolfx_tsunami_data(&ctx, &state, &parsed).await;
+                        }
+                    }
+                    SocketKind::SpecialEq => {
+                        if msg_type == "jma_special_eq" {
+                            process_wolfx_special_eq_data(&ctx, &state, &parsed).await;
+                        }
+                    }
+                    SocketKind::P2P => {
+                        let code = parsed.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                        if code == 552 && should_use_p2p_tsunami_fallback(&ctx, &state).await {
+                            handle_tsunami_data(&ctx, &state, &parsed).await;
+                        } else if code == 551 {
+                            handle_p2p_quake_earthquake_data(&ctx, &state, &parsed).await;
+                        }
+                    }
+                }
+            }
+            SocketEvent::Connected => {
+                tracing::info!(kind = ?kind, "earthquake: websocket connected");
+                if kind == SocketKind::Tsunami {
+                    state.lock().await.wolfx_tsunami_started_at = now_ms();
+                }
+            }
+            SocketEvent::Disconnected => {
+                tracing::info!(kind = ?kind, "earthquake: websocket disconnected");
+            }
+            SocketEvent::GaveUp => {
+                tracing::warn!(kind = ?kind, "earthquake: websocket gave up reconnecting");
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketKind {
+    Eew,
+    EqList,
+    Tsunami,
+    SpecialEq,
+    P2P,
+}
+
+#[async_trait]
+impl Module for EarthquakeWarningModule {
+    fn name(&self) -> &'static str {
+        "earthquake_warning"
+    }
+
+    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
+        if config_bool(ctx, "enabled") != Some(true) {
+            return Ok(InstallOutcome::Disabled);
+        }
+
+        restore_state(ctx, &self.state).await;
+
+        let urls =
+            |key: &str, default: &str| config_str(ctx, key).unwrap_or_else(|| default.to_string());
+
+        // EEW (jma_eew)
+        {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            let opts = socket_options(
+                ctx,
+                urls("wolfxWebSocketUrl", "wss://ws-api.wolfx.jp/jma_eew"),
+                "WolfxEEW",
+            );
+            ctx.spawn(async move {
+                run_socket_loop(ctx2, state, opts, SocketKind::Eew).await;
+            });
+        }
+
+        // 地震情報 (jma_eqlist)
+        if config_bool(ctx, "earthquakeInfoEnabled") != Some(false) {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            let state2 = self.state.clone();
+            ctx.spawn(async move {
+                initialize_earthquake_info_baseline(&ctx2, &state2).await;
+            });
+            let ctx3 = ctx.clone();
+            let opts = socket_options(
+                ctx,
+                urls(
+                    "wolfxEarthquakeInfoWebSocketUrl",
+                    "wss://ws-api.wolfx.jp/jma_eqlist",
+                ),
+                "WolfxEqList",
+            );
+            ctx.spawn(async move {
+                run_socket_loop(ctx3, state, opts, SocketKind::EqList).await;
+            });
+        }
+
+        // Wolfx 津波
+        if config_bool(ctx, "wolfxTsunamiEnabled") != Some(false) {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            let opts = socket_options(
+                ctx,
+                urls(
+                    "wolfxTsunamiWebSocketUrl",
+                    "wss://ws-api.wolfx.jp/jma_tsunami",
+                ),
+                "WolfxTsunami",
+            );
+            ctx.spawn(async move {
+                run_socket_loop(ctx2, state, opts, SocketKind::Tsunami).await;
+            });
+        }
+
+        // Wolfx 特別地震情報
+        if config_bool(ctx, "wolfxSpecialEqEnabled") != Some(false) {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            let state2 = self.state.clone();
+            let opts = socket_options(
+                ctx,
+                urls(
+                    "wolfxSpecialEqWebSocketUrl",
+                    "wss://ws-api.wolfx.jp/jma_special_eq",
+                ),
+                "WolfxSpecialEq",
+            );
+            ctx.spawn(async move {
+                initialize_wolfx_special_eq_baseline(&ctx2, &state2).await;
+                run_socket_loop(ctx2, state, opts, SocketKind::SpecialEq).await;
+            });
+        }
+
+        // P2PQuake
+        {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            let mut opts = socket_options(
+                ctx,
+                urls("p2pWebSocketUrl", "wss://api.p2pquake.net/v2/ws"),
+                "P2PQuake",
+            );
+            opts.heartbeat = None; // P2P は heartbeat なし (TS parity)
+            ctx.spawn(async move {
+                run_socket_loop(ctx2, state, opts, SocketKind::P2P).await;
+            });
+        }
+
+        // JMA XML ポーリング
+        if config_bool(ctx, "jmaXmlEnabled") != Some(false) {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            let state2 = self.state.clone();
+            let interval = config_i64(ctx, "jmaXmlPollIntervalMs")
+                .map(|v| v as u64)
+                .unwrap_or(60_000);
+            ctx.spawn(async move {
+                initialize_jma_xml_baseline(&ctx2, &state2).await;
+                loop {
+                    process_jma_xml_feed(&ctx2, &state).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+                }
+            });
+        }
+
+        // クリーンアップ (10 分ごと、初回即時 — TS parity)
+        {
+            let ctx2 = ctx.clone();
+            let state = self.state.clone();
+            ctx.spawn(async move {
+                loop {
+                    cleanup_state(&ctx2, &state).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                }
+            });
+        }
+
+        Ok(InstallOutcome::Active)
+    }
+
+    async fn on_mention(
+        &self,
+        _ctx: &ModuleContext,
+        _msg: &Message,
+    ) -> anyhow::Result<MentionResult> {
+        // TS parity: このモジュールはメンション応答を持たない
+        Ok(MentionResult::Pass)
+    }
+}
