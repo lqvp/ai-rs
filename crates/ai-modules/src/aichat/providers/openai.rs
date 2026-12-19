@@ -279,10 +279,7 @@ fn is_read_only_tool(name: &str) -> bool {
 }
 
 /// ツール実行クロージャの型エイリアス
-type ToolExecutor = dyn for<'x> Fn(
-        &'x str,
-        &'x str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'x>>
+type ToolExecutor = dyn Fn(&str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
     + Send
     + Sync;
 

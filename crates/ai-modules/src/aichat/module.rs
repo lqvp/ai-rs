@@ -554,6 +554,14 @@ impl AichatModule {
                 .unwrap_or(30),
             true,
         ));
+        // misskey/memory ツールの有効判定 (TS index.ts parity)
+        let misskey_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.tools.misskey.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let memory_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.readEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
         let provider_ctx = super::providers::openai::OpenaiProviderContext {
             integrations: &integrations,
             guard: guard.clone(),
@@ -566,18 +574,62 @@ impl AichatModule {
             quote_id: msg.quote_id.clone(),
             allow_web_tools: web_tools_enabled,
             max_rounds: None,
-            integrations_allow_misskey_tools: false,
-            misskey_allow_reaction: false,
-            include_memory_tools: false,
+            integrations_allow_misskey_tools: misskey_tools_enabled,
+            misskey_allow_reaction: cfg_path(
+                &ctx.runtime.config,
+                "aichat.tools.misskey.allowReaction",
+            )
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+            include_memory_tools: memory_tools_enabled,
             mcp_runtime: None,
             extra_system_sections: Vec::new(),
             misskey_api: None,
         };
 
         let files: Vec<super::types::Base64File> = Vec::new();
-        let result =
-            gen_text_by_openai_detailed(ctx, &prep.ai_chat, &files, &provider_ctx, None, None)
-                .await;
+
+        // misskey ツール executor — api クライアントを包む (TS parity)。
+        // 入力を即座にクローンするため future は 'static
+        let api_for_exec = ctx.runtime.api.clone();
+        let allow_reaction_exec = provider_ctx.misskey_allow_reaction;
+        let misskey_exec = move |name: &str, arguments: &str| {
+            let api = api_for_exec.clone();
+            let name = name.to_string();
+            let arguments = arguments.to_string();
+            let fut = async move {
+                super::misskey_tools::execute_misskey_tool_call(
+                    &name,
+                    &arguments,
+                    allow_reaction_exec,
+                    move |endpoint: String, params: serde_json::Value| {
+                        let api = api.clone();
+                        async move {
+                            api.api::<serde_json::Value>(&endpoint, &params, false)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await
+            };
+            Box::pin(fut)
+                as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+        };
+
+        let result = gen_text_by_openai_detailed(
+            ctx,
+            &prep.ai_chat,
+            &files,
+            &provider_ctx,
+            None,
+            if misskey_tools_enabled {
+                Some(&misskey_exec)
+            } else {
+                None
+            },
+        )
+        .await;
 
         if result.error {
             crate::util::reply_note(
