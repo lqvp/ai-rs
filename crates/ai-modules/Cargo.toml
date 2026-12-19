@@ -15,6 +15,7 @@ serde_json.workspace = true
 async-trait.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
@@ -31,4 +32,5 @@ sysinfo = "0.33"
 lindera = { version = "7", features = ["embed-ipadic"] }
 
 [dev-dependencies]
+tokio-util = { version = "0.7", features = ["rt"] }
 tokio = { workspace = true, features = ["full"] }

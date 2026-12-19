@@ -19,5 +19,6 @@ pub mod structured_llm;
 pub mod tool_call_parser;
 pub mod tool_context;
 pub mod tools;
+pub mod turn_controller;
 pub mod types;
 pub mod web;
