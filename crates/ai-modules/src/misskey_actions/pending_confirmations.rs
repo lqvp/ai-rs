@@ -102,6 +102,20 @@ impl PendingConfirmations {
         }
     }
 
+    /// 確認待ちの取得 (TS getPending parity)
+    pub async fn get_pending(&self, user_id: &str) -> Option<PendingConfirmation> {
+        let now = now_ms();
+        let mut map = self.inner.lock().unwrap();
+        if map
+            .get(user_id)
+            .map(|p| now >= p.expires_at)
+            .unwrap_or(false)
+        {
+            map.remove(user_id);
+        }
+        map.get(user_id).cloned()
+    }
+
     /// 「実行」/「キャンセル」の消費 (TS consume parity)
     pub async fn consume(
         &self,

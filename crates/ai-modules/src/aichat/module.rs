@@ -3758,7 +3758,27 @@ impl AichatModule {
             return Ok(MentionResult::handled());
         }
 
-        let display_text = sanitize_display_text(&result.text, Some(&msg.username));
+        // 確認待ちがある場合は決定論的な確認プロンプトで置き換える
+        // (TS openai.ts:594-602 parity — LLM の文面に依存しない確実な案内)
+        let pending_confirmation = {
+            let guard = self.state.lock().await;
+            match guard.as_ref() {
+                Some(st) => {
+                    let store = st.pending_confirmations.clone();
+                    drop(guard);
+                    store.get_pending(&msg.user_id).await
+                }
+                None => None,
+            }
+        };
+        let deterministic_confirmation = pending_confirmation
+            .as_ref()
+            .filter(|p| p.source_message_id == msg.id)
+            .map(crate::misskey_actions::pending_confirmations::format_pending_confirmation);
+
+        let display_text = deterministic_confirmation
+            .clone()
+            .unwrap_or_else(|| sanitize_display_text(&result.text, Some(&msg.username)));
 
         // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
         if display_text.contains("[[IGNORE]]") {
@@ -3873,6 +3893,18 @@ impl AichatModule {
             initial_love_seed,
             !msg.is_chat,
         );
+
+        // 確認プロンプトを投稿した場合は note id を bind (TS parity)
+        if deterministic_confirmation.is_some() {
+            if let Ok(note) = &posted {
+                let guard = self.state.lock().await;
+                if let Some(st) = guard.as_ref() {
+                    st.pending_confirmations
+                        .bind_confirmation_note(&msg.user_id, &msg.id, &note.id)
+                        .await;
+                }
+            }
+        }
 
         // セッション更新 (TS applyPostReplyUpdate parity)
         let reply_id = posted
