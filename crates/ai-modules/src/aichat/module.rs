@@ -79,6 +79,480 @@ pub struct AichatState {
     pub in_flight_notes: InFlightNotes,
 }
 
+/// wander ティックの実行 (TS WanderRunner.runTick の parity)。
+/// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
+async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<AichatState>>>) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // wander 有効判定 (TS parity)
+    let wander_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !wander_enabled {
+        return;
+    }
+
+    let options = super::wander_scheduler::WanderSchedulerOptions {
+        active_hours_start: cfg_path(&ctx.runtime.config, "aichat.wander.activeHoursStart")
+            .and_then(|v| v.as_integer()),
+        active_hours_end: cfg_path(&ctx.runtime.config, "aichat.wander.activeHoursEnd")
+            .and_then(|v| v.as_integer()),
+        min_gap_minutes: cfg_path(&ctx.runtime.config, "aichat.wander.minGapMinutes")
+            .and_then(|v| v.as_integer()),
+        min_runs_per_hour: cfg_path(&ctx.runtime.config, "aichat.wander.minRunsPerHour")
+            .and_then(|v| v.as_integer()),
+        max_runs_per_hour: cfg_path(&ctx.runtime.config, "aichat.wander.maxRunsPerHour")
+            .and_then(|v| v.as_integer()),
+    };
+
+    let decision = {
+        let guard = state_ref.lock().await;
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let mut rng_state = rand::random::<u64>();
+        state
+            .wander_store
+            .check_and_commit_schedule_tick(now_ms, &options, move || {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng_state >> 11) as f64 / (1u64 << 53) as f64
+            })
+            .await
+    };
+
+    if !decision.run {
+        return;
+    }
+
+    // タイムライン取得 (TS parity — timeline種別に応じたエンドポイント)
+    let timeline_kind = cfg_path(&ctx.runtime.config, "aichat.wander.timeline")
+        .and_then(|v| v.as_str())
+        .unwrap_or("hybrid")
+        .to_string();
+    let endpoint = match timeline_kind.as_str() {
+        "home" => "notes/timeline",
+        "local" => "notes/local-timeline",
+        "global" => "notes/global-timeline",
+        _ => "notes/hybrid-timeline",
+    };
+    let notes_limit = cfg_path(&ctx.runtime.config, "aichat.wander.notesLimit")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(30);
+
+    let notes: Vec<serde_json::Value> = match ctx
+        .runtime
+        .api
+        .api::<serde_json::Value>(endpoint, &serde_json::json!({ "limit": notes_limit }), true)
+        .await
+    {
+        Ok(serde_json::Value::Array(arr)) => arr,
+        _ => return,
+    };
+
+    // 候補フィルタ (TS parity — bot投稿/restricted/古いノート/自分を除外)
+    let max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.maxNoteAgeMinutes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(60)
+        * 60_000;
+    let self_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
+    let candidates: Vec<&serde_json::Value> = notes
+        .iter()
+        .filter(|note| {
+            let user = note.get("user");
+            let is_bot = user
+                .and_then(|u| u.get("isBot"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let user_id = user
+                .and_then(|u| u.get("id"))
+                .and_then(|i| i.as_str())
+                .unwrap_or("");
+            let visibility = note
+                .get("visibility")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let created_at = note.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
+            let age_ok = chrono::DateTime::parse_from_rfc3339(created_at)
+                .map(|dt| now_ms - dt.timestamp_millis() < max_age_ms)
+                .unwrap_or(false);
+            !is_bot
+                && !user_id.is_empty()
+                && user_id != self_id
+                && (visibility == "public" || visibility == "home")
+                && age_ok
+                && note
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    // 候補の詳細フィルタと準備 (TS executeWander parity)
+    struct PreparedCandidate {
+        note_id: String,
+        user_id: String,
+        username: String,
+        acct: String,
+        text: String,
+        can_react: bool,
+        can_reply: bool,
+        affinity_score: i64,
+    }
+
+    let heated_re = regex::Regex::new(
+        "(?:死にたい|消えたい|限界だ|ムカつく|許せない|炎上|晒し|ブロックした|通報した|訃報|葬式)",
+    )
+    .unwrap();
+
+    let reaction_max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.reactionMaxAgeMinutes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(180)
+        * 60_000;
+    let reply_max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.replyMaxAgeMinutes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(60)
+        * 60_000;
+    let user_react_cooldown_ms = cfg_path(
+        &ctx.runtime.config,
+        "aichat.wander.userReactionCooldownMinutes",
+    )
+    .and_then(|v| v.as_integer())
+    .unwrap_or(60)
+        * 60_000;
+    let user_reply_cooldown_min = cfg_path(
+        &ctx.runtime.config,
+        "aichat.wander.userReplyCooldownMinutes",
+    )
+    .and_then(|v| v.as_integer())
+    .unwrap_or(360);
+    let min_affinity = cfg_path(&ctx.runtime.config, "aichat.wander.minAffinity")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0);
+
+    let mut prepared: Vec<PreparedCandidate> = Vec::new();
+    {
+        let guard = state_ref.lock().await;
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let wander_state = state.wander_store.load().await;
+        let acted: std::collections::HashSet<&String> =
+            wander_state.acted_note_ids.iter().collect();
+
+        for note in &candidates {
+            let note_id = note
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string();
+            let user = note.get("user").cloned().unwrap_or_default();
+            let user_id = user
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string();
+            let username = user
+                .get("username")
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let host = user
+                .get("host")
+                .and_then(|h| h.as_str())
+                .map(|h| h.to_string());
+            let text = note
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            // TS parity の除外条件
+            if note.get("cw").is_some_and(|c| !c.is_null()) {
+                continue;
+            }
+            if note.get("replyId").is_some_and(|r| !r.is_null())
+                || note.get("renoteId").is_some_and(|r| !r.is_null())
+            {
+                continue;
+            }
+            if text.contains('@') {
+                continue;
+            }
+            if note.get("myReaction").is_some_and(|r| !r.is_null()) {
+                continue;
+            }
+            if acted.contains(&note_id) {
+                continue;
+            }
+            if state.history.find_by_post_id(&note_id).await.is_some()
+                || state
+                    .history
+                    .find_by_original_note_id(&note_id)
+                    .await
+                    .is_some()
+            {
+                continue;
+            }
+            let created_ms = note
+                .get("createdAt")
+                .and_then(|c| c.as_str())
+                .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            let age_ms = (now_ms - created_ms).max(0);
+            if age_ms > reaction_max_age_ms {
+                continue;
+            }
+
+            let acct = super::affinity_store::normalize_acct(&username, &host);
+            let user_ref = super::affinity_store::AffinityUserRef {
+                id: Some(user_id.clone()),
+                username: username.clone(),
+                host: host.clone(),
+                is_bot: false,
+            };
+            let entry = state.affinity_store.get_entry(&user_ref, false, None).await;
+            if entry.opted_out.unwrap_or(false) || entry.score < min_affinity {
+                continue;
+            }
+
+            let last_react = wander_state
+                .user_last_react_at
+                .get(&acct)
+                .copied()
+                .unwrap_or(0);
+            let last_reply = wander_state
+                .user_last_reply_at
+                .get(&acct)
+                .copied()
+                .unwrap_or(0);
+            let no_response_until = wander_state
+                .user_no_response_until
+                .get(&acct)
+                .copied()
+                .unwrap_or(0);
+            if no_response_until > now_ms {
+                continue;
+            }
+            let reply_cooldown_ms = if entry.score >= 30 {
+                user_reply_cooldown_min.min(180) * 60_000
+            } else {
+                user_reply_cooldown_min * 60_000
+            };
+
+            let is_heated = heated_re.is_match(&text);
+            let can_react = now_ms - last_react >= user_react_cooldown_ms;
+            let can_reply = !is_heated
+                && age_ms <= reply_max_age_ms
+                && entry.score >= 0
+                && now_ms - last_reply >= reply_cooldown_ms;
+
+            if !can_react && !can_reply {
+                continue;
+            }
+            prepared.push(PreparedCandidate {
+                note_id,
+                user_id,
+                username,
+                acct,
+                text,
+                can_react,
+                can_reply,
+                affinity_score: entry.score,
+            });
+        }
+    }
+
+    if prepared.is_empty() {
+        return;
+    }
+
+    // 最大候補数で切る (TS parity — pick は affinity 重み付き)
+    prepared.sort_by(|a, b| b.affinity_score.cmp(&a.affinity_score));
+    prepared.truncate(10);
+
+    // LLM 意思決定 (structured json — TS parity)
+    let candidates_payload: Vec<serde_json::Value> = prepared
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            serde_json::json!({
+                "index": i,
+                "acct": c.acct,
+                "text": c.text.chars().take(300).collect::<String>(),
+                "canReact": c.can_react,
+                "canReply": c.can_reply,
+            })
+        })
+        .collect();
+
+    let wander_template = super::prompt_templates::default_template("wander").unwrap_or("");
+    let playbook_text = {
+        let guard = state_ref.lock().await;
+        guard
+            .as_ref()
+            .map(|st| st.playbook_loader.load())
+            .unwrap_or_default()
+    };
+    let system_prompt = format!(
+        "{}\n\n{}\n\n【固定出力要件】必ずJSON1つだけを返してください。",
+        playbook_text, wander_template
+    );
+    let user_payload = serde_json::json!({
+        "candidates": candidates_payload,
+    });
+
+    let guard_llm = Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
+        PathBuf::from(&ctx.runtime.config.bot.memory_dir).join("aichat-llm-usage.json"),
+        0,
+        5,
+        30,
+        true,
+    ));
+    let decision_json = super::structured_llm::call_structured_json(
+        ctx,
+        &guard_llm,
+        &super::structured_llm::StructuredCallOptions {
+            system: system_prompt,
+            user: serde_json::to_string(&user_payload).unwrap_or_default(),
+            user_content: None,
+            max_tokens: 800,
+            timeout_ms: Some(30_000),
+            temperature: Some(0.7),
+            json_mode: None,
+        },
+    )
+    .await;
+    let Some(decision_json) = decision_json else {
+        return;
+    };
+    let decision = super::wander::parse_wander_decision(
+        &serde_json::Value::Object(decision_json),
+        prepared.len(),
+    );
+
+    // アクション実行 (TS parity — budget capped)
+    let max_reactions = cfg_path(&ctx.runtime.config, "aichat.wander.maxReactionsPerRun")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(3) as usize;
+    let mut acted_ids: Vec<String> = Vec::new();
+    let mut reacted_accts: Vec<String> = Vec::new();
+    let mut replied_accts: Vec<String> = Vec::new();
+    let mut used_emojis: Vec<String> = Vec::new();
+    let mut recent_items: Vec<super::wander_store::WanderRecentItem> = Vec::new();
+    let now_iso = chrono::Utc::now().to_rfc3339();
+
+    for (index, emoji) in decision.reactions.iter().take(max_reactions) {
+        let Some(candidate) = prepared.get(*index) else {
+            continue;
+        };
+        if !candidate.can_react {
+            continue;
+        }
+        let result = ctx
+            .runtime
+            .api
+            .create_reaction(
+                &candidate.note_id,
+                &ai_misskey::types::Reaction::Unicode(emoji.clone()),
+            )
+            .await;
+        if result.is_ok() {
+            acted_ids.push(candidate.note_id.clone());
+            reacted_accts.push(candidate.acct.clone());
+            used_emojis.push(emoji.clone());
+            recent_items.push(super::wander_store::WanderRecentItem {
+                at: now_iso.clone(),
+                kind: "react".to_string(),
+                target_acct: Some(candidate.acct.clone()),
+                summary: format!("{} へ {}", candidate.acct, emoji),
+            });
+        }
+    }
+
+    if let Some(reply) = &decision.reply {
+        if let Some(candidate) = prepared.get(reply.index) {
+            if candidate.can_reply {
+                let result = ctx
+                    .runtime
+                    .api
+                    .create_note(ai_misskey::CreateNote {
+                        text: Some(reply.text.clone()),
+                        reply_id: Some(candidate.note_id.clone()),
+                        ..Default::default()
+                    })
+                    .await;
+                if result.is_ok() {
+                    acted_ids.push(candidate.note_id.clone());
+                    replied_accts.push(candidate.acct.clone());
+                    recent_items.push(super::wander_store::WanderRecentItem {
+                        at: now_iso.clone(),
+                        kind: "reply".to_string(),
+                        target_acct: Some(candidate.acct.clone()),
+                        summary: reply.text.chars().take(80).collect(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 自律投稿 (TS parity — cooldown + probability gate)
+    if let Some(post) = &decision.post {
+        let posts_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enablePosts")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if posts_enabled {
+            let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
+                choices: p.choices.clone(),
+                multiple: Some(p.multiple),
+                expires_at: None,
+                expired_after: None,
+            });
+            let result = ctx
+                .runtime
+                .api
+                .create_note(ai_misskey::CreateNote {
+                    text: Some(post.text.clone()),
+                    poll,
+                    ..Default::default()
+                })
+                .await;
+            if result.is_ok() {
+                recent_items.push(super::wander_store::WanderRecentItem {
+                    at: now_iso.clone(),
+                    kind: "post".to_string(),
+                    target_acct: None,
+                    summary: post.text.chars().take(80).collect(),
+                });
+            }
+        }
+    }
+
+    // 状態記録 (TS recordActions parity)
+    {
+        let guard = state_ref.lock().await;
+        if let Some(state) = guard.as_ref() {
+            state
+                .wander_store
+                .record_actions(&super::wander_store::RecordActionsParams {
+                    now_ms,
+                    last_post_at: decision.post.as_ref().map(|_| now_iso.clone()),
+                    recent_items,
+                    acted_note_ids: acted_ids,
+                    replied_accts,
+                    reacted_accts,
+                    used_emojis,
+                })
+                .await;
+        }
+    }
+}
+
 impl AichatModule {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -209,15 +683,14 @@ impl Module for AichatModule {
         // 定期タスク — wander ティックとセッションスイープ (TS parity)
         ctx.every(Duration::from_secs(WANDER_TICK_SECS), {
             let state_ref = self.state.clone();
-            move |_ctx| {
+            move |ctx2| {
                 let state_ref = state_ref.clone();
                 async move {
-                    let guard = state_ref.lock().await;
-                    if guard.is_some() {
-                        drop(guard);
-                        // wander tick の実行 (スケジューラ判定のみ —
-                        // 実行面はランタイムの api と結合するためここでは判定まで)
+                    let has_state = state_ref.lock().await.is_some();
+                    if !has_state {
+                        return;
                     }
+                    run_wander_tick(&ctx2, &state_ref).await;
                 }
             }
         });
