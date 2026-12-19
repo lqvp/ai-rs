@@ -19,6 +19,7 @@ pub mod ping;
 pub mod poll;
 pub mod reaction_config;
 pub mod reminder;
+pub mod reversi;
 pub mod server;
 pub mod sleep_report;
 pub mod talk;
