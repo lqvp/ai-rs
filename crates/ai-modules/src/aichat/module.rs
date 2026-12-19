@@ -20,7 +20,7 @@ use super::session_lifecycle::{
 };
 use super::turn_controller::SessionTurnController;
 use super::wander_store::WanderStore;
-use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
+use ai_core::{ContextResult, InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -318,6 +318,79 @@ impl Module for AichatModule {
 
         // LLM パイプライン (TS index.ts mention hook の parity)
         self.handle_chat_message(ctx, msg).await
+    }
+
+    /// 返信継続 (TS reply subscription parity)。
+    /// ボットの返信へのリプライは同じセッションで会話を継続する
+    async fn on_context_reply(
+        &self,
+        ctx: &ModuleContext,
+        _key: Option<&str>,
+        msg: &Message,
+        _data: Option<&serde_json::Value>,
+    ) -> anyhow::Result<ContextResult> {
+        if self.with_state(|_| ()).await.is_none() {
+            return Ok(ContextResult::Pass);
+        }
+        let text = msg.text.clone().unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(ContextResult::Pass);
+        }
+
+        // エンゲージメントコマンド (TS parity — 継続中も終了/オプトアウトは効く)
+        let normalized = normalized_command_text(&text);
+        if is_opt_out_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "分かりました。今後はメンションされても反応しないようにしますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(ContextResult::handled());
+        }
+        if is_chat_end_command(&normalized) {
+            crate::util::reply_note(
+                ctx,
+                msg,
+                "はい、ここで会話を終わりにしますね。".to_string(),
+                None,
+            )
+            .await?;
+            return Ok(ContextResult::handled());
+        }
+
+        // 無視判定
+        {
+            let guard = self.state.lock().await;
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                if should_ignore_before_llm(
+                    &user_ref,
+                    &msg.user_id,
+                    false,
+                    &state.affinity_store,
+                    None,
+                    &[],
+                    true,
+                )
+                .await
+                {
+                    return Ok(ContextResult::handled());
+                }
+            }
+        }
+
+        // mention と同じパイプラインで処理 (セッションは replyId から解決される)
+        match self.handle_chat_message(ctx, msg).await? {
+            MentionResult::Handled { .. } => Ok(ContextResult::handled()),
+            _ => Ok(ContextResult::Pass),
+        }
     }
 }
 
@@ -782,6 +855,25 @@ impl AichatModule {
             now_ms,
             &llm_cfg,
         );
+        // 返信継続の subscribe (TS subscribeReply parity)
+        {
+            let now = chrono::Utc::now().timestamp_millis();
+            let doc = ai_store::models::ContextDoc {
+                module: MODULE_KEY.to_string(),
+                key: update.session.session_id.clone(),
+                is_chat: msg.is_chat,
+                target_id: reply_id.clone(),
+                data: Some(serde_json::json!({
+                    "sessionId": update.session.session_id.clone(),
+                })),
+                created_at: now,
+                expires_at: Some(now + TIMEOUT_TIME_MS),
+            };
+            if let Err(e) = ctx.runtime.store.save_context(&doc).await {
+                tracing::warn!(error = %e, "failed to save aichat context");
+            }
+        }
+
         if history_repo
             .find_by_session_id(update.session.session_id.as_deref().unwrap_or(""))
             .await
