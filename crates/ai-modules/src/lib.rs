@@ -5,6 +5,7 @@ pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;
 pub mod dice;
+pub mod emoji;
 pub mod emoji_react;
 pub mod follow;
 pub mod fortune;
@@ -43,30 +44,34 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     // poll, earthquake_warning, kiatsu, weather, time-signal, info, update-checker
     vec![
         core::CoreModule::new(),
+        // aichat/misskey-actions は未移植 — 移植時にここへ挿入する
+        reminder::ReminderModule::new(),
         reaction_config::ReactionConfigModule::new(),
+        talk::TalkModule::new(),
         check_custom_emojis::CheckCustomEmojisModule::new(),
+        emoji::EmojiModule::new(),
         emoji_react::EmojiReactModule::new(),
+        fortune::FortuneModule::new(),
         guessing_game::GuessingGameModule::new(),
         kazutori::KazutoriModule::new(),
-        reminder::ReminderModule::new(),
-        fortune::FortuneModule::new(),
+        // reversi は未マージ — マージ後にここへ挿入する
         timer::TimerModule::new(),
-        talk::TalkModule::new(),
         dice::DiceModule::new(),
         ping::PingModule::new(),
-        weather::WeatherModule::new(),
         welcome::WelcomeModule::new(),
         server::ServerModule::new(),
         follow::FollowModule::new(),
         birthday::BirthdayModule::new(),
         valentine::ValentineModule::new(),
+        keyword::KeywordModule::new(),
+        maze::MazeModule::new(),
+        chart::ChartModule::new(),
         sleep_report::SleepReportModule::new(),
         noting::NotingModule::new(),
         poll::PollModule::new(),
+        // earthquake_warning/kiatsu は未マージ — マージ後にここへ挿入する
+        weather::WeatherModule::new(),
         time_signal::TimeSignalModule::new(),
-        chart::ChartModule::new(),
-        maze::MazeModule::new(),
-        keyword::KeywordModule::new(),
         info::InfoModule::new(),
         update_checker::UpdateCheckerModule::new(),
     ]
