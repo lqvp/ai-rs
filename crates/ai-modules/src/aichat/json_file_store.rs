@@ -104,14 +104,22 @@ where
     }
 
     /// 破損検知つき再読込 (TS reloadIfChanged parity)
-    async fn reload_if_changed(inner: &mut StoreInner<T>, path: &PathBuf, create_default: &(dyn Fn() -> T + Send + Sync), strict: bool, reset_on_corrupt: bool) -> Result<(), String> {
+    async fn reload_if_changed(
+        inner: &mut StoreInner<T>,
+        path: &PathBuf,
+        create_default: &(dyn Fn() -> T + Send + Sync),
+        strict: bool,
+        reset_on_corrupt: bool,
+    ) -> Result<(), String> {
         let sig = Self::file_signature(path);
         let Some(sig) = sig else {
             // ファイルが存在しない/通常ファイルでない
             let exists = path.exists();
             if !exists {
                 if inner.state.is_none() {
-                    inner.state = Some((inner.normalize)(serde_json::to_value(create_default()).unwrap_or_default()));
+                    inner.state = Some((inner.normalize)(
+                        serde_json::to_value(create_default()).unwrap_or_default(),
+                    ));
                 }
                 inner.last_stat = None;
                 inner.corrupted_on_disk = false;
@@ -125,7 +133,9 @@ where
                 ));
             }
             if inner.state.is_none() {
-                inner.state = Some((inner.normalize)(serde_json::to_value(create_default()).unwrap_or_default()));
+                inner.state = Some((inner.normalize)(
+                    serde_json::to_value(create_default()).unwrap_or_default(),
+                ));
             }
             return Ok(());
         };
@@ -142,7 +152,9 @@ where
                     return Err(format!("読み込み失敗: {e}"));
                 }
                 if inner.state.is_none() {
-                    inner.state = Some((inner.normalize)(serde_json::to_value(create_default()).unwrap_or_default()));
+                    inner.state = Some((inner.normalize)(
+                        serde_json::to_value(create_default()).unwrap_or_default(),
+                    ));
                 }
                 inner.last_stat = Some(sig);
                 return Ok(());
@@ -166,10 +178,14 @@ where
                 }
                 inner.corrupted_on_disk = true;
                 if reset_on_corrupt {
-                    inner.state = Some((inner.normalize)(serde_json::to_value(create_default()).unwrap_or_default()));
+                    inner.state = Some((inner.normalize)(
+                        serde_json::to_value(create_default()).unwrap_or_default(),
+                    ));
                     inner.corrupted_on_disk = false;
                 } else if inner.state.is_none() {
-                    inner.state = Some((inner.normalize)(serde_json::to_value(create_default()).unwrap_or_default()));
+                    inner.state = Some((inner.normalize)(
+                        serde_json::to_value(create_default()).unwrap_or_default(),
+                    ));
                 }
                 inner.last_stat = Some(sig);
                 if strict && inner.corrupted_on_disk {
@@ -191,30 +207,48 @@ where
         }
         let tmp = path.with_extension("tmp");
         let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-        tokio::fs::write(&tmp, body).await.map_err(|e| e.to_string())?;
-        tokio::fs::rename(&tmp, path).await.map_err(|e| e.to_string())?;
+        tokio::fs::write(&tmp, body)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::rename(&tmp, path)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     /// 現在値の読み出し (TS load parity)
     pub async fn load(&self) -> Result<T, String> {
         let mut inner = self.inner.lock().await;
-        Self::reload_if_changed(&mut inner, &self.file_path, self.create_default.as_ref(), false, self.reset_on_corrupt).await?;
+        Self::reload_if_changed(
+            &mut inner,
+            &self.file_path,
+            self.create_default.as_ref(),
+            false,
+            self.reset_on_corrupt,
+        )
+        .await?;
         Ok(inner.state.clone().expect("state initialized"))
     }
 
     /// 直列化された更新 (TS update parity)。
     /// mutator は (next, write) を返す — write=false なら永続化しない
-    pub async fn update<R>(
-        &self,
-        mutator: impl FnOnce(&mut T) -> (R, bool),
-    ) -> Result<R, String> {
+    pub async fn update<R>(&self, mutator: impl FnOnce(&mut T) -> (R, bool)) -> Result<R, String> {
         let mut inner = self.inner.lock().await;
-        Self::reload_if_changed(&mut inner, &self.file_path, self.create_default.as_ref(), true, self.reset_on_corrupt).await?;
+        Self::reload_if_changed(
+            &mut inner,
+            &self.file_path,
+            self.create_default.as_ref(),
+            true,
+            self.reset_on_corrupt,
+        )
+        .await?;
         if inner.corrupted_on_disk {
             return Err(format!(
                 "破損状態の {} への更新を中止しました（手動修正待ち）",
-                self.file_path.file_name().unwrap_or_default().to_string_lossy()
+                self.file_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
             ));
         }
         let mut working = inner.state.clone().expect("state initialized");

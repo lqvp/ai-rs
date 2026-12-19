@@ -136,13 +136,9 @@ pub struct OpenaiToolCallFunction {
 #[serde(tag = "role")]
 pub enum OpenaiMessage {
     #[serde(rename = "system")]
-    System {
-        content: OpenaiContent,
-    },
+    System { content: OpenaiContent },
     #[serde(rename = "user")]
-    User {
-        content: OpenaiContent,
-    },
+    User { content: OpenaiContent },
     #[serde(rename = "assistant")]
     Assistant {
         content: Option<OpenaiContent>,

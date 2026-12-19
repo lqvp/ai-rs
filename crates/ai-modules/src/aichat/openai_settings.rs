@@ -53,7 +53,9 @@ pub fn resolve_openai_settings(ctx: &ModuleContext) -> OpenaiSettings {
         api_key: get_str("apiKey"),
         temperature: get_f64("temperature"),
         max_tokens: get_f64("maxTokens").map(|v| v as u32),
-        timeout_ms: get_f64("timeoutMs").map(|v| v as u64).unwrap_or(DEFAULT_TIMEOUT_MS),
+        timeout_ms: get_f64("timeoutMs")
+            .map(|v| v as u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS),
     }
 }
 
