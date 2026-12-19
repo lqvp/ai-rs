@@ -77,7 +77,7 @@ pub struct AichatState {
     pub safety_controller: AutonomySafetyController,
     pub turn_controller: SessionTurnController,
     pub presence_signaler: Arc<PresenceSignaler>,
-    pub session_locks: SessionLocks,
+    pub session_locks: Arc<SessionLocks>,
     pub in_flight_notes: InFlightNotes,
 }
 
@@ -641,11 +641,9 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                     .and_then(|n| n.get("visibility"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("public");
-                let reply_visibility = if target_visibility == "home" {
-                    "home"
-                } else {
-                    "public"
-                };
+                // 対象の visibility をそのまま継承する (2値化すると followers 等で
+                // 公開範囲が広がってしまう — hardening)
+                let reply_visibility = target_visibility;
                 let append_hashtag = cfg_path(&ctx.runtime.config, "aichat.wander.appendHashtag")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
@@ -662,6 +660,27 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                             text: Some(final_text.clone()),
                             reply_id: Some(candidate.note_id.clone()),
                             visibility: Some(reply_visibility.to_string()),
+                            extra: {
+                                // specified への返信は visibleUserIds を引き継ぐ
+                                let mut extra = serde_json::Map::new();
+                                if reply_visibility == "specified" {
+                                    if let Some(ids) = candidates
+                                        .iter()
+                                        .find(|n| {
+                                            n.get("id").and_then(|i| i.as_str())
+                                                == Some(candidate.note_id.as_str())
+                                        })
+                                        .and_then(|n| n.get("visibleUserIds"))
+                                        .and_then(|v| v.as_array())
+                                    {
+                                        extra.insert(
+                                            "visibleUserIds".to_string(),
+                                            serde_json::Value::Array(ids.clone()),
+                                        );
+                                    }
+                                }
+                                extra
+                            },
                             ..Default::default()
                         })
                         .await;
@@ -895,7 +914,7 @@ impl Module for AichatModule {
             safety_controller: AutonomySafetyController::new(),
             turn_controller: SessionTurnController::new(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
-            session_locks: SessionLocks::new(),
+            session_locks: Arc::new(SessionLocks::new()),
             in_flight_notes: InFlightNotes::new(),
         };
         *self.state.lock().await = Some(state);
@@ -1156,15 +1175,20 @@ impl AichatModule {
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         // 連投 coalesce (TS index.ts parity — 設定で有効時のみ)
+        let coalesce_window_check = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0);
         let coalesce_enabled = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.enabled")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(true)
+            && coalesce_window_check > 0;
         let mut msg_owned = msg.clone();
         if coalesce_enabled {
             let coalesce_cfg = super::turn_controller::CoalesceConfig {
+                // TS parity — デフォルトは 0 (無効)。config.aichat.conversation.coalesceWindowMs 相当
                 coalesce_window_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
                     .and_then(|v| v.as_integer())
-                    .unwrap_or(1500) as u64,
+                    .unwrap_or(0) as u64,
                 coalesce_max_wait_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.maxWaitMs")
                     .and_then(|v| v.as_integer())
                     .unwrap_or(8000) as u64,
@@ -1235,6 +1259,27 @@ impl AichatModule {
         msg: &Message,
         now_ms: i64,
     ) -> anyhow::Result<MentionResult> {
+        // セッションロック (TS parity — 同一セッションの並行ターンを直列化し、
+        // history の read-modify-write 競合を防ぐ)
+        let session_lock = {
+            let guard = self.state.lock().await;
+            guard.as_ref().map(|st| {
+                // lock key は reply 継続なら reply_id、それ以外は user_id
+                let key = msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone());
+                let locks = st.session_locks.clone();
+                (locks, key)
+            })
+        };
+        let lock_arc = if let Some((locks, key)) = session_lock {
+            Some(locks.get_lock(&key).await)
+        } else {
+            None
+        };
+        let _turn_guard = match &lock_arc {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+
         let guard = self.state.lock().await;
         let Some(_state_ref) = guard.as_ref() else {
             return Ok(MentionResult::Pass);
