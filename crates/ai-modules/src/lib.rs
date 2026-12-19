@@ -11,6 +11,7 @@ pub mod kazutori;
 pub mod noting;
 pub mod ping;
 pub mod poll;
+pub mod reaction_config;
 pub mod reminder;
 pub mod server;
 pub mod sleep_report;
