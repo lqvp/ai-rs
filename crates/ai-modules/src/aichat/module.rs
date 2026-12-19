@@ -2098,21 +2098,33 @@ impl Module for AichatModule {
         // エンゲージメントコマンド — aichat終了/オプトアウト等 (TS parity)。
         // TS は extractedText (メンション除去済み) で判定するため同じ前処理をかける
         let normalized = normalized_command_text(&crate::util::extracted_text(&text));
-        if is_opt_out_command(&normalized) {
+        if is_opt_out_command(&normalized) || is_opt_in_command(&normalized) {
+            // TS engagement parity — affinity store へ永続化しないと
+            // 停止/再開が次のメンションに反映されない
+            let opted_out = is_opt_out_command(&normalized);
+            {
+                let guard = self.state.lock().await;
+                if let Some(state) = guard.as_ref() {
+                    let user_ref = super::affinity_store::AffinityUserRef {
+                        id: Some(msg.user_id.clone()),
+                        username: msg.username.clone(),
+                        host: msg.host.clone(),
+                        is_bot: false,
+                    };
+                    state
+                        .affinity_store
+                        .set_opted_out(&user_ref, opted_out, None)
+                        .await;
+                }
+            }
             crate::util::reply_note(
                 ctx,
                 msg,
-                "分かりました。今後はメンションされても反応しないようにしますね。".to_string(),
-                None,
-            )
-            .await?;
-            return Ok(MentionResult::handled());
-        }
-        if is_opt_in_command(&normalized) {
-            crate::util::reply_note(
-                ctx,
-                msg,
-                "分かりました。これからはまた反応しますね。".to_string(),
+                if opted_out {
+                    "藍チャットからの応答を停止しました。再開する場合は「aichat再開」と送ってください。".to_string()
+                } else {
+                    "藍チャットからの応答を再開しました。".to_string()
+                },
                 None,
             )
             .await?;
@@ -2662,12 +2674,27 @@ impl AichatModule {
                 match resolve_reply_session(&e, &msg_ref, false) {
                     ReplySessionResolution::Ok {
                         session,
+                        is_branch,
                         is_user_note_reply,
                         is_old_turn_reply,
                         ..
                     } => {
                         thread_reply_notice =
                             thread_reply_notice || is_user_note_reply || is_old_turn_reply;
+                        // 分岐時は timeline context を再取得 (TS parity —
+                        // 元の会話相手の投稿を別人の文脈として引き継がない)
+                        let mut session = session;
+                        if is_branch {
+                            session.timeline_context =
+                                super::note_context::fetch_initial_timeline_context(
+                                    &ctx.runtime.api,
+                                    msg.is_chat,
+                                    msg.reply_id.as_deref(),
+                                    &msg.user_id,
+                                    &msg.id,
+                                )
+                                .await;
+                        }
                         session
                     }
                     ReplySessionResolution::SnapshotMissing { .. } => e,

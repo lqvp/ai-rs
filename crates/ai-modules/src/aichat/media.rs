@@ -149,15 +149,20 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut too_large = false;
+        let mut read_error = false;
         while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else { break };
+            let Ok(chunk) = chunk else {
+                // 読み取り途中のエラー — 部分的な画像を成功扱いしない
+                read_error = true;
+                break;
+            };
             if buf.len() + chunk.len() > MAX_BYTES {
                 too_large = true;
                 break;
             }
             buf.extend_from_slice(&chunk);
         }
-        if too_large {
+        if too_large || read_error {
             continue;
         }
         let bytes = buf;
