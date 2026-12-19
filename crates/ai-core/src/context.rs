@@ -17,7 +17,7 @@ pub struct Runtime {
     pub store: Store,
     pub api: ApiClient,
     pub stream: Arc<StreamingClient>,
-    pub capabilities: CapabilityRegistry,
+    pub capabilities: Arc<CapabilityRegistry>,
     pub serifs: crate::serifs::Serifs,
     /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
     /// me() のリトライ成功が起動前提なので常に存在する。
@@ -65,7 +65,7 @@ impl Runtime {
             store,
             api,
             stream,
-            capabilities: CapabilityRegistry::new(),
+            capabilities: Arc::new(CapabilityRegistry::new()),
             serifs,
             module_states: std::sync::Mutex::new(Vec::new()),
             self_user_id: None,

@@ -210,11 +210,7 @@ impl Module for TimerModule {
         "timer"
     }
 
-    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        ctx.runtime
-            .capabilities
-            .register(Arc::new(TimerSetCapability))
-            .await;
+    async fn install(&self, _ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
         Ok(InstallOutcome::Active)
     }
 

@@ -76,8 +76,6 @@ pub struct AichatState {
     pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
     pub safety_controller: Arc<AutonomySafetyController>,
     pub turn_controller: SessionTurnController,
-    /// モジュール capability レジストリ (TS capabilityRegistry parity — オーケストレーター)
-    pub capability_registry: std::sync::Arc<ai_core::capability::CapabilityRegistry>,
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
     pub in_flight_notes: std::sync::Arc<InFlightNotes>,
@@ -1777,6 +1775,15 @@ impl Module for AichatModule {
                 })
                 .unwrap_or_default();
 
+        // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
+        crate::capabilities::register_all_capabilities(
+            ctx.runtime.clone(),
+            cfg_path(&ctx.runtime.config, "weather.place")
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| "東京都".to_string()),
+        )
+        .await;
+
         let state = AichatState {
             history: ChatHistoryRepository::new(
                 PathBuf::from(&memory_dir).join("aichat-hist.json"),
@@ -1821,18 +1828,7 @@ impl Module for AichatModule {
             },
             safety_controller: Arc::new(AutonomySafetyController::new()),
             turn_controller: SessionTurnController::new(),
-            capability_registry: {
-                let registry = std::sync::Arc::new(ai_core::capability::CapabilityRegistry::new());
-                crate::capabilities::register_all_capabilities(
-                    &registry,
-                    std::sync::Arc::new(ctx.runtime.store.clone()),
-                    cfg_path(&ctx.runtime.config, "weather.place")
-                        .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        .unwrap_or_else(|| "東京都".to_string()),
-                )
-                .await;
-                registry
-            },
+
             presence_signaler: Arc::new(PresenceSignaler::new()),
             session_locks: Arc::new(SessionLocks::new()),
             reply_markers: Arc::new(super::reaction_followup::UserReplyMarkers::new()),
@@ -3205,8 +3201,7 @@ impl AichatModule {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if orchestrator_enabled {
-                let guard = self.state.lock().await;
-                guard.as_ref().map(|st| {
+                {
                     let base_ctx = ai_core::capability::CapabilityExecutionContext {
                         is_master,
                         is_verified_master_user_id: is_master,
@@ -3223,13 +3218,15 @@ impl AichatModule {
                         cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
                             .and_then(|v| v.as_integer())
                             .unwrap_or(2) as usize;
-                    std::sync::Arc::new(ai_core::capability::CapabilityRuntime::new(
-                        st.capability_registry.clone(),
-                        base_ctx,
-                        Some(max_actions),
-                        None,
+                    Some(std::sync::Arc::new(
+                        ai_core::capability::CapabilityRuntime::new(
+                            ctx.runtime.capabilities.clone(),
+                            base_ctx,
+                            Some(max_actions),
+                            None,
+                        ),
                     ))
-                })
+                }
             } else {
                 None
             }

@@ -142,11 +142,7 @@ impl Module for FortuneModule {
         "fortune"
     }
 
-    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        ctx.runtime
-            .capabilities
-            .register(Arc::new(FortuneDrawCapability))
-            .await;
+    async fn install(&self, _ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
         Ok(InstallOutcome::Active)
     }
 

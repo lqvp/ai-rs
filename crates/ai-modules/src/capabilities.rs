@@ -130,6 +130,92 @@ impl Capability for FortuneCapability {
     }
 }
 
+/// timer_set — 単発タイマー (TS timer/index.ts parity)。
+/// runtime の永続タイマー機構で実際にスケジュールする
+pub struct TimerCapability {
+    pub runtime: std::sync::Arc<ai_core::context::Runtime>,
+}
+
+#[async_trait]
+impl Capability for TimerCapability {
+    fn name(&self) -> &'static str {
+        "timer_set"
+    }
+    fn module_name(&self) -> &'static str {
+        "timer"
+    }
+    fn risk(&self) -> CapabilityRisk {
+        CapabilityRisk::PrivateWrite
+    }
+    fn description(&self) -> &str {
+        "指定時間後に本人へ通知する一回限りのタイマーを設定します。最大24時間です。リマインダやtodoではなく、単発の時間経過通知だけに使ってください。"
+    }
+    fn examples(&self) -> Vec<String> {
+        vec![
+            "10分後に起こして".to_string(),
+            "1時間30分後に教えて".to_string(),
+        ]
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "hours": {"type": "integer", "minimum": 0, "maximum": 24, "description": "時間。省略時0"},
+                "minutes": {"type": "integer", "minimum": 0, "maximum": 1440, "description": "分。省略時0"},
+                "seconds": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "秒。省略時0"},
+            },
+            "required": [],
+        })
+    }
+    fn dedupe_key(&self, args: &serde_json::Value) -> serde_json::Value {
+        // durationMs 正規化 (TS getDedupeKey parity)
+        let num = |k: &str| args.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        match crate::timer::create_timer_spec(num("seconds"), num("minutes"), num("hours")) {
+            Some(spec) => serde_json::json!({"durationMs": spec.ms}),
+            None => args.clone(),
+        }
+    }
+    async fn execute(
+        &self,
+        ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let num = |k: &str| args.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        let Some(spec) =
+            crate::timer::create_timer_spec(num("seconds"), num("minutes"), num("hours"))
+        else {
+            return Ok(CapabilityResult::error(
+                "タイマー時間が不正です。1秒以上24時間以内で指定する必要があります。",
+            ));
+        };
+        // TS scheduleTimer parity — メンション経路と同じ永続タイマーペイロード
+        self.runtime
+            .set_timeout_with_persistence(
+                "timer",
+                std::time::Duration::from_millis(spec.ms),
+                Some(serde_json::json!({
+                    "isChat": ctx.is_chat,
+                    "msgId": ctx.msg_id,
+                    "userId": ctx.user_id,
+                    "time": spec.label,
+                    "visibility": ctx.visibility,
+                    "visibleUserIds": ctx.visible_user_ids,
+                })),
+            )
+            .await;
+        let mut result = CapabilityResult::ok(format!(
+            "{}後に通知するタイマーを設定しました。",
+            spec.label
+        ));
+        result.data = Some(serde_json::json!({
+            "durationMs": spec.ms,
+            "durationLabel": spec.label,
+            "target": if ctx.is_chat { "chat" } else { "note_reply" },
+        }));
+        Ok(result)
+    }
+}
+
 /// weather_get_forecast — 天気予報 (TS weather/index.ts parity)
 pub struct WeatherCapability {
     pub default_place: String,
@@ -304,16 +390,25 @@ impl Capability for KiatsuCapability {
 }
 
 /// 全 capability をレジストリへ登録する (TS ModuleCapabilityRegistry parity)
+/// 全 capability を runtime の共有レジストリへ登録する。
+/// dice/fortune/timer/weather/kiatsu — TS 各モジュールの getModuleCapabilities parity
 pub async fn register_all_capabilities(
-    registry: &ai_core::capability::CapabilityRegistry,
-    store: std::sync::Arc<ai_store::Store>,
+    runtime: std::sync::Arc<ai_core::context::Runtime>,
     default_weather_place: String,
 ) {
     use std::sync::Arc;
+    let registry = &runtime.capabilities;
     registry.register(Arc::new(DiceCapability)).await;
     registry.register(Arc::new(FortuneCapability)).await;
     registry
-        .register(Arc::new(KiatsuCapability { store }))
+        .register(Arc::new(TimerCapability {
+            runtime: runtime.clone(),
+        }))
+        .await;
+    registry
+        .register(Arc::new(KiatsuCapability {
+            store: std::sync::Arc::new(runtime.store.clone()),
+        }))
         .await;
     registry
         .register(Arc::new(WeatherCapability {
