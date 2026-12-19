@@ -45,7 +45,7 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     // poll, earthquake_warning, kiatsu, weather, time-signal, info, update-checker
     vec![
         core::CoreModule::new(),
-        // aichat/misskey-actions は未移植 — 移植時にここへ挿入する
+        aichat::module::AichatModule::new(),
         reminder::ReminderModule::new(),
         reaction_config::ReactionConfigModule::new(),
         talk::TalkModule::new(),

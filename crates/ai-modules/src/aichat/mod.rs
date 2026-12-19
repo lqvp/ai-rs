@@ -40,3 +40,5 @@ pub mod wander;
 pub mod wander_scheduler;
 pub mod wander_store;
 pub mod web;
+
+pub mod module;
