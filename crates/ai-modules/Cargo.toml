@@ -22,6 +22,7 @@ unicode-segmentation = "1"
 rand.workspace = true
 reqwest.workspace = true
 sysinfo = "0.33"
+lindera = { version = "7", features = ["embed-ipadic"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
