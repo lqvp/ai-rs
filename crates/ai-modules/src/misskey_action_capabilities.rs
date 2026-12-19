@@ -658,13 +658,13 @@ impl UnrenoteCapability {
 define_write_capability!(
     ReactCapability,
     "misskey_react_note",
-    "botアカウントで指定ノートにリアクションします。master本人が明示したときだけ使ってください。",
-    ["このノートにリアクションして"],
+    "botアカウントで指定ノートにリアクションを付けます。master本人が絵文字と対象を明示したときだけ使ってください。",
+    ["このノートに👍を付けて", "このノートに :love: を付けて"],
     json!({
         "type": "object",
         "properties": {
             "noteId": note_id_args("リアクションするノートID")["noteId"],
-            "reaction": {"type": "string", "minLength": 1, "maxLength": MAX_EMOJI_CHARS, "description": "リアクション文字列。Unicode絵文字または :カスタム絵文字名: 形式。"},
+            "reaction": {"type": "string", "minLength": 1, "maxLength": MAX_EMOJI_CHARS, "description": "Unicode絵文字、または :custom_emoji: 形式。"},
         },
         "required": ["noteId", "reaction"],
     }),
@@ -709,8 +709,8 @@ impl ReactCapability {
 define_write_capability!(
     UnreactCapability,
     "misskey_unreact_note",
-    "botアカウントによる指定ノートのリアクションを取り消します。master本人が明示したときだけ使ってください。",
-    ["このノートのリアクションを取り消して"],
+    "botアカウントが付けたノートのリアクションを解除します。master本人が明示したときだけ使ってください。",
+    ["このノートのリアクションを外して"],
     json!({"type": "object", "properties": note_id_args("リアクション解除するノートID"), "required": ["noteId"]}),
     CapabilityRisk::PublicWrite,
     exec_unreact
