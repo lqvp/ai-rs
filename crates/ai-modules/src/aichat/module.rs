@@ -466,9 +466,15 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
 
     let guard_llm = Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
         PathBuf::from(&ctx.runtime.config.bot.memory_dir).join("aichat-llm-usage.json"),
-        0,
-        5,
-        30,
+        cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(1000),
+        cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(5),
+        cfg_path(&ctx.runtime.config, "aichat.llmGuard.errorBackoffMinutes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(30),
         true,
     ));
     let decision_json = super::structured_llm::call_structured_json(
@@ -895,6 +901,38 @@ impl Module for AichatModule {
             return Ok(MentionResult::Pass);
         }
 
+        // 起動ゲート (TS mentionHook parity) —
+        // ボット名キーワードを含むか、裸の先頭メンションの場合のみ aichat が応答する。
+        // それ以外のメンションは後続モジュール (ping/dice等) のコマンドとして素通しする
+        let bot_names: Vec<String> = ctx.runtime.config.bot.names.clone();
+        let keywords: Vec<String> = std::iter::once(MODULE_KEY.to_string())
+            .chain(bot_names.iter().cloned())
+            .collect();
+        let server_host = ctx
+            .runtime
+            .config
+            .server
+            .host
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let is_bare_leading = ai_core::mentions::has_leading_mention_of(
+            &text,
+            ctx.runtime.bot_username.as_deref().unwrap_or_default(),
+            &server_host,
+        ) && text.split_whitespace().all(|tok| tok.starts_with('@'));
+        let command_text = text.to_lowercase();
+        let includes_keyword = keywords
+            .iter()
+            .filter(|k| !k.is_empty())
+            .any(|k| command_text.contains(&k.to_lowercase()));
+        if !is_bare_leading && !includes_keyword {
+            return Ok(MentionResult::Pass);
+        }
+
         // エンゲージメントコマンド — aichat終了/オプトアウト等 (TS parity)
         let normalized = normalized_command_text(&text);
         if is_opt_out_command(&normalized) {
@@ -955,6 +993,32 @@ impl Module for AichatModule {
         }
 
         // LLM パイプライン (TS index.ts mention hook の parity)
+        self.handle_chat_message(ctx, msg).await
+    }
+
+    /// fallback mention (TS fallbackMentionHook parity) —
+    /// respondToAllMentions/orchestrator 有効時は全メンションで会話を開始する
+    async fn on_fallback_mention(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+    ) -> anyhow::Result<MentionResult> {
+        if self.with_state(|_| ()).await.is_none() {
+            return Ok(MentionResult::Pass);
+        }
+        let orchestrator_enabled = cfg_path(&ctx.runtime.config, "aichat.orchestrator.enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let respond_all = cfg_path(&ctx.runtime.config, "aichat.respondToAllMentions")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !respond_all && !orchestrator_enabled {
+            return Ok(MentionResult::Pass);
+        }
+        let text = msg.text.clone().unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(MentionResult::Pass);
+        }
         self.handle_chat_message(ctx, msg).await
     }
 
@@ -1305,7 +1369,7 @@ impl AichatModule {
             PathBuf::from(&memory_dir2).join("aichat-llm-usage.json"),
             cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
                 .and_then(|v| v.as_integer())
-                .unwrap_or(0),
+                .unwrap_or(1000),
             cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
                 .and_then(|v| v.as_integer())
                 .unwrap_or(5),
@@ -1318,9 +1382,39 @@ impl AichatModule {
         let misskey_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.tools.misskey.enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+
+        // 第三者コンテキスト判定 (TS hasThirdPartyContext parity) —
+        // 引用/返信チェーン/履歴に他人の発言が混ざる場合は攻撃面になるため
+        // memory ツールとリアクションツールを無効化する
+        let memory_ref_re =
+            regex::Regex::new("(?i)(?:memory|メモリ|記憶|覚えて|覚えている|覚えてる|思い出して)")
+                .unwrap();
+        let history_items: &[super::types::ChatHistoryItem] =
+            prep.ai_chat.history.as_deref().unwrap_or(&[]);
+        let has_explicit_memory_reference = memory_ref_re.is_match(&prep.ai_chat.question)
+            || history_items.iter().rev().take(8).any(|item| {
+                if item.role != "user" || item.context_only == Some(true) {
+                    return false;
+                }
+                let is_direct_turn = item.speaker_user_id.as_deref() == Some(msg.user_id.as_str())
+                    || (item.speaker_user_id.is_none() && msg.is_chat);
+                is_direct_turn && memory_ref_re.is_match(&item.content)
+            });
+        let has_third_party_context = msg.quote_id.is_some()
+            || history_items.iter().any(|item| {
+                item.role == "user"
+                    && item.context_only == Some(true)
+                    && item
+                        .speaker_user_id
+                        .as_deref()
+                        .is_some_and(|id| id != msg.user_id)
+            });
+
         let memory_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.readEnabled")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(true)
+            && has_explicit_memory_reference
+            && !has_third_party_context;
 
         let provider_ctx = super::providers::openai::OpenaiProviderContext {
             integrations: &integrations,
@@ -1335,12 +1429,16 @@ impl AichatModule {
             allow_web_tools: web_tools_enabled,
             max_rounds: None,
             integrations_allow_misskey_tools: misskey_tools_enabled,
+            // TS parity — リアクションは master の直接依頼かつ
+            // 第三者コンテキストがない場合のみ許可 (注入経由のbot操作防止)
             misskey_allow_reaction: cfg_path(
                 &ctx.runtime.config,
                 "aichat.tools.misskey.allowReaction",
             )
             .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+            .unwrap_or(true)
+                && is_master
+                && !has_third_party_context,
             include_memory_tools: memory_tools_enabled,
             mcp_runtime: None,
             extra_system_sections: Vec::new(),
