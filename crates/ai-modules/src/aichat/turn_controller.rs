@@ -205,7 +205,6 @@ impl SessionTurnController {
             let remaining_cap = cfg
                 .coalesce_max_wait_ms
                 .saturating_sub(elapsed.max(0) as u64);
-            compute_dynamic_delay(&msg.text(), cfg.coalesce_window_ms).min(remaining_cap.max(1));
             let d = compute_dynamic_delay(&msg.text(), cfg.coalesce_window_ms)
                 .min(remaining_cap.max(1));
             // デバウンスタスクを (再)起動

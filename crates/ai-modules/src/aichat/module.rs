@@ -205,7 +205,10 @@ impl Module for AichatModule {
                     let guard = state_ref.lock().await;
                     if let Some(state) = guard.as_ref() {
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        let _ = state.history.find_expired(now_ms).await;
+                        // 期限切れセッションの削除 (TS sweepExpiredSessions parity)
+                        for expired in state.history.find_expired(now_ms).await {
+                            state.history.remove(&expired).await;
+                        }
                     }
                 }
             }
