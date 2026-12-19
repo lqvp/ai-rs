@@ -2,6 +2,7 @@
 resolver = "2"
 
 members = [
+    "crates/ai-render",
     "crates/ai",
     "crates/ai-core",
     "crates/ai-config",
