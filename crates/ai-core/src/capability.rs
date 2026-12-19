@@ -172,7 +172,14 @@ fn type_matches(value: &Value, type_name: Option<&str>) -> bool {
     match t {
         "string" => value.is_string(),
         "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        // TS Number.isInteger parity — 0.0 のような小数表記の整数も許容する
+        "integer" => {
+            value.as_i64().is_some()
+                || value.as_u64().is_some()
+                || value
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
         "boolean" => value.is_boolean(),
         "array" => value.is_array(),
         "object" => value.is_object(),
@@ -605,5 +612,24 @@ mod tests {
         assert!(issues
             .iter()
             .any(|i| i.contains("arguments.arr[0] は string")));
+    }
+
+    #[test]
+    fn validate_integer_accepts_float_zero() {
+        // TS Number.isInteger(0.0) === true parity — 小数表記の整数は許容
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"minutes": {"type": "integer", "minimum": 0}},
+        });
+        let issues = validate_capability_arguments(
+            &schema,
+            &serde_json::json!({"minutes": 1, "seconds_dummy": 0}),
+        );
+        let _ = issues;
+        let issues = validate_capability_arguments(&schema, &serde_json::json!({"minutes": 0.0}));
+        assert!(issues.is_empty(), "0.0 should be valid integer: {issues:?}");
+        // 真の小数は拒否
+        let issues = validate_capability_arguments(&schema, &serde_json::json!({"minutes": 1.5}));
+        assert!(!issues.is_empty());
     }
 }

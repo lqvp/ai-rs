@@ -169,7 +169,13 @@ impl Capability for TimerCapability {
     }
     fn dedupe_key(&self, args: &serde_json::Value) -> serde_json::Value {
         // durationMs 正規化 (TS getDedupeKey parity)
-        let num = |k: &str| args.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        // TS typeof args.x === 'number' parity — 0.0 のような小数表記も整数として読む
+        let num = |k: &str| {
+            args.get(k)
+                .and_then(|v| v.as_f64())
+                .map(|f| f as u64)
+                .unwrap_or(0)
+        };
         match crate::timer::create_timer_spec(num("seconds"), num("minutes"), num("hours")) {
             Some(spec) => serde_json::json!({"durationMs": spec.ms}),
             None => args.clone(),
@@ -180,7 +186,12 @@ impl Capability for TimerCapability {
         ctx: &CapabilityExecutionContext,
         args: serde_json::Value,
     ) -> anyhow::Result<CapabilityResult> {
-        let num = |k: &str| args.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        let num = |k: &str| {
+            args.get(k)
+                .and_then(|v| v.as_f64())
+                .map(|f| f as u64)
+                .unwrap_or(0)
+        };
         let Some(spec) =
             crate::timer::create_timer_spec(num("seconds"), num("minutes"), num("hours"))
         else {
