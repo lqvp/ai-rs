@@ -86,6 +86,8 @@ pub struct AichatState {
     pub reply_markers: Arc<super::reaction_followup::UserReplyMarkers>,
     /// ユーザーごとの追いリプ最終実行時刻 (クールダウン永続化)
     pub followup_store: Arc<super::reaction_followup::ReactionFollowUpStore>,
+    /// MCP クライアントマネージャ (TS parity — サーバー discovery をキャッシュ)
+    pub mcp_manager: Arc<super::mcp_tools::McpClientManager>,
 }
 
 /// ガードレール設定の構築 (config から aichat.guardrails.* を読む)
@@ -1266,6 +1268,7 @@ impl Module for AichatModule {
                 PathBuf::from(&ctx.runtime.config.bot.memory_dir)
                     .join("aichat-reaction-followup.json"),
             )),
+            mcp_manager: Arc::new(super::mcp_tools::McpClientManager::new()),
             llm_guard: Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
                 PathBuf::from(&memory_dir).join("aichat-llm-usage.json"),
                 cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
@@ -2004,7 +2007,35 @@ impl AichatModule {
                 && is_master
                 && !has_third_party_context,
             include_memory_tools: memory_tools_enabled,
-            mcp_runtime: None,
+            mcp_runtime: {
+                // MCP ランタイム構築 (TS parity — サーバー設定がある場合のみ。
+                // discovery はマネージャでキャッシュされる)
+                let servers: Option<
+                    std::collections::HashMap<String, super::mcp_tools::McpServerConfig>,
+                > = cfg_path(&ctx.runtime.config, "aichat.tools.mcpServers").and_then(|v| {
+                    let j = serde_json::to_value(v.clone()).ok()?;
+                    serde_json::from_value(j).ok()
+                });
+                match servers {
+                    Some(map) if !map.is_empty() => {
+                        let policy = super::mcp_tools::McpToolRuntimePolicy {
+                            is_master,
+                            has_third_party_context,
+                        };
+                        let manager = {
+                            let g = self.state.lock().await;
+                            g.as_ref().map(|st| st.mcp_manager.clone())
+                        };
+                        match manager {
+                            Some(mgr) => Some(Arc::new(
+                                super::mcp_tools::create_mcp_runtime(&map, &policy, &mgr).await,
+                            )),
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            },
             extra_system_sections: Vec::new(),
             misskey_api: None,
         };
