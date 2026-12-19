@@ -26,6 +26,28 @@ impl Friend {
         Self { doc, store }
     }
 
+    /// 新規 friend を作成して永続化する (TS 版はメッセージ受信時に作られる)。
+    pub async fn create(
+        store: &Store,
+        user: ai_store::models::FriendUser,
+    ) -> Result<Self, StoreError> {
+        let doc = FriendDoc {
+            user_id: user.id.clone(),
+            user,
+            love: 0,
+            married: false,
+            name: None,
+            last_interacted_at: chrono::Utc::now().timestamp_millis(),
+            per_modules_data: None,
+            today_love_increments: 0,
+            last_love_incremented_at: None,
+            transfer_code: None,
+            reversi_strength: None,
+        };
+        store.save_friend(&doc).await?;
+        Ok(Self::new(doc, store.clone()))
+    }
+
     /// user_id からロード。未登録なら None。
     pub async fn load(store: &Store, user_id: &str) -> Result<Option<Self>, StoreError> {
         Ok(store

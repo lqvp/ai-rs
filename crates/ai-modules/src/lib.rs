@@ -3,10 +3,12 @@
 pub mod birthday;
 pub mod core;
 pub mod dice;
+pub mod emoji_react;
 pub mod fortune;
 pub mod noting;
 pub mod ping;
 pub mod poll;
+pub mod reaction_config;
 pub mod server;
 pub mod sleep_report;
 pub mod time_signal;
@@ -29,6 +31,8 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
     // poll, earthquake_warning, kiatsu, weather, time-signal, info, update-checker
     vec![
         core::CoreModule::new(),
+        reaction_config::ReactionConfigModule::new(),
+        emoji_react::EmojiReactModule::new(),
         fortune::FortuneModule::new(),
         timer::TimerModule::new(),
         dice::DiceModule::new(),
