@@ -48,6 +48,15 @@ fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::V
     current
 }
 
+type ToolExecBox = Box<
+    dyn Fn(
+            &str,
+            &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+        + Send
+        + Sync,
+>;
+
 const MODULE_KEY: &str = "aichat";
 const WANDER_TICK_SECS: u64 = 5 * 60;
 const SESSION_SWEEP_SECS: u64 = 60;
@@ -58,7 +67,7 @@ pub struct AichatModule {
 
 pub struct AichatState {
     pub history: ChatHistoryRepository,
-    pub affinity_store: AffinityStore,
+    pub affinity_store: Arc<AffinityStore>,
     pub playbook_loader: PlaybookLoader,
     pub emoji_catalog: EmojiCatalog,
     pub wander_store: WanderStore,
@@ -164,12 +173,12 @@ impl Module for AichatModule {
             history: ChatHistoryRepository::new(
                 PathBuf::from(&memory_dir).join("aichat-hist.json"),
             ),
-            affinity_store: AffinityStore::with_options(
+            affinity_store: Arc::new(AffinityStore::with_options(
                 PathBuf::from(&memory_dir).join("aichat-affinity.json"),
                 ignore_threshold,
                 decay_idle_days,
                 decay_interval_days,
-            ),
+            )),
             playbook_loader: PlaybookLoader::new(playbook_path, Some(ai_name), Some(master_name)),
             emoji_catalog: EmojiCatalog::new(
                 PathBuf::from(&memory_dir).join("aichat-emojis-cache.json"),
@@ -617,12 +626,110 @@ impl AichatModule {
                 as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
         };
 
+        // memory ツール executor (TS index.ts parity — affinity/memory 両方のopt-outを確認)
+        let memory_exec_opt: Option<(
+            super::memory::memory_store::AichatMemoryStore,
+            Arc<super::affinity_store::AffinityStore>,
+        )> = {
+            let guard = self.state.lock().await;
+            guard.as_ref().and_then(|state| {
+                state
+                    .memory_store
+                    .clone()
+                    .map(|ms| (ms, state.affinity_store.clone()))
+            })
+        };
+        let memory_exec = memory_exec_opt
+            .as_ref()
+            .map(|(store, affinity)| -> ToolExecBox {
+                let store = store.clone();
+                let affinity = affinity.clone();
+                let closure_inner = move |name: &str, arguments: &str| {
+                    let store = store.clone();
+                    let affinity = affinity.clone();
+                    let name = name.to_string();
+                    let arguments = arguments.to_string();
+                    let fut = async move {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        // OpenaiToolCall を再構築して executor に渡す
+                        let call = super::types::OpenaiToolCall {
+                            id: format!("memory-{now}"),
+                            r#type: "function".to_string(),
+                            function: super::types::OpenaiToolCallFunction {
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                            },
+                        };
+                        // user参照解決 — 引数JSONから user を読み取り affinity で解決
+                        let user_ref_str = serde_json::from_str::<serde_json::Value>(&arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("user")
+                                    .and_then(|u| u.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .unwrap_or_default();
+                        let affinity2 = affinity.clone();
+                        let resolve_fut = async move {
+                            affinity2.resolve_user_reference(&user_ref_str).await.map(
+                                |(user_id, acct)| {
+                                    super::memory::memory_tools::MemoryToolUserResolution {
+                                        user_id,
+                                        acct: Some(acct),
+                                    }
+                                },
+                            )
+                        };
+                        let store2 = store.clone();
+                        let user_id_for_optout =
+                            serde_json::from_str::<serde_json::Value>(&arguments)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("user")
+                                        .and_then(|u| u.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_default();
+                        let affinity3 = affinity.clone();
+                        let optout_fut = async move {
+                            // userId 解決が必要 — 解決できなければ opted-out 扱いしない
+                            if let Some((uid, _)) =
+                                affinity3.resolve_user_reference(&user_id_for_optout).await
+                            {
+                                store2.is_memory_opted_out(&uid).await
+                                    || affinity3.is_user_opted_out(&uid).await
+                            } else {
+                                false
+                            }
+                        };
+                        super::memory::memory_tools::execute_memory_tool_call(
+                            &call,
+                            &store,
+                            resolve_fut,
+                            optout_fut,
+                            |_private| {},
+                            now,
+                        )
+                        .await
+                    };
+                    Box::pin(fut)
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = String> + Send + 'static>,
+                        >
+                };
+                Box::new(closure_inner)
+            });
+
         let result = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
             &files,
             &provider_ctx,
-            None,
+            if memory_tools_enabled {
+                memory_exec.as_deref()
+            } else {
+                None
+            },
             if misskey_tools_enabled {
                 Some(&misskey_exec)
             } else {

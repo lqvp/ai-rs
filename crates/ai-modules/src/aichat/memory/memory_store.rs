@@ -128,6 +128,7 @@ pub struct MemoryUpsertResult {
     pub skipped: usize,
 }
 
+#[derive(Clone)]
 pub struct AichatMemoryStore {
     store: Arc<JsonFileStore<AichatMemoryFile>>,
 }
