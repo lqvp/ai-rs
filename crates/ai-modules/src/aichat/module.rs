@@ -1100,11 +1100,9 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         &guard_llm,
         &super::structured_llm::StructuredCallOptions {
             system: system_prompt,
-            user: if wander_user_content.is_some() {
-                String::new()
-            } else {
-                serde_json::to_string(&user_payload).unwrap_or_default()
-            },
+            // user には常にペイロードを入れる — 画像付きリクエスト失敗時の
+            // 画像なしリトライがこの文字列で再送されるため
+            user: serde_json::to_string(&user_payload).unwrap_or_default(),
             user_content: wander_user_content,
             max_tokens: 800,
             timeout_ms: Some(30_000),
@@ -1753,6 +1751,12 @@ impl Module for AichatModule {
                     let path = PathBuf::from(&memory_dir2).join(file_name);
                     match std::fs::read_to_string(&path) {
                         Ok(raw) => {
+                            if serde_json::from_str::<serde_json::Value>(&raw).is_err() {
+                                // TS parity — JSON.parse 失敗は catch され retryable 扱い。
+                                // 修復後の再起動で再移行できるよう完了マークを付けない
+                                retryable_read_failure = true;
+                                tracing::warn!(%file_name, "legacy memory migration source parse failed");
+                            }
                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
                                 if file_name == "memory.json" {
                                     imported.extend(
@@ -2010,8 +2014,9 @@ impl Module for AichatModule {
             return Ok(MentionResult::Pass);
         }
 
-        // エンゲージメントコマンド — aichat終了/オプトアウト等 (TS parity)
-        let normalized = normalized_command_text(&text);
+        // エンゲージメントコマンド — aichat終了/オプトアウト等 (TS parity)。
+        // TS は extractedText (メンション除去済み) で判定するため同じ前処理をかける
+        let normalized = normalized_command_text(&crate::util::extracted_text(&text));
         if is_opt_out_command(&normalized) {
             crate::util::reply_note(
                 ctx,
@@ -2203,6 +2208,42 @@ impl Module for AichatModule {
                 )
                 .await
                 {
+                    return Ok(MentionResult::handled());
+                }
+            }
+        }
+        // followingOnly ゲート (TS parity — startNewConversation は fallback 経路でも
+        // フォローしていないユーザーを拒否する)
+        {
+            let require_following = cfg_path(&ctx.runtime.config, "aichat.followingOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if require_following && !check_is_master(ctx, msg) {
+                let bot_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
+                let is_following = if msg.user_id == bot_id {
+                    true
+                } else {
+                    ctx.runtime
+                        .api
+                        .api::<serde_json::Value>(
+                            "users/relation",
+                            &serde_json::json!({ "userId": msg.user_id }),
+                            true,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("isFollowing").and_then(|x| x.as_bool()))
+                        .unwrap_or(false)
+                };
+                if !is_following {
+                    tracing::info!(user = %msg.user_id, "user is not following; fallback aichat rejected");
+                    crate::util::reply_note(
+                        ctx,
+                        msg,
+                        "あなたはaichatを実行する権限がありません。".to_string(),
+                        None,
+                    )
+                    .await?;
                     return Ok(MentionResult::handled());
                 }
             }
@@ -3161,6 +3202,15 @@ impl AichatModule {
                 };
                 Box::new(closure_inner)
             });
+
+        // 生成前にセッションを永続化 (TS parity — 初回生成中の割り込みも
+        // 同じセッションへ乗せるため、応答完了を待たずに保存する。
+        // 中断された場合でもユーザー発言が履歴に残り、後続ターンがそれを踏まえて再生成する)
+        if exist.session_id.is_some() {
+            history_repo.update(&exist).await;
+        } else {
+            history_repo.insert(exist.clone()).await;
+        }
 
         // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
         let cancel_token = self.turn_controller.begin_generation(&turn_key).await;

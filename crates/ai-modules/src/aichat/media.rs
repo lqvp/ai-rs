@@ -117,8 +117,16 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         }
     }
 
+    // リダイレクト先もローカルアドレスでないか検証する (TS beforeRedirect parity)
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if url_is_blocked(attempt.url().as_str()) {
+                attempt.error("refusing to follow redirect to local address")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .ok()?;
     for url in attempts {
