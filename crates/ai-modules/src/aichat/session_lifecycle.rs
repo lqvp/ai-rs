@@ -105,6 +105,9 @@ pub fn resolve_reply_session(
 
             target_session = AiChatHist {
                 session_id: Some(uuid::Uuid::new_v4().to_string()),
+                // 分岐はまだ投稿していない — 元の会話の postId を引き継ぐと
+                // postId 参照で元の会話と混線するためクリアする
+                post_id: String::new(),
                 post_ids: Some(Vec::new()),
                 owner_user_id: Some(msg.user_id.clone()),
                 owner_acct: Some(normalize_acct(&msg.username, &msg.host)),

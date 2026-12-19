@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 
 /// 学習済みキーワード。keyword → learnedAt (epoch ms)
 #[derive(Serialize, Deserialize, Default)]
-struct LearnedKeywords {
-    entries: HashMap<String, i64>,
+pub struct LearnedKeywords {
+    pub entries: HashMap<String, i64>,
 }
 
 /// カタカナをひらがなに変換 (TS 版 kanaToHira)

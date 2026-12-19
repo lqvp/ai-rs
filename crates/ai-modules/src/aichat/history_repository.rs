@@ -183,6 +183,11 @@ impl ChatHistoryRepository {
                         *existing = record.clone();
                         return ((), true);
                     }
+                    // sessionId 付きのレコードは新規セッションとして追加する。
+                    // postId フォールバックで元の会話を上書きすると、分岐セッションが
+                    // 元の履歴を消してしまう (postId は分岐時に引き継がれるため)
+                    histories.push(record.clone());
+                    return ((), true);
                 }
                 if let Some(existing) = histories.iter_mut().find(|h| h.post_id == record.post_id) {
                     *existing = record.clone();

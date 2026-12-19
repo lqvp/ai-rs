@@ -24,7 +24,7 @@ fn search_tool_pattern() -> regex::Regex {
         .unwrap()
 }
 
-type ApiCall = Arc<
+pub type ApiCall = Arc<
     dyn Fn(
             String,
             serde_json::Value,
@@ -173,6 +173,11 @@ impl PresenceSignaler {
             this.apply_presence_reaction(&note_id, &emoji, epoch, &api)
                 .await;
         });
+    }
+
+    /// presence リアクションが付与済みか (TS hasActivePresence parity)
+    pub async fn has_active_presence(&self, note_id: &str) -> bool {
+        self.active_reactions.lock().await.contains_key(note_id)
     }
 
     /// 思考中リアクションを無音で解除 (TS clearPresenceReaction parity)

@@ -154,12 +154,15 @@ impl SessionTurnController {
 
     pub async fn finish_generation(&self, session_key: &str, completed: bool) {
         let mut slots = self.slots.lock().await;
-        if let Some(slot) = slots.get_mut(session_key) {
+        // 完了時はスロット自体を削除する — 新規メンションごとに投稿IDキーの
+        // スロットが残り続けメモリリークになるのを防ぐ。
+        // 中断時は abort_count を retry 判定に使うため保持する
+        if completed {
+            slots.remove(session_key);
+        } else if let Some(slot) = slots.get_mut(session_key) {
             slot.generation_phase = TurnPhase::Idle;
-            if completed {
-                slot.abort_count = 0;
-            }
         }
+        drop(slots);
         self.cancel_tokens.lock().await.remove(session_key);
     }
 
