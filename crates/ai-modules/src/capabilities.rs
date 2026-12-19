@@ -132,6 +132,100 @@ impl Capability for FortuneCapability {
 
 /// kiatsu_status — 気圧状態 (TS kiatsu/index.ts parity)。
 /// 定期監視が module data に永続化した最新スナップショットを返す
+
+/// weather_get_forecast — 天気予報 (TS weather/index.ts parity)
+pub struct WeatherCapability {
+    pub default_place: String,
+}
+
+#[async_trait]
+impl Capability for WeatherCapability {
+    fn name(&self) -> &'static str {
+        "weather_get_forecast"
+    }
+    fn module_name(&self) -> &'static str {
+        "weather"
+    }
+    fn risk(&self) -> CapabilityRisk {
+        CapabilityRisk::Read
+    }
+    fn description(&self) -> &str {
+        "指定地点の今日・明日・明後日の天気、気温、降水確率をOpen-Meteoから取得します。天気や気温を尋ねられたときだけ使ってください。地点省略時は設定済みの既定地点を使います。"
+    }
+    fn examples(&self) -> Vec<String> {
+        vec![
+            "明日の高崎の天気を教えて".to_string(),
+            "東京の今日の天気は？".to_string(),
+        ]
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "day": {
+                    "type": "string",
+                    "enum": ["今日", "明日", "明後日"],
+                    "description": "対象日。省略時は今日",
+                },
+                "place": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100,
+                    "description": "日本国内の地点名。省略時はbot設定の既定地点",
+                },
+            },
+            "required": [],
+        })
+    }
+    async fn execute(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let day = args.get("day").and_then(|v| v.as_str()).unwrap_or("今日");
+        let day = match day {
+            "明日" | "あした" => "明日",
+            "明後日" | "あさって" => "明後日",
+            _ => "今日",
+        };
+        let place = args
+            .get("place")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.default_place.clone());
+
+        match crate::weather::WeatherModule::lookup(&place, day).await {
+            crate::weather::Lookup::NotFound => {
+                let mut r =
+                    CapabilityResult::error(format!("地点「{}」が見つかりませんでした。", place));
+                r.data = Some(serde_json::json!({"place": place}));
+                Ok(r)
+            }
+            crate::weather::Lookup::Error => {
+                let mut r = CapabilityResult::error("天気予報の取得に失敗しました。");
+                r.data = Some(serde_json::json!({"place": place, "day": day}));
+                Ok(r)
+            }
+            crate::weather::Lookup::Ok { location, forecast } => {
+                let mut r = CapabilityResult::ok(crate::weather::summarize_forecast(
+                    &location.name,
+                    &forecast,
+                ));
+                r.attributions
+                    .push(crate::weather::OPEN_METEO_ATTRIBUTION.to_string());
+                r.data = Some(serde_json::json!({
+                    "location": location.name,
+                    "date": forecast.date,
+                    "dateLabel": forecast.date_label,
+                }));
+                Ok(r)
+            }
+        }
+    }
+}
+
 pub struct KiatsuCapability {
     pub store: std::sync::Arc<ai_store::Store>,
 }
@@ -214,6 +308,7 @@ impl Capability for KiatsuCapability {
 pub async fn register_all_capabilities(
     registry: &ai_core::capability::CapabilityRegistry,
     store: std::sync::Arc<ai_store::Store>,
+    default_weather_place: String,
 ) {
     use std::sync::Arc;
     registry.register(Arc::new(DiceCapability)).await;

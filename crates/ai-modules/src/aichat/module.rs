@@ -1826,6 +1826,9 @@ impl Module for AichatModule {
                 crate::capabilities::register_all_capabilities(
                     &registry,
                     std::sync::Arc::new(ctx.runtime.store.clone()),
+                    cfg_path(&ctx.runtime.config, "weather.place")
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "東京都".to_string()),
                 )
                 .await;
                 registry

@@ -15,6 +15,42 @@ const REQUEST_TIMEOUT_MS: u64 = 10_000;
 const FORECAST_DAYS: usize = 3;
 const DATE_LABELS: &[&str] = &["今日", "明日", "明後日"];
 
+/// LLM 向け天気サマリー (TS summarizeForecast parity)
+pub fn summarize_forecast(location_name: &str, forecast: &WeatherForecast) -> String {
+    let max = forecast
+        .temp_max
+        .map(|t| format!("{}℃", t.round()))
+        .unwrap_or_else(|| "不明".to_string());
+    let min = forecast
+        .temp_min
+        .map(|t| format!("{}℃", t.round()))
+        .unwrap_or_else(|| "不明".to_string());
+    let rain = match &forecast.rain {
+        None => "降水確率データなし".to_string(),
+        Some(r) => [
+            ("0-6時", r.t00_06),
+            ("6-12時", r.t06_12),
+            ("12-18時", r.t12_18),
+            ("18-24時", r.t18_24),
+        ]
+        .iter()
+        .map(|(label, v)| {
+            format!(
+                "{}:{}",
+                label,
+                v.map(|x| format!("{}%", x.round() as i64))
+                    .unwrap_or_else(|| "-".to_string())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", "),
+    };
+    format!(
+        "{}の{}の天気は{}です。最高気温{}、最低気温{}。降水確率は{}です。",
+        location_name, forecast.date_label, forecast.weather.description, max, min, rain
+    )
+}
+
 pub const OPEN_METEO_ATTRIBUTION: &str =
     "Weather data by Open-Meteo.com https://open-meteo.com/ / CC-BY 4.0 https://creativecommons.org/licenses/by/4.0/";
 
@@ -521,7 +557,7 @@ fn default_post_hour(ctx: &ModuleContext) -> i64 {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum Lookup {
+pub enum Lookup {
     Ok {
         location: GeocodingResult,
         forecast: WeatherForecast,
@@ -537,7 +573,7 @@ impl WeatherModule {
         Arc::new(Self)
     }
 
-    async fn lookup(place: &str, date_label: &str) -> Lookup {
+    pub async fn lookup(place: &str, date_label: &str) -> Lookup {
         let location = match search_location(place).await {
             Ok(Some(l)) => l,
             Ok(None) => return Lookup::NotFound,
