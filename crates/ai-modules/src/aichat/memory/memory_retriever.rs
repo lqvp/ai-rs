@@ -71,7 +71,11 @@ fn expiry_urgency_score(entry: &MemoryEntry, now: i64) -> f64 {
     0.0
 }
 
-pub fn score_memory_for_query(entry: &MemoryEntry, query_tokens: &HashSet<String>, now: i64) -> f64 {
+pub fn score_memory_for_query(
+    entry: &MemoryEntry,
+    query_tokens: &HashSet<String>,
+    now: i64,
+) -> f64 {
     let overlap = overlap_score(entry, query_tokens);
     let ongoing_bonus = if entry.kind == "project" || entry.kind == "event" {
         1.5
@@ -130,7 +134,9 @@ pub fn retrieve_relevant_memories(
         .filter(|e| {
             e.user_id.as_deref() == Some(user_id)
                 && is_retrievable(e, now)
-                && (include_private || e.visibility.as_deref().unwrap_or("private") == "public" || e.visibility.is_none())
+                && (include_private
+                    || e.visibility.as_deref().unwrap_or("private") == "public"
+                    || e.visibility.is_none())
                 && has_query_relevance(e, &query_tokens, now)
         })
         .cloned()
@@ -162,6 +168,9 @@ pub fn retrieve_relevant_memories(
 
     MemoryRetrievalResult {
         user_entries: user_candidates.into_iter().take(max_user_entries).collect(),
-        observations: observation_candidates.into_iter().take(max_observations).collect(),
+        observations: observation_candidates
+            .into_iter()
+            .take(max_observations)
+            .collect(),
     }
 }

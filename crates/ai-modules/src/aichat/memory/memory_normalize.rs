@@ -46,9 +46,7 @@ pub fn normalize_memory_key(raw: &str, fallback: &str) -> String {
     let normalized = re_trim.replace_all(&collapsed, "").to_string();
 
     let parts: Vec<&str> = normalized.splitn(2, ':').collect();
-    let canonical = if parts.len() == 2
-        && VALID_KINDS.contains(&parts[0])
-        && parts[1].contains('_')
+    let canonical = if parts.len() == 2 && VALID_KINDS.contains(&parts[0]) && parts[1].contains('_')
     {
         let mut tokens: Vec<&str> = parts[1].split('_').filter(|t| !t.is_empty()).collect();
         tokens.sort();
@@ -95,8 +93,9 @@ pub fn contains_secret_like_content(text: &str) -> bool {
 /// 価値の低い内容の検出 (TS LOW_VALUE_RE parity)
 pub fn is_low_value_content(text: &str) -> bool {
     let re = regex::Regex::new(
-        r"(?i)^(?:なし|特になし|特にない|普通|分からない|不明|情報なし|none|null|n/a|-)$"
-    ).unwrap();
+        r"(?i)^(?:なし|特になし|特にない|普通|分からない|不明|情報なし|none|null|n/a|-)$",
+    )
+    .unwrap();
     re.is_match(text.trim())
 }
 
