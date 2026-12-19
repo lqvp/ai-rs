@@ -140,7 +140,7 @@ impl Module for GuessingGameModule {
         let mut games = Self::load_games(ctx).await;
         let Some(game) = games.games.get_mut(&msg.user_id).filter(|g| !g.is_ended) else {
             Self::unsubscribe(ctx, key, msg.is_chat).await;
-            return Ok(ContextResult::Handled);
+            return Ok(ContextResult::handled());
         };
 
         if text.contains("やめ") {
@@ -149,7 +149,7 @@ impl Module for GuessingGameModule {
             crate::util::reply_note(ctx, msg, Self::serif(ctx, "cancel", &[]), None).await?;
             Self::unsubscribe(ctx, key, msg.is_chat).await;
             let _ = ctx.set_data(&games).await;
-            return Ok(ContextResult::Handled);
+            return Ok(ContextResult::handled());
         }
 
         // 最初に出現する数字列を推測値とする (TS 版 /[0-9]+/ 相当)
@@ -165,11 +165,11 @@ impl Module for GuessingGameModule {
             let reply =
                 crate::util::reply_note(ctx, msg, Self::serif(ctx, "nan", &[]), None).await?;
             Self::subscribe(ctx, msg, &reply.id).await;
-            return Ok(ContextResult::Handled);
+            return Ok(ContextResult::handled());
         }
 
         if digits.len() > 3 {
-            return Ok(ContextResult::Handled);
+            return Ok(ContextResult::handled());
         }
 
         let g: i64 = digits.parse().unwrap_or(0);
@@ -199,6 +199,6 @@ impl Module for GuessingGameModule {
         if !end {
             Self::subscribe(ctx, msg, &reply.id).await;
         }
-        Ok(ContextResult::Handled)
+        Ok(ContextResult::handled())
     }
 }

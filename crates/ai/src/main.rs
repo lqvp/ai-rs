@@ -249,6 +249,7 @@ fn note_to_message(body: &serde_json::Value, self_id: Option<&str>) -> Option<Me
         text: note.text,
         is_chat: false,
         reply_id: note.reply_id,
+        quote_id: note.renote_id,
         visibility: note.visibility,
         visible_user_ids: note.visible_user_ids,
         raw: body.clone(),

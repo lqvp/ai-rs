@@ -276,6 +276,37 @@ pub fn msg_includes(text: &str, words: &[&str]) -> bool {
     ai_core::text::includes_normalized(text, words)
 }
 
+/// reply_note に追加パラメータ (renoteId 等) を flatten で載せる版。
+pub async fn reply_note_with(
+    ctx: &ai_core::ModuleContext,
+    msg: &ai_core::Message,
+    text: String,
+    extra: Option<serde_json::Value>,
+) -> Result<ai_misskey::Note, ai_misskey::ApiError> {
+    let visible_user_ids = if msg.visible_user_ids.is_empty() {
+        None
+    } else {
+        Some(msg.visible_user_ids.clone())
+    };
+    let mut extra_map = extra
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(ids) = visible_user_ids {
+        extra_map.insert(
+            "visibleUserIds".to_string(),
+            serde_json::to_value(ids).unwrap_or_default(),
+        );
+    }
+    let note = ai_misskey::CreateNote {
+        text: Some(text),
+        reply_id: Some(msg.id.clone()),
+        visibility: msg.visibility.clone(),
+        extra: extra_map,
+        ..Default::default()
+    };
+    ctx.runtime.api.create_note(note).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

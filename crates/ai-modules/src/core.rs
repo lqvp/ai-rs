@@ -84,7 +84,7 @@ impl Module for CoreModule {
                     ..Default::default()
                 })
                 .await?;
-            return Ok(ai_core::ContextResult::Handled);
+            return Ok(ai_core::ContextResult::handled());
         }
 
         let final_name = if affirmative {
@@ -113,7 +113,7 @@ impl Module for CoreModule {
                 ..Default::default()
             })
             .await?;
-        Ok(ai_core::ContextResult::Handled)
+        Ok(ai_core::ContextResult::handled())
     }
 }
 
