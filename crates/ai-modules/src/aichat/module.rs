@@ -195,7 +195,9 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     // 候補の詳細フィルタと準備 (TS executeWander parity)
     struct PreparedCandidate {
         note_id: String,
+        #[allow(dead_code)]
         user_id: String,
+        #[allow(dead_code)]
         username: String,
         acct: String,
         text: String,
@@ -373,7 +375,7 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     }
 
     // 最大候補数で切る (TS parity — pick は affinity 重み付き)
-    prepared.sort_by(|a, b| b.affinity_score.cmp(&a.affinity_score));
+    prepared.sort_by_key(|c| std::cmp::Reverse(c.affinity_score));
     prepared.truncate(10);
 
     // LLM 意思決定 (structured json — TS parity)
