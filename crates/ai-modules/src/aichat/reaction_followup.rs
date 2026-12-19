@@ -171,6 +171,7 @@ pub fn passes_notification_gate(
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_follow_up(
     ctx: &ai_core::context::ModuleContext,
+    in_flight_notes: &std::sync::Arc<super::session_lifecycle::InFlightNotes>,
     followup_locks: &super::session_lifecycle::SessionLocks,
     history_repo: &super::history_repository::ChatHistoryRepository,
     playbook_loader: &super::playbook::PlaybookLoader,
@@ -189,8 +190,6 @@ pub async fn execute_follow_up(
     guardrail_config: &super::guardrails::provenance_gate::AutonomyGuardrailConfig,
     now_ms: i64,
 ) -> bool {
-    use super::types::ChatHistoryItem;
-
     // セッション検証 (TS parity — 最新投稿へのリアクションのみ・followUpUsed なし)
     let session = history_repo
         .find_by_session_id(session_id)
@@ -217,6 +216,69 @@ pub async fn execute_follow_up(
         .get_lock(&format!("followup:{reactor_id}"))
         .await;
     let _user_guard = lock.lock().await;
+
+    // ノート単位の single-flight — 別ユーザーの同時リアクションでも
+    // 1ノート1追いリプに制限する (TS より厳しい hardening)
+    if !in_flight_notes.try_acquire(note_id).await {
+        return false;
+    }
+    let result = execute_follow_up_inner(
+        ctx,
+        history_repo,
+        playbook_loader,
+        llm_guard,
+        safety_controller,
+        session_id,
+        note_id,
+        note_text,
+        note_visibility,
+        reactor_id,
+        reactor_username,
+        reactor_host,
+        reaction,
+        markers,
+        followup_store,
+        guardrail_config,
+        now_ms,
+    )
+    .await;
+    in_flight_notes.release(note_id).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_follow_up_inner(
+    ctx: &ai_core::context::ModuleContext,
+    history_repo: &super::history_repository::ChatHistoryRepository,
+    playbook_loader: &super::playbook::PlaybookLoader,
+    llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
+    safety_controller: &super::guardrails::provenance_gate::AutonomySafetyController,
+    session_id: &str,
+    note_id: &str,
+    note_text: &str,
+    note_visibility: &str,
+    reactor_id: &str,
+    reactor_username: &str,
+    reactor_host: Option<&str>,
+    reaction: &str,
+    markers: &UserReplyMarkers,
+    followup_store: &ReactionFollowUpStore,
+    guardrail_config: &super::guardrails::provenance_gate::AutonomyGuardrailConfig,
+    now_ms: i64,
+) -> bool {
+    use super::types::ChatHistoryItem;
+
+    // セッション再検証 — ロック取得中に状態が変わっている可能性がある
+    let session = history_repo
+        .find_by_session_id(session_id)
+        .await
+        .or(history_repo.find_by_post_id(note_id).await);
+    let Some(session) = session else {
+        return false;
+    };
+    if session.follow_up_used.unwrap_or(false) {
+        return false;
+    }
 
     // LLM 判定 (TS parity — playbook + テンプレ + JSON出力)
     let playbook_text = playbook_loader.load();

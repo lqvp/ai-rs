@@ -331,6 +331,7 @@ struct StdioState {
     child: Option<tokio::process::Child>,
     stdin: Option<tokio::process::ChildStdin>,
     reader: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    initialized: bool,
 }
 
 impl StdioMcpClient {
@@ -342,6 +343,7 @@ impl StdioMcpClient {
                 child: None,
                 stdin: None,
                 reader: None,
+                initialized: false,
             }),
             next_id: std::sync::atomic::AtomicI64::new(1),
         }
@@ -362,6 +364,7 @@ impl StdioMcpClient {
             state.stdin = None;
             state.reader = None;
             state.child = None;
+            state.initialized = false;
         }
         // 環境変数は最小限だけ渡す (SEC — Misskey トークン等が
         // 外部 MCP サーバーへ漏れるのを防ぐ。TS より厳しい hardening)
@@ -390,27 +393,24 @@ impl StdioMcpClient {
     /// 1リクエストを送り、対応する id のレスポンスを1行読む。
     /// inner のロックで直列化し、BufReader を使い回すため
     /// 通知などの interleave データも失われない
-    async fn rpc(
-        &self,
+    /// stdin/reader を分割借用して1回のリクエスト往復を行う。
+    /// 呼び出し側は inner のロックを保持していること
+    async fn roundtrip(
+        state: &mut StdioState,
+        id: i64,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let payload = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        // ロックはリクエスト〜レスポンス完了まで保持 (直列化)
-        let mut guard = self.inner.lock().await;
-        Self::ensure_spawned(&mut guard, &self.command, &self.args).await?;
         let line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         {
-            let stdin = guard.stdin.as_mut().ok_or("MCP stdio stdin closed")?;
+            let stdin = state.stdin.as_mut().ok_or("MCP stdio stdin closed")?;
             stdin
                 .write_all(format!("{line}\n").as_bytes())
                 .await
@@ -418,9 +418,9 @@ impl StdioMcpClient {
             stdin.flush().await.map_err(|e| e.to_string())?;
         }
         // stdin/reader は別フィールドの分割借用として同時に持つ
-        let guard_ref = &mut *guard;
-        let reader = guard_ref.reader.as_mut().ok_or("MCP stdio stdout closed")?;
-        let mut stdin_ref = guard_ref.stdin.as_mut();
+        let state_ref = &mut *state;
+        let reader = state_ref.reader.as_mut().ok_or("MCP stdio stdout closed")?;
+        let mut stdin_ref = state_ref.stdin.as_mut();
         let timeout = std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3);
         let read_loop = async {
             loop {
@@ -448,7 +448,6 @@ impl StdioMcpClient {
                                 "result": {},
                             });
                             if let Some(stdin) = stdin_ref.as_deref_mut() {
-                                use tokio::io::AsyncWriteExt;
                                 let line = serde_json::to_string(&pong).unwrap_or_default();
                                 let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
                                 let _ = stdin.flush().await;
@@ -475,20 +474,10 @@ impl StdioMcpClient {
             .map_err(|_| "MCP stdio request timed out".to_string())?
     }
 
-    pub async fn initialize(&self) -> Result<(), String> {
+    /// initialized 通知を書くだけ (レスポンス不要)
+    async fn write_initialized_notification(state: &mut StdioState) {
         use tokio::io::AsyncWriteExt;
-        self.rpc(
-            "initialize",
-            serde_json::json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
-            }),
-        )
-        .await?;
-        // initialized 通知 (レスポンス不要 — 送信のみ)
-        let mut guard = self.inner.lock().await;
-        if let Some(stdin) = guard.stdin.as_mut() {
+        if let Some(stdin) = state.stdin.as_mut() {
             let note = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized",
@@ -500,6 +489,61 @@ impl StdioMcpClient {
                 .await;
             let _ = stdin.flush().await;
         }
+    }
+
+    fn next_request_id(&self) -> i64 {
+        self.next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 1リクエストを送り、対応する id のレスポンスを1行読む。
+    /// inner のロックで直列化し、BufReader を使い回すため
+    /// 通知などの interleave データも失われない。
+    /// 子プロセスが再起動されて未初期化なら initialize 握手を先にやり直す
+    async fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        // ロックはリクエスト〜レスポンス完了まで保持 (直列化)
+        let mut guard = self.inner.lock().await;
+        Self::ensure_spawned(&mut guard, &self.command, &self.args).await?;
+        // respawn 直後など未初期化なら handshake を先に行う
+        if !guard.initialized && method != "initialize" {
+            let init_id = self.next_request_id();
+            Self::roundtrip(
+                &mut guard,
+                init_id,
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
+                }),
+            )
+            .await?;
+            Self::write_initialized_notification(&mut guard).await;
+            guard.initialized = true;
+        }
+        let id = self.next_request_id();
+        let result = Self::roundtrip(&mut guard, id, method, params).await?;
+        if method == "initialize" {
+            Self::write_initialized_notification(&mut guard).await;
+            guard.initialized = true;
+        }
+        Ok(result)
+    }
+
+    pub async fn initialize(&self) -> Result<(), String> {
+        self.rpc(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
+            }),
+        )
+        .await?;
         Ok(())
     }
 

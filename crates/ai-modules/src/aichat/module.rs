@@ -78,7 +78,7 @@ pub struct AichatState {
     pub turn_controller: SessionTurnController,
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
-    pub in_flight_notes: InFlightNotes,
+    pub in_flight_notes: std::sync::Arc<InFlightNotes>,
     /// 共有 LLM 予算ガード (TS getLlmUsageGuard singleton parity) —
     /// 会話と wander で同じインスタンスを使い日次上限の競合超過を防ぐ
     pub llm_guard: Arc<super::llm_usage_guard::LlmUsageGuard>,
@@ -347,6 +347,7 @@ async fn handle_reaction_notification(
         // ロックを保持したまま LLM 呼び出しをすると、ユーザーの返信マーカー
         // 記録 (on_context_reply) がブロックされ追いリプ抑制が効かなくなる
         let (
+            in_flight_notes,
             followup_locks,
             history_repo,
             playbook_loader,
@@ -358,6 +359,7 @@ async fn handle_reaction_notification(
             let guard = state_ref2.lock().await;
             match guard.as_ref() {
                 Some(state) => (
+                    std::sync::Arc::clone(&state.in_flight_notes),
                     state.session_locks.clone(),
                     state.history.clone(),
                     state.playbook_loader.clone(),
@@ -372,6 +374,7 @@ async fn handle_reaction_notification(
         let guardrail_config = build_guardrail_config(&ctx2.runtime.config);
         super::reaction_followup::execute_follow_up(
             &ctx2,
+            &in_flight_notes,
             &followup_locks,
             &history_repo,
             &playbook_loader,
@@ -1308,7 +1311,7 @@ impl Module for AichatModule {
                     .unwrap_or(30),
                 true,
             )),
-            in_flight_notes: InFlightNotes::new(),
+            in_flight_notes: std::sync::Arc::new(InFlightNotes::new()),
         };
         *self.state.lock().await = Some(state);
 
