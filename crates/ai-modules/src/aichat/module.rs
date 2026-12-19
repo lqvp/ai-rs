@@ -1382,7 +1382,7 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                                                 &note_id,
                                                 now,
                                                 retention_days,
-                                                &reply_visibility,
+                                                reply_visibility,
                                             )
                                         {
                                             let store = store.clone();
