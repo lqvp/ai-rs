@@ -485,15 +485,20 @@ impl CreateNoteCapability {
             params["localOnly"] = json!(true);
         }
 
-        match self.deps.api_post("notes/create", &params).await {
-            Ok(res) => {
-                let created_id = res
-                    .get("createdNote")
-                    .and_then(|n| n.get("id"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| res.get("id").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .to_string();
+        // create_note 経由で投稿 (force_non_public/default visibility の制御を通す — TS ctx.ai.post parity)
+        let create = ai_misskey::types::CreateNote {
+            text: Some(text),
+            cw,
+            visibility,
+            local_only: if local_only { Some(true) } else { None },
+            reply_id: reply_id.clone(),
+            renote_id: renote_id.clone(),
+            ..Default::default()
+        };
+        let _ = params;
+        match self.deps.api.create_note(create).await {
+            Ok(created) => {
+                let created_id = created.id.clone();
                 let mut r = CapabilityResult::ok(format!("ノート {created_id} を作成しました。"));
                 r.data = Some(json!({
                     "noteId": created_id,
@@ -590,18 +595,13 @@ impl RenoteCapability {
         let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
             return Ok(error_result("noteId を指定してください。"));
         };
-        match self
-            .deps
-            .api_post("notes/create", &json!({"renoteId": note_id}))
-            .await
-        {
-            Ok(res) => {
-                let created_id = res
-                    .get("createdNote")
-                    .and_then(|n| n.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+        let create = ai_misskey::types::CreateNote {
+            renote_id: Some(note_id.clone()),
+            ..Default::default()
+        };
+        match self.deps.api.create_note(create).await {
+            Ok(created) => {
+                let created_id = created.id.clone();
                 let mut r = CapabilityResult::ok(format!("ノート {note_id} をリノートしました。"));
                 r.data = Some(json!({"noteId": note_id, "createdNoteId": created_id}));
                 if !created_id.is_empty() {

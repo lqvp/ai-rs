@@ -3241,13 +3241,35 @@ impl AichatModule {
                         .await;
                     if let Some((confirmed, pending)) = decision {
                         if !confirmed {
-                            let _ = crate::util::reply_note(
+                            let cancel_posted = crate::util::reply_note(
                                 ctx,
                                 msg,
                                 "確認待ちだったMisskey操作をキャンセルしました。".to_string(),
                                 None,
                             )
                             .await;
+                            // 確認応答への返信で会話が継続するよう subscribe (TS subscribeConfirmationReply parity)
+                            if !msg.is_chat {
+                                if let Ok(note) = &cancel_posted {
+                                    let now = chrono::Utc::now().timestamp_millis();
+                                    let doc = ai_store::models::ContextDoc {
+                                        module: MODULE_KEY.to_string(),
+                                        key: exist
+                                            .session_id
+                                            .clone()
+                                            .or(Some(exist.post_id.clone())),
+                                        is_chat: false,
+                                        target_id: note.id.clone(),
+                                        data: exist
+                                            .session_id
+                                            .clone()
+                                            .map(|sid| serde_json::json!({"sessionId": sid})),
+                                        created_at: now,
+                                        expires_at: Some(now + TIMEOUT_TIME_MS),
+                                    };
+                                    let _ = ctx.runtime.store.save_context(&doc).await;
+                                }
+                            }
                             return Ok(MentionResult::handled_with_reaction(
                                 super::constants::FALLBACK_REACTION,
                             ));
@@ -3292,7 +3314,25 @@ impl AichatModule {
                             crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT,
                             summaries.join("\n")
                         );
-                        let _ = crate::util::reply_note(ctx, msg, body, None).await;
+                        let exec_posted = crate::util::reply_note(ctx, msg, body, None).await;
+                        if !msg.is_chat {
+                            if let Ok(note) = &exec_posted {
+                                let now = chrono::Utc::now().timestamp_millis();
+                                let doc = ai_store::models::ContextDoc {
+                                    module: MODULE_KEY.to_string(),
+                                    key: exist.session_id.clone().or(Some(exist.post_id.clone())),
+                                    is_chat: false,
+                                    target_id: note.id.clone(),
+                                    data: exist
+                                        .session_id
+                                        .clone()
+                                        .map(|sid| serde_json::json!({"sessionId": sid})),
+                                    created_at: now,
+                                    expires_at: Some(now + TIMEOUT_TIME_MS),
+                                };
+                                let _ = ctx.runtime.store.save_context(&doc).await;
+                            }
+                        }
                         return Ok(MentionResult::handled_with_reaction(
                             super::constants::FALLBACK_REACTION,
                         ));
@@ -3781,7 +3821,9 @@ impl AichatModule {
             .unwrap_or_else(|| sanitize_display_text(&result.text, Some(&msg.username)));
 
         // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
-        if display_text.contains("[[IGNORE]]") {
+        // 決定論的確認プロンプトではスキップ — 確認対象の本文に sentinel 文字列が
+        // 含まれていても確認ノート自体は必ず投稿する
+        if deterministic_confirmation.is_none() && display_text.contains("[[IGNORE]]") {
             let call = super::step2_audit::build_presence_api_call(ctx.runtime.api.clone());
             presence_signaler
                 .clear_presence_reaction(&msg.id, &call)
@@ -3805,7 +3847,7 @@ impl AichatModule {
             );
             return Ok(MentionResult::handled());
         }
-        if display_text.contains("[[REACT_ONLY]]") {
+        if deterministic_confirmation.is_none() && display_text.contains("[[REACT_ONLY]]") {
             let reaction = step2_audit
                 .resolve_react_only_reaction(
                     ctx,
