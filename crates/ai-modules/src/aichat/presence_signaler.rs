@@ -20,10 +20,19 @@ pub enum FinalReactionReplacement {
 }
 
 fn search_tool_pattern() -> regex::Regex {
-    regex::Regex::new(r"(?i)^(?:kagi_|exa_|web_source_read|misskey_search|mcp__|weather_|kiatsu_)").unwrap()
+    regex::Regex::new(r"(?i)^(?:kagi_|exa_|web_source_read|misskey_search|mcp__|weather_|kiatsu_)")
+        .unwrap()
 }
 
-type ApiCall = Arc<dyn Fn(String, serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>> + Send + Sync>;
+type ApiCall = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 pub struct PresenceSignaler {
     /// 思考中リアクションを付与したノートID -> 付与済み絵文字
@@ -69,13 +78,7 @@ impl PresenceSignaler {
     }
 
     /// 思考中リアクションの適用 (世代チェックつき)
-    async fn apply_presence_reaction(
-        &self,
-        note_id: &str,
-        emoji: &str,
-        epoch: u64,
-        api: &ApiCall,
-    ) {
+    async fn apply_presence_reaction(&self, note_id: &str, emoji: &str, epoch: u64, api: &ApiCall) {
         if self.current_epoch(note_id).await != epoch {
             return;
         }
@@ -129,14 +132,18 @@ impl PresenceSignaler {
             return;
         }
         let delay_ms = config.delay_ms.unwrap_or(2200);
-        let emoji = config.thinking_emoji.clone().unwrap_or_else(|| "👀".to_string());
+        let emoji = config
+            .thinking_emoji
+            .clone()
+            .unwrap_or_else(|| "👀".to_string());
         let this = self.clone();
         let note_id = note_id.to_string();
         tokio::spawn(async move {
             let epoch = this.current_epoch(&note_id).await;
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             // 世代が変わっていなければ適用
-            this.apply_presence_reaction(&note_id, &emoji, epoch, &api).await;
+            this.apply_presence_reaction(&note_id, &emoji, epoch, &api)
+                .await;
         });
     }
 
@@ -155,12 +162,16 @@ impl PresenceSignaler {
         if !search_tool_pattern().is_match(tool_name) {
             return;
         }
-        let emoji = config.searching_emoji.clone().unwrap_or_else(|| "🔍".to_string());
+        let emoji = config
+            .searching_emoji
+            .clone()
+            .unwrap_or_else(|| "🔍".to_string());
         let this = self.clone();
         let note_id = note_id.to_string();
         tokio::spawn(async move {
             let epoch = this.current_epoch(&note_id).await;
-            this.apply_presence_reaction(&note_id, &emoji, epoch, &api).await;
+            this.apply_presence_reaction(&note_id, &emoji, epoch, &api)
+                .await;
         });
     }
 
