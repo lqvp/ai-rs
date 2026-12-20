@@ -521,4 +521,50 @@ mod warn_area_tests {
         assert!(ai_render::japan_map::find_area_by_name("石川県能登").is_some());
         assert!(ai_render::japan_map::find_area_by_name("富山県西部").is_some());
     }
+
+    #[test]
+    fn renders_with_kyoshin_shaking() {
+        // 強震モニタの揺れ検知表示の検証 — 実データが静穏だと出ないので
+        // 合成の揺れサンプルで描画パス (強調ドット・検知リスト) を通す
+        let mut data: WolfxEarthquakeData = serde_json::from_value(serde_json::json!({
+            "EventID": "20240101161000",
+            "Serial": 1,
+            "OriginTime": "2024/01/01 16:09:45",
+            "AnnouncedTime": "2024/01/01 16:10:00",
+            "Hypocenter": "石川県能登地方",
+            "Latitude": 37.5,
+            "Longitude": 137.2,
+            "Depth": 16,
+            "Magnitude": 7.6,
+            "MaxIntensity": "7",
+            "isWarn": true,
+            "WarnArea": [{"Chiiki": "石川県能登", "Shindo1": "6強", "Shindo2": "7"}]
+        }))
+        .unwrap();
+        data.serial = 1.0;
+        let mut samples = Vec::new();
+        // 震源近傍に強い揺れ、周辺に中程度、遠方は静穏
+        for (lat, lon, intensity, region) in [
+            (37.4, 137.1, 5.2, "石川県"),
+            (37.6, 137.0, 4.6, "石川県"),
+            (37.2, 136.9, 3.8, "石川県"),
+            (36.9, 137.0, 2.1, "富山県"),
+            (36.6, 137.2, 1.2, "富山県"),
+            (35.5, 139.7, 0.2, "東京都"),
+            (34.7, 135.5, -0.5, "大阪府"),
+        ] {
+            samples.push(crate::earthquake_warning::kyoshin::KyoshinSample {
+                lat,
+                lon,
+                intensity,
+                region: region.to_string(),
+                name: "合成".to_string(),
+            });
+        }
+        let origin = super::super::format::parse_jst_date_time(&data.origin_time).unwrap();
+        let now = origin.timestamp_millis() + 9_000;
+        let png = render_eew_arrival_map(&data, now, Some(&samples)).expect("renders with kyoshin");
+        assert_eq!(&png[1..4], b"PNG");
+        std::fs::write("/tmp/eew_arrival_kyoshin_demo.png", &png).unwrap();
+    }
 }
