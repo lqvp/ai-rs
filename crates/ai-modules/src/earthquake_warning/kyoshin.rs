@@ -124,7 +124,9 @@ pub fn intensity_color(intensity: f64) -> String {
     )
 }
 
-fn gif_bytes_to_intensities(gif_bytes: &[u8]) -> Option<Vec<KyoshinSample>> {
+/// GIF を観測点マスタと同じ順序の震度マップにデコードする。
+/// 欠測 (透明・休止・範囲外) は None
+fn gif_bytes_to_intensity_map(gif_bytes: &[u8]) -> Option<Vec<Option<f64>>> {
     let mut opts = gif::DecodeOptions::new();
     opts.set_color_output(gif::ColorOutput::Indexed);
     let mut decoder = opts.read_info(gif_bytes).ok()?;
@@ -136,8 +138,8 @@ fn gif_bytes_to_intensities(gif_bytes: &[u8]) -> Option<Vec<KyoshinSample>> {
     // これを背景色として震度変換すると「静穏」と区別がつかないので除外する
     let transparent = frame.transparent;
 
-    let mut out = Vec::new();
-    for p in observation_points() {
+    let mut out: Vec<Option<f64>> = vec![None; observation_points().len()];
+    for (i, p) in observation_points().iter().enumerate() {
         if p.suspended || p.x as usize >= width || p.y as usize >= height {
             continue;
         }
@@ -150,15 +152,50 @@ fn gif_bytes_to_intensities(gif_bytes: &[u8]) -> Option<Vec<KyoshinSample>> {
             continue;
         }
         let (r, g, b) = (palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2]);
+        out[i] = Some(color_to_intensity(r, g, b));
+    }
+    Some(out)
+}
+
+fn gif_bytes_to_intensities(gif_bytes: &[u8]) -> Option<Vec<KyoshinSample>> {
+    let map = gif_bytes_to_intensity_map(gif_bytes)?;
+    let mut out = Vec::new();
+    for (i, intensity) in map.iter().enumerate() {
+        let Some(intensity) = intensity else {
+            continue;
+        };
+        let p = &observation_points()[i];
         out.push(KyoshinSample {
             lat: p.lat,
             lon: p.lon,
-            intensity: color_to_intensity(r, g, b),
+            intensity: *intensity,
             region: p.region.clone(),
             name: p.name.clone(),
         });
     }
     Some(out)
+}
+
+/// 指定した JST 時刻のフレームを観測点インデックス对齐の震度マップで取得する
+/// (揺れ検知ループ用)。失敗時は None
+pub async fn fetch_intensity_map_at(
+    client: &reqwest::Client,
+    t: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<Option<f64>>> {
+    // テスト用にベース URL を差し替えられるようにする (E2E で合成フレームを供給)
+    let base = std::env::var("KYOSHIN_BASE_URL")
+        .unwrap_or_else(|_| "http://www.kmoni.bosai.go.jp".to_string());
+    let url = format!(
+        "{base}/data/map_img/RealTimeImg/jma_s/{date}/{ts}.jma_s.gif",
+        date = t.format("%Y%m%d"),
+        ts = t.format("%Y%m%d%H%M%S"),
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    gif_bytes_to_intensity_map(&bytes)
 }
 
 /// 最新のリアルタイム震度を取得する。GIF は 1-2 秒遅延で公開されるため
