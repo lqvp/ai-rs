@@ -4,6 +4,7 @@
 //! - なければ BIZ UDPゴシック (OFL・モリサワの字幕/サイネージ向けフォント) を
 //!   自動ダウンロードして使う
 //! - ダウンロード失敗時のみシステムフォントにフォールバック
+//! - 旧版が自動保存した font.ttf (Noto) はユーザー指定と区別して BIZ に移行
 //!
 //! 注意: システムに CJK フォントがある環境では fontdb のフォールバック順で
 //! システムフォントが優先されてしまうため、generic sans-serif の解決先を
@@ -19,58 +20,117 @@ use tiny_skia::{Color, Pixmap};
 static FONT_SYSTEM: Mutex<Option<FontSystem>> = Mutex::new(None);
 static SWASH_CACHE: Mutex<Option<SwashCache>> = Mutex::new(None);
 
-/// BIZ UDPゴシック (OFL) を ./fonts/ にキャッシュする。
-/// Regular/Bold の2ファイル構成 (static フォントのためウェイト使い分けに必要)。
-/// 片方でも欠けていれば両方取り直す。ダウンロード済みなら何もしない。
-fn ensure_biz_fonts() -> bool {
-    const BASE: &str = "https://github.com/google/fonts/raw/main/ofl/bizudpgothic";
+/// BIZ UDPゴシックのキャッシュパス (./fonts/)
+fn biz_cache_files() -> Vec<std::path::PathBuf> {
     let dir = std::path::Path::new("./fonts");
-    let regular = dir.join("BIZUDPGothic-Regular.ttf");
-    let bold = dir.join("BIZUDPGothic-Bold.ttf");
-    if regular.exists() && bold.exists() {
-        return true;
+    ["BIZUDPGothic-Regular.ttf", "BIZUDPGothic-Bold.ttf"]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect()
+}
+
+fn biz_cache_complete() -> bool {
+    biz_cache_files().iter().all(|p| p.exists())
+}
+
+fn download_one_font(name: &'static str) -> Option<Vec<u8>> {
+    const BASE: &str = "https://github.com/google/fonts/raw/main/ofl/bizudpgothic";
+    // 初回描画を長時間ブロックしないよう短めに打ち切る (並列取得なので
+    // 最悪でもこの時間で打ち切られる)
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(8))
+        .build();
+    let url = format!("{BASE}/{name}");
+    match agent.get(&url).call() {
+        Ok(resp) => {
+            let mut bytes = Vec::new();
+            if resp.into_reader().read_to_end(&mut bytes).is_ok() && bytes.len() > 1_000_000 {
+                Some(bytes)
+            } else {
+                tracing::warn!(file = name, "render: font download incomplete");
+                None
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, file = name, "render: font download failed");
+            None
+        }
+    }
+}
+
+/// BIZ UDPゴシックのフォントバイトを取得する。キャッシュがあればファイルから、
+/// なければ並列ダウンロード (最悪でもタイムアウト時間で打ち切り)。
+/// ダウンロードした場合はメモリ上のバイトを返すので、キャッシュへ書けない
+/// 環境でもその場の描画には使える。書き込みはベストエフォート。
+fn biz_font_data() -> Option<Vec<(String, Vec<u8>)>> {
+    let files = biz_cache_files();
+    if biz_cache_complete() {
+        let mut out = Vec::new();
+        for path in &files {
+            match std::fs::read(path) {
+                Ok(bytes) if bytes.len() > 1_000_000 => {
+                    let name = path.file_name()?.to_string_lossy().to_string();
+                    out.push((name, bytes));
+                }
+                _ => return None,
+            }
+        }
+        return Some(out);
     }
     tracing::info!("render: downloading BIZ UDPGothic");
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(60))
-        .build();
-    let mut ok = true;
-    for (name, path) in [
-        ("BIZUDPGothic-Regular.ttf", &regular),
-        ("BIZUDPGothic-Bold.ttf", &bold),
-    ] {
-        if path.exists() {
-            continue;
-        }
-        let url = format!("{BASE}/{name}");
-        match agent.get(&url).call() {
-            Ok(resp) => {
-                let mut bytes = Vec::new();
-                if resp.into_reader().read_to_end(&mut bytes).is_ok()
-                    && bytes.len() > 1_000_000
-                    && std::fs::write(path, &bytes).is_ok()
-                {
-                    tracing::info!(file = name, "render: font cached");
-                } else {
-                    tracing::warn!(file = name, "render: font download/write incomplete");
-                    ok = false;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, file = name, "render: font download failed");
-                ok = false;
-            }
+    let handles: Vec<_> = ["BIZUDPGothic-Regular.ttf", "BIZUDPGothic-Bold.ttf"]
+        .iter()
+        .map(|n| std::thread::spawn(move || download_one_font(n)))
+        .collect();
+    let mut out = Vec::new();
+    for h in handles {
+        match h.join().ok().flatten() {
+            Some(bytes) => out.push(bytes),
+            None => return None,
         }
     }
-    ok && regular.exists() && bold.exists()
+    // ベストエフォートでキャッシュ — 書けなくてもメモリ上のバイトで描画する
+    if std::fs::create_dir_all("./fonts").is_ok() {
+        for (path, bytes) in files.iter().zip(out.iter()) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+    let names = ["BIZUDPGothic-Regular.ttf", "BIZUDPGothic-Bold.ttf"];
+    Some(
+        out.into_iter()
+            .enumerate()
+            .map(|(i, b)| (names[i].to_string(), b))
+            .collect(),
+    )
+}
+
+/// 起動時にバックグラウンドスレッドから呼び、フォントキャッシュを温める。
+/// これにより初回描画時にネットワーク取得でブロックされることを防ぐ
+/// (緊急地震速報の初報遅延対策)
+pub fn warm_font_cache() {
+    let _ = biz_font_data();
+}
+
+/// 日本語グリフを持つフォントがシステムに存在するかの簡易判定
+fn has_cjk_font(db: &fontdb::Database) -> bool {
+    db.faces().any(|f| {
+        f.families.iter().any(|(fam, _)| {
+            fam.contains("CJK")
+                || fam.contains("Noto Sans JP")
+                || fam.contains("Hiragino")
+                || fam.contains("Yu Gothic")
+                || fam.contains("Meiryo")
+                || fam.contains("IPA")
+                || fam.contains("Takao")
+                || fam.contains("VL Gothic")
+        })
+    })
 }
 
 /// fontdb の face から最初のファミリ名を取り出す
 fn first_family_of_new_faces(db: &fontdb::Database, before: usize) -> Option<String> {
-    db.faces().nth(before)
+    db.faces()
+        .nth(before)
         .and_then(|f| f.families.first().map(|(name, _)| name.clone()))
 }
 
@@ -82,27 +142,46 @@ fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
         // 優先フォントの解決。システムフォントはフォールバック用途にとどめ、
         // generic sans-serif の解決先を明示的に固定しないとシステムの
         // CJK フォントに描画が奪われる (フォールバックはロード順のため)
+        let mut resolved = false;
         let custom = std::path::Path::new("./font.ttf");
         if custom.exists() {
-            // TS parity: ユーザー配置の font.ttf が最優先
+            // TS parity: ユーザー配置の font.ttf が最優先。
+            // ただし旧バージョンが自動ダウンロードで残した Noto Sans JP の
+            // キャッシュはユーザー指定ではないので BIZ への移行を優先する
             let before = db.faces().count();
             if db.load_font_file(custom).is_ok() {
                 if let Some(fam) = first_family_of_new_faces(&db, before) {
-                    tracing::info!(family = %fam, "render: using ./font.ttf");
-                    db.set_sans_serif_family(fam);
+                    if fam == "Noto Sans JP" {
+                        tracing::warn!(
+                            "render: ./font.ttf is the old auto-downloaded Noto cache —                              using BIZ UDPGothic instead (remove font.ttf or replace it                              with a different font to override)"
+                        );
+                    } else {
+                        tracing::info!(family = %fam, "render: using ./font.ttf");
+                        db.set_sans_serif_family(fam);
+                        resolved = true;
+                    }
                 }
             }
-        } else if ensure_biz_fonts() {
-            let before = db.faces().count();
-            let dir = std::path::Path::new("./fonts");
-            let _ = db.load_font_file(dir.join("BIZUDPGothic-Regular.ttf"));
-            let _ = db.load_font_file(dir.join("BIZUDPGothic-Bold.ttf"));
-            if let Some(fam) = first_family_of_new_faces(&db, before) {
-                tracing::info!(family = %fam, "render: using BIZ UDPGothic");
-                db.set_sans_serif_family(fam);
+        }
+        if !resolved {
+            if let Some(data) = biz_font_data() {
+                let before = db.faces().count();
+                for (_, bytes) in &data {
+                    db.load_font_data(bytes.clone());
+                }
+                if let Some(fam) = first_family_of_new_faces(&db, before) {
+                    tracing::info!(family = %fam, "render: using BIZ UDPGothic");
+                    db.set_sans_serif_family(fam);
+                    resolved = true;
+                }
             }
-        } else {
-            tracing::warn!("render: no preferred font available, using system fonts");
+        }
+        if !resolved {
+            if has_cjk_font(&db) {
+                tracing::warn!("render: falling back to system CJK fonts");
+            } else {
+                tracing::warn!("render: no CJK font available; Japanese text will not render");
+            }
         }
         *guard = Some(FontSystem::new_with_locale_and_db("ja-JP".to_string(), db));
     }
