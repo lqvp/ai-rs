@@ -28,7 +28,7 @@ reqwest.workspace = true
 sysinfo = "0.33"
 lindera = { version = "7", features = ["embed-ipadic"] }
 xmltree = "0.10"
-tokio-tungstenite = "0.26"
+tokio-tungstenite.workspace = true
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 unicode-normalization = "0.1"
