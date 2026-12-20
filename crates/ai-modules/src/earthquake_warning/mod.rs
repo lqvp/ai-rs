@@ -146,9 +146,14 @@ struct PersistedData {
     #[serde(rename = "detailedEarthquakePosts", default)]
     detailed_earthquake_posts: HashMap<String, String>,
     /// 震度速報の投稿記録 (key = 発表時刻の分までの数字列)。
+    /// 同じ分に別々の地震が起きうるため Vec で保持し区域照合で区別する。
     /// DetailScale 到着時に時間近傍で引いて返信チェインする
     #[serde(rename = "scalepromptPosts", default)]
-    scaleprompt_posts: HashMap<String, ScalepromptPost>,
+    scaleprompt_posts: HashMap<String, Vec<ScalepromptPost>>,
+    /// 地震ごとの描画済み画像ファイル (key = "発生時刻分|kind")。
+    /// 続報では再描画・再アップロードせず同じ drive file を再利用する
+    #[serde(rename = "quakeRenderedFiles", default)]
+    quake_rendered_files: HashMap<String, RenderedQuakeFile>,
     #[serde(rename = "processedJmaXmlIds", default)]
     processed_jma_xml_ids: HashMap<String, i64>,
     #[serde(rename = "pendingJmaXmlEntries", default)]
@@ -165,6 +170,13 @@ struct EqState {
     wolfx_tsunami_trusted_until: i64,
     has_wolfx_special_eq_baseline: bool,
     has_earthquake_info_baseline: bool,
+}
+
+/// 描画済み地震マップ画像 (チェイン内で再利用)
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct RenderedQuakeFile {
+    pub file_id: String,
+    pub rendered_at: i64,
 }
 
 /// 震度速報の投稿記録 (TS parity なし — renderer 拡張)
@@ -259,10 +271,12 @@ async fn post_note_with_file(
         .map_err(|e| e.to_string())
 }
 
-/// 画像A (震源・震度情報マップ) の生成とドライブアップロード。
-/// 失敗してもテキスト投稿は行うため Option で返す。
+/// 画像A (震源・震度情報マップ) — チェイン内では描画済みファイルを再利用する。
+/// 毎回の続報で再描画+再アップロードするのは無駄なので、同一地震の続報では
+/// 最初に描画した drive file をそのまま添付する (テキスト側が最新情報を持つ)
 async fn render_and_upload_quake_map(
     ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
     data: &P2PQuakeEarthquakeData,
 ) -> Option<String> {
     let enabled = ctx
@@ -274,6 +288,21 @@ async fn render_and_upload_quake_map(
     if !enabled {
         return None;
     }
+    let cache_key = data.earthquake.as_ref().map(|eq| {
+        let digits: String = eq
+            .time
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(12)
+            .collect();
+        format!("{digits}|detail")
+    });
+    if let Some(key) = &cache_key {
+        let st = state.lock().await;
+        if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
+            return Some(cached.file_id.clone());
+        }
+    }
     let png = render::render_quake_map(data)?;
     match ctx
         .runtime
@@ -281,7 +310,20 @@ async fn render_and_upload_quake_map(
         .upload_drive_file(png, "earthquake.png", "image/png")
         .await
     {
-        Ok(file) => Some(file.id.clone()),
+        Ok(file) => {
+            if let Some(key) = &cache_key {
+                let mut st = state.lock().await;
+                st.persisted.quake_rendered_files.insert(
+                    key.clone(),
+                    RenderedQuakeFile {
+                        file_id: file.id.clone(),
+                        rendered_at: now_ms(),
+                    },
+                );
+                persist_state(ctx, &st).await;
+            }
+            Some(file.id.clone())
+        }
         Err(e) => {
             tracing::warn!(error = %e, "earthquake: image upload failed");
             None
@@ -1277,13 +1319,15 @@ fn find_matching_scaleprompt_post(st: &EqState, data: &P2PQuakeEarthquakeData) -
     let eq = data.earthquake.as_ref()?;
     let detail_ms = parse_p2p_time_ms(&eq.time)?;
     let mut best: Option<(i64, String)> = None;
-    for post in st.persisted.scaleprompt_posts.values() {
-        let Some(sp_ms) = parse_p2p_time_ms(&post.occurrence_time) else {
-            continue;
-        };
-        let diff_min = (detail_ms - sp_ms).abs() / 60000;
-        if diff_min <= 10 && best.as_ref().map(|(b, _)| sp_ms > *b).unwrap_or(true) {
-            best = Some((sp_ms, post.post_id.clone()));
+    for entries in st.persisted.scaleprompt_posts.values() {
+        for post in entries {
+            let Some(sp_ms) = parse_p2p_time_ms(&post.occurrence_time) else {
+                continue;
+            };
+            let diff_min = (detail_ms - sp_ms).abs() / 60000;
+            if diff_min <= 10 && best.as_ref().map(|(b, _)| sp_ms > *b).unwrap_or(true) {
+                best = Some((sp_ms, post.post_id.clone()));
+            }
         }
     }
     best.map(|(_, id)| id)
@@ -1398,14 +1442,19 @@ async fn handle_p2p_scaleprompt(
         st.persisted
             .scaleprompt_posts
             .get(&key)
-            .filter(|p| {
-                !p.areas.is_empty()
-                    && !new_areas.is_empty()
-                    && p.areas.iter().any(|a| new_areas.contains(a))
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .filter(|p| {
+                        !p.areas.is_empty()
+                            && !new_areas.is_empty()
+                            && p.areas.iter().any(|a| new_areas.contains(a))
+                    })
+                    .max_by_key(|p| p.posted_at)
+                    .map(|p| p.post_id.clone())
             })
-            .map(|p| p.post_id.clone())
     };
-    let file_id = render_and_upload_scaleprompt_map(ctx, data).await;
+    let file_id = render_and_upload_scaleprompt_map(ctx, state, data).await;
     match post_note_with_file(ctx, &text, reply_to, file_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
@@ -1422,20 +1471,36 @@ async fn handle_p2p_scaleprompt(
                         .collect()
                 })
                 .unwrap_or_default();
-            st.persisted.scaleprompt_posts.insert(
-                key,
-                ScalepromptPost {
-                    post_id: post_id.clone(),
-                    posted_at: now_ms(),
-                    occurrence_time: eq.time.clone(),
-                    areas: area_names,
-                },
-            );
+            let entries = st.persisted.scaleprompt_posts.entry(key).or_default();
+            // 区域が重なる既存エントリ = 同一地震とみなし最新投稿で更新、
+            // なければ別地震として新規エントリを追加 (review finding)
+            let overlap = entries.iter().position(|p| {
+                !p.areas.is_empty() && p.areas.iter().any(|a| area_names.contains(a))
+            });
+            match overlap {
+                Some(i) => {
+                    entries[i].post_id = post_id.clone();
+                    entries[i].posted_at = now_ms();
+                    entries[i].areas = area_names;
+                }
+                None => {
+                    entries.push(ScalepromptPost {
+                        post_id: post_id.clone(),
+                        posted_at: now_ms(),
+                        occurrence_time: eq.time.clone(),
+                        areas: area_names,
+                    });
+                }
+            }
             // TTL 整理 — 2時間以上前の速報投稿はチェイン対象外なので捨てる
             let cutoff = now_ms() - 2 * 3600 * 1000;
+            st.persisted.scaleprompt_posts.retain(|_, entries| {
+                entries.retain(|p| p.posted_at > cutoff);
+                !entries.is_empty()
+            });
             st.persisted
-                .scaleprompt_posts
-                .retain(|_, p| p.posted_at > cutoff);
+                .quake_rendered_files
+                .retain(|_, f| f.rendered_at > cutoff);
             persist_state(ctx, &st).await;
             tracing::info!(id = %data.id, "earthquake: scaleprompt posted");
         }
@@ -1445,9 +1510,10 @@ async fn handle_p2p_scaleprompt(
     }
 }
 
-/// 震度速報マップ (画像B) の生成とアップロード
+/// 震度速報マップ (画像B) — detail と同じくチェイン内で再利用
 async fn render_and_upload_scaleprompt_map(
     ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
     data: &P2PQuakeEarthquakeData,
 ) -> Option<String> {
     let enabled = ctx
@@ -1459,6 +1525,21 @@ async fn render_and_upload_scaleprompt_map(
     if !enabled {
         return None;
     }
+    let cache_key = data.earthquake.as_ref().map(|eq| {
+        let digits: String = eq
+            .time
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(12)
+            .collect();
+        format!("{digits}|scaleprompt")
+    });
+    if let Some(key) = &cache_key {
+        let st = state.lock().await;
+        if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
+            return Some(cached.file_id.clone());
+        }
+    }
     let png = render::render_scaleprompt_map(data)?;
     match ctx
         .runtime
@@ -1466,7 +1547,20 @@ async fn render_and_upload_scaleprompt_map(
         .upload_drive_file(png, "quake_scaleprompt.png", "image/png")
         .await
     {
-        Ok(file) => Some(file.id.clone()),
+        Ok(file) => {
+            if let Some(key) = &cache_key {
+                let mut st = state.lock().await;
+                st.persisted.quake_rendered_files.insert(
+                    key.clone(),
+                    RenderedQuakeFile {
+                        file_id: file.id.clone(),
+                        rendered_at: now_ms(),
+                    },
+                );
+                persist_state(ctx, &st).await;
+            }
+            Some(file.id.clone())
+        }
         Err(e) => {
             tracing::warn!(error = %e, "earthquake: scaleprompt image upload failed");
             None
@@ -1617,7 +1711,7 @@ async fn handle_p2p_quake_earthquake_data(
     }
 
     let text = generate_p2p_quake_earthquake_info_message(&data);
-    let file_id = render_and_upload_quake_map(ctx, &data).await;
+    let file_id = render_and_upload_quake_map(ctx, state, &data).await;
     match post_note_with_file(ctx, &text, reply_id, file_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
@@ -2442,7 +2536,9 @@ mod tests {
     fn make_scaleprompt_state(entries: Vec<(&str, ScalepromptPost)>) -> EqState {
         let mut st = EqState::default();
         for (k, v) in entries {
-            st.persisted.scaleprompt_posts.insert(k.to_string(), v);
+            st.persisted
+                .scaleprompt_posts
+                .insert(k.to_string(), vec![v]);
         }
         st
     }

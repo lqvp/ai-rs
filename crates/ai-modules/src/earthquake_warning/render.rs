@@ -48,10 +48,15 @@ pub fn resolve_points(data: &P2PQuakeEarthquakeData) -> Vec<ResolvedPoint> {
             });
             continue;
         }
-        // プレフィックス一致 (観測点名は市区町村名で始まることが多い)
-        let prefix_hit = ai_render::japan_map::stations()
-            .iter()
-            .find(|s| s.name.starts_with(p.addr.as_str()) || p.addr.starts_with(s.name.as_str()));
+        // プレフィックス一致 (観測点名は市区町村名で始まることが多い)。
+        // ただし region (細分区域名) が P2P の pref を含む場合に限定 —
+        // これがないと「長野」→ 群馬の長野原町のような誤配置になる (review 指摘)
+        let prefix_hit = ai_render::japan_map::stations().iter().find(|s| {
+            (s.name.starts_with(p.addr.as_str()) || p.addr.starts_with(s.name.as_str()))
+                && (s.region.starts_with(p.pref.as_str())
+                    || p.pref.starts_with(s.region.as_str())
+                    || s.region.contains(p.pref.as_str()))
+        });
         if let Some(st) = prefix_hit {
             out.push(ResolvedPoint {
                 addr: p.addr.clone(),

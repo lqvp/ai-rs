@@ -9,3 +9,4 @@ config.toml
 memory.json
 aichat-*.json
 .env
+font.ttf

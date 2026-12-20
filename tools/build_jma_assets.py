@@ -88,6 +88,47 @@ def convert_polygons(shp_path, out_path, kind, tolerance):
     size = os.path.getsize(out_path)
     print(f'{out_path}: {len(entries)} entries, pts {total_pts_in} -> {total_pts_out}, {size/1024:.0f} KiB')
 
+def convert_geojson_prefectures(geojson_path, out_path, tolerance):
+    """地球地図日本由来の海岸線正確な都道府県ポリゴン (dataofjapan/land japan.geojson)
+    を変換する。JMA 地震情報区域ポリゴンは海上まで矩形に延長されており
+    ベース地図としては不自然なため、ベースはこちらを使い、
+    JMA データは細分区域の塗り分け専用とする。
+    ライセンス: 非営利は出典明記 (地図: 地球地図日本)"""
+    import json
+    data = json.load(open(geojson_path, encoding='utf-8'))
+    entries = []
+    total_pts_in = total_pts_out = 0
+    for feat in data['features']:
+        name = feat['properties']['nam_ja']
+        code = str(feat['properties']['id'])
+        geom = feat['geometry']
+        polys = geom['coordinates'] if geom['type'] == 'MultiPolygon' else [geom['coordinates']]
+        parts = []
+        for poly in polys:
+            # poly[0] が外周、poly[1:] が穴 — 全て独立リングとして保持
+            for ring in poly:
+                pts = [(p[0], p[1]) for p in ring]  # (lon, lat)
+                total_pts_in += len(pts)
+                simplified = douglas_peucker(pts, tolerance)
+                if len(simplified) >= 3:
+                    parts.append(simplified)
+                    total_pts_out += len(simplified)
+        entries.append((code, name, parts))
+    with open(out_path, 'wb') as f:
+        write_header(f, 1, len(entries))
+        for code, name, parts in entries:
+            cb, nb = code.encode('utf-8'), name.encode('utf-8')
+            f.write(struct.pack('<H', len(cb))); f.write(cb)
+            f.write(struct.pack('<H', len(nb))); f.write(nb)
+            f.write(struct.pack('<I', len(parts)))
+            for pts in parts:
+                f.write(struct.pack('<I', len(pts)))
+                for x, y in pts:
+                    f.write(struct.pack('<ii', int(round(y * Q)), int(round(x * Q))))
+    size = os.path.getsize(out_path)
+    print(f'{out_path}: {len(entries)} entries, pts {total_pts_in} -> {total_pts_out}, {size/1024:.0f} KiB')
+
+
 def convert_stations_json(json_path, out_path):
     """iku55/jma_int_stations の stations.json (気象庁公式資料を編集した全観測点マスタ、
     4361点) を変換する。https://github.com/iku55/jma_int_stations
@@ -153,7 +194,7 @@ if __name__ == '__main__':
     pref_shp = glob.glob(f'{base}/pref_eq/*.shp')[0]
     area_shp = glob.glob(f'{base}/area_e/*.shp')[0]
     # 0.003deg ≈ 300m — 全国表示(縮尺約60px/deg)で0.2px以下、地域ズーム(500px/deg)でも1.5px
-    convert_polygons(pref_shp, f'{out}/jma_pref.bin', 1, 0.003)
+    convert_geojson_prefectures(f'{base}/japan.geojson', f'{out}/jma_pref.bin', 0.003)
     convert_polygons(area_shp, f'{out}/jma_area.bin', 2, 0.003)
     stations_json = f'{base}/stations.json'
     if os.path.exists(stations_json):

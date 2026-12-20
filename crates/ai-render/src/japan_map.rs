@@ -184,10 +184,10 @@ impl Viewport {
         // 余白 25% (片側 12.5%)
         let lat_span = (max_lat - min_lat).max(0.5);
         let lon_span = (max_lon - min_lon).max(0.5);
-        min_lat -= lat_span * 0.125;
-        max_lat += lat_span * 0.125;
-        min_lon -= lon_span * 0.125;
-        max_lon += lon_span * 0.125;
+        min_lat -= lat_span * 0.18;
+        max_lat += lat_span * 0.18;
+        min_lon -= lon_span * 0.18;
+        max_lon += lon_span * 0.18;
         // 最小スパンの保証 (中心を維持して拡大)
         let ensure_span = |min: &mut f64, max: &mut f64, min_span: f64| {
             if *max - *min < min_span {
@@ -300,7 +300,7 @@ pub fn draw_base_map_at(
     if let Some(path) = land_path {
         canvas
             .pixmap_mut()
-            .fill_path(&path, &paint, tiny_skia::FillRule::EvenOdd, transform, None);
+            .fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
     }
     // 県界 stroke
     let mut spaint = Paint::default();
@@ -389,7 +389,7 @@ pub fn fill_region_at(
     canvas.pixmap_mut().fill_path(
         &path,
         &paint,
-        tiny_skia::FillRule::EvenOdd,
+        tiny_skia::FillRule::Winding,
         Transform::from_translate(ox, oy),
         None,
     );
