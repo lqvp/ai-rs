@@ -19,9 +19,7 @@ pub(super) async fn run_wander_tick(
     let wander_enabled = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.enabled)
         .unwrap_or(false);
     if !wander_enabled {
@@ -32,37 +30,27 @@ pub(super) async fn run_wander_tick(
         active_hours_start: ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
+            .aichat_wander()
             .and_then(|s| s.active_hours_start),
         active_hours_end: ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
+            .aichat_wander()
             .and_then(|s| s.active_hours_end),
         min_gap_minutes: ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
+            .aichat_wander()
             .and_then(|s| s.min_gap_minutes),
         min_runs_per_hour: ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
+            .aichat_wander()
             .and_then(|s| s.min_runs_per_hour),
         max_runs_per_hour: ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
+            .aichat_wander()
             .and_then(|s| s.max_runs_per_hour),
     };
 
@@ -103,9 +91,7 @@ pub(super) async fn run_wander_tick(
     let timeline_kind = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.timeline.as_deref())
         .unwrap_or("hybrid")
         .to_string();
@@ -118,9 +104,7 @@ pub(super) async fn run_wander_tick(
     let notes_limit = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.notes_limit)
         .unwrap_or(30);
 
@@ -138,9 +122,7 @@ pub(super) async fn run_wander_tick(
     let max_age_ms = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.max_note_age_minutes)
         .unwrap_or(60)
         * 60_000;
@@ -206,44 +188,34 @@ pub(super) async fn run_wander_tick(
     let reaction_max_age_ms = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.reaction_max_age_minutes)
         .unwrap_or(180)
         * 60_000;
     let reply_max_age_ms = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.reply_max_age_minutes)
         .unwrap_or(60)
         * 60_000;
     let user_react_cooldown_ms = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.user_reaction_cooldown_minutes)
         .unwrap_or(60)
         * 60_000;
     let user_reply_cooldown_min = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.user_reply_cooldown_minutes)
         .unwrap_or(360);
     let min_affinity = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.min_affinity)
         .unwrap_or(0);
 
@@ -397,42 +369,32 @@ pub(super) async fn run_wander_tick(
         let followup_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.event_follow_up.as_ref())
+            .aichat_event_follow_up()
             .and_then(|s| s.enabled)
             .unwrap_or(false);
         if followup_enabled {
             let max_per_day = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.event_follow_up.as_ref())
+                .aichat_event_follow_up()
                 .and_then(|s| s.max_per_day)
                 .unwrap_or(3);
             let user_cooldown_hours = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.event_follow_up.as_ref())
+                .aichat_event_follow_up()
                 .and_then(|s| s.user_cooldown_hours)
                 .unwrap_or(72);
             let min_age_hours = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.event_follow_up.as_ref())
+                .aichat_event_follow_up()
                 .and_then(|s| s.min_age_hours)
                 .unwrap_or(12);
             let max_age_days = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.event_follow_up.as_ref())
+                .aichat_event_follow_up()
                 .and_then(|s| s.max_age_days)
                 .unwrap_or(7);
             let guard = state_ref.lock().await;
@@ -670,9 +632,7 @@ pub(super) async fn run_wander_tick(
     let max_reactions = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.wander.as_ref())
+        .aichat_wander()
         .and_then(|s| s.max_reactions_per_run)
         .unwrap_or(3) as usize;
     let mut acted_ids: Vec<String> = Vec::new();
@@ -819,9 +779,7 @@ pub(super) async fn run_wander_tick(
                 let append_hashtag = ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.wander.as_ref())
+                    .aichat_wander()
                     .and_then(|s| s.append_hashtag)
                     .unwrap_or(false);
                 let final_text = if append_hashtag {
@@ -915,17 +873,13 @@ pub(super) async fn run_wander_tick(
                             let write_enabled = ctx
                                 .runtime
                                 .config
-                                .aichat
-                                .as_ref()
-                                .and_then(|s| s.memory.as_ref())
+                                .aichat_memory()
                                 .and_then(|s| s.write_enabled)
                                 .unwrap_or(true);
                             let retention_days = ctx
                                 .runtime
                                 .config
-                                .aichat
-                                .as_ref()
-                                .and_then(|s| s.memory.as_ref())
+                                .aichat_memory()
                                 .and_then(|s| s.observation_retention_days)
                                 .unwrap_or(14);
                             let guard = state_ref.lock().await;
@@ -1065,9 +1019,7 @@ pub(super) async fn run_wander_tick(
         let posts_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
+            .aichat_wander()
             .and_then(|s| s.enable_posts)
             .unwrap_or(false)
             && {
@@ -1135,17 +1087,13 @@ pub(super) async fn run_wander_tick(
                     let write_enabled = ctx
                         .runtime
                         .config
-                        .aichat
-                        .as_ref()
-                        .and_then(|s| s.memory.as_ref())
+                        .aichat_memory()
                         .and_then(|s| s.write_enabled)
                         .unwrap_or(true);
                     let retention_days = ctx
                         .runtime
                         .config
-                        .aichat
-                        .as_ref()
-                        .and_then(|s| s.memory.as_ref())
+                        .aichat_memory()
                         .and_then(|s| s.observation_retention_days)
                         .unwrap_or(14);
                     if write_enabled {
