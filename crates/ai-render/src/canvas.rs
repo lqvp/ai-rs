@@ -165,6 +165,44 @@ impl Canvas {
             .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 
+    /// 円の塗りつぶし (震度ドット等)
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, hex: &str) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, radius);
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// 円の縁取り
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, width: f32, hex: &str) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, radius);
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// 高度な描画 (ポリゴン結合 fill 等) のための生アクセス
+    pub fn pixmap_mut(&mut self) -> &mut Pixmap {
+        &mut self.pixmap
+    }
+
     /// PNG バイト列にエンコード (canvas.toBuffer('image/png') 相当)
     pub fn to_png(&self) -> Vec<u8> {
         self.pixmap.encode_png().expect("png encode")

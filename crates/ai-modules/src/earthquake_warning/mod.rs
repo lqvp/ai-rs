@@ -10,6 +10,7 @@
 
 pub mod format;
 pub mod jma_xml;
+pub mod render;
 pub mod socket;
 pub mod types;
 pub mod validation;
