@@ -91,6 +91,66 @@ pub struct Config {
     pub info: Option<toml::Value>,
 }
 
+impl Config {
+    /// aichat サブセクションへの簡易アクセサ群。
+    /// `config.aichat.as_ref().and_then(|s| s.wander.as_ref())` の3段連鎖を
+    /// `config.aichat_wander()` の1段に短絡する (デフォルト適用は読み出し側のまま)。
+    pub fn aichat_wander(&self) -> Option<&AichatWander> {
+        self.aichat.as_ref()?.wander.as_ref()
+    }
+    pub fn aichat_memory(&self) -> Option<&AichatMemory> {
+        self.aichat.as_ref()?.memory.as_ref()
+    }
+    pub fn aichat_affinity(&self) -> Option<&AichatAffinity> {
+        self.aichat.as_ref()?.affinity.as_ref()
+    }
+    pub fn aichat_orchestrator(&self) -> Option<&AichatOrchestrator> {
+        self.aichat.as_ref()?.orchestrator.as_ref()
+    }
+    pub fn aichat_guardrails(&self) -> Option<&AichatGuardrails> {
+        self.aichat.as_ref()?.guardrails.as_ref()
+    }
+    pub fn aichat_turn_coalesce(&self) -> Option<&AichatTurnCoalesce> {
+        self.aichat.as_ref()?.turn_coalesce.as_ref()
+    }
+    pub fn aichat_emojis(&self) -> Option<&AichatEmojis> {
+        self.aichat.as_ref()?.emojis.as_ref()
+    }
+    pub fn aichat_auto_note(&self) -> Option<&AichatAutoNote> {
+        self.aichat.as_ref()?.auto_note.as_ref()
+    }
+    pub fn aichat_event_follow_up(&self) -> Option<&AichatEventFollowUp> {
+        self.aichat.as_ref()?.event_follow_up.as_ref()
+    }
+    pub fn aichat_audit(&self) -> Option<&AichatAudit> {
+        self.aichat.as_ref()?.audit.as_ref()
+    }
+    pub fn aichat_chat(&self) -> Option<&AichatChat> {
+        self.aichat.as_ref()?.chat.as_ref()
+    }
+    pub fn aichat_reaction_follow_up(&self) -> Option<&AichatReactionFollowUp> {
+        self.aichat.as_ref()?.reaction_follow_up.as_ref()
+    }
+    pub fn aichat_tools(&self) -> Option<&AichatTools> {
+        self.aichat.as_ref()?.tools.as_ref()
+    }
+    pub fn aichat_conversation(&self) -> Option<&AichatConversation> {
+        self.aichat.as_ref()?.conversation.as_ref()
+    }
+    pub fn aichat_random_talk(&self) -> Option<&AichatRandomTalk> {
+        self.aichat.as_ref()?.random_talk.as_ref()
+    }
+    pub fn aichat_presence_reaction(&self) -> Option<&AichatPresenceReaction> {
+        self.aichat.as_ref()?.presence_reaction.as_ref()
+    }
+    pub fn aichat_llm_guard(&self) -> Option<&AichatLlmGuard> {
+        self.aichat.as_ref()?.llm_guard.as_ref()
+    }
+    pub fn llm_openai(&self) -> Option<&LlmOpenaiSection> {
+        self.llm.as_ref()?.openai.as_ref()
+    }
+}
+
 /// update-checker モジュールの設定 (TS 版 schema.ts 相当)。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
