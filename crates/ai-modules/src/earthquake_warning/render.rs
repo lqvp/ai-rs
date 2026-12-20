@@ -148,8 +148,9 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
     let map_x = 0.0f32;
     let map_y = header_h;
     let map_w = IMAGE_WIDTH as f32 * 0.65;
-    // マップはキャンバス下端まで使う (フッタは帯を敷いて重ねる)
-    let map_h = IMAGE_HEIGHT as f32 - header_h;
+    // マップのコンテンツはフッタ帯の手前まで — 下端まで伸ばすと
+    // 南端の観測点がフッタに隠れる。帯は不透明なので境界のシームは見えない
+    let map_h = IMAGE_HEIGHT as f32 - header_h - footer_h;
     let side_x = map_w + 16.0;
     let side_w = IMAGE_WIDTH as f32 - side_x - 16.0;
 
@@ -427,7 +428,7 @@ pub fn render_scaleprompt_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> 
     let map_x = 0.0f32;
     let map_y = header_h;
     let map_w = IMAGE_WIDTH as f32 * 0.65;
-    let map_h = IMAGE_HEIGHT as f32 - header_h;
+    let map_h = IMAGE_HEIGHT as f32 - header_h - footer_h;
     let side_x = map_w + 16.0;
     let side_w = IMAGE_WIDTH as f32 - side_x - 16.0;
 
