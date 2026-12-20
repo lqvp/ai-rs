@@ -178,35 +178,20 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn eq_config(ctx: &ModuleContext, key: &str) -> Option<toml::Value> {
-    ctx.runtime
-        .config
-        .earthquake_warning
-        .as_ref()
-        .and_then(|v| v.get(key))
-        .cloned()
-}
-
-fn config_str(ctx: &ModuleContext, key: &str) -> Option<String> {
-    eq_config(ctx, key).and_then(|v| v.as_str().map(|s| s.to_string()))
-}
-
-fn config_i64(ctx: &ModuleContext, key: &str) -> Option<i64> {
-    eq_config(ctx, key).and_then(|v| v.as_integer())
-}
-
-fn config_f64(ctx: &ModuleContext, key: &str) -> Option<f64> {
-    eq_config(ctx, key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-}
-
-fn config_bool(ctx: &ModuleContext, key: &str) -> Option<bool> {
-    eq_config(ctx, key).and_then(|v| v.as_bool())
-}
-
 fn report_threshold(ctx: &ModuleContext) -> ReportThreshold {
     ReportThreshold {
-        min_intensity: config_i64(ctx, "minIntensityThreshold").unwrap_or(3),
-        min_magnitude_for_weak: config_f64(ctx, "minMagnitudeForWeak").unwrap_or(4.0),
+        min_intensity: ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.min_intensity_threshold)
+            .unwrap_or(3),
+        min_magnitude_for_weak: ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.min_magnitude_for_weak)
+            .unwrap_or(4.0),
     }
 }
 
@@ -275,20 +260,40 @@ fn socket_options(ctx: &ModuleContext, url: String, label: &str) -> ManagedSocke
         url,
         label: label.to_string(),
         user_agent: user_agent_ws(ctx),
-        max_reconnect_attempts: config_i64(ctx, "websocketReconnectMaxAttempts")
+        max_reconnect_attempts: ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.websocket_reconnect_max_attempts)
             .map(|v| v as u32)
             .unwrap_or(10),
-        reconnect_delay_ms: config_i64(ctx, "websocketReconnectDelay")
+        reconnect_delay_ms: ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.websocket_reconnect_delay)
             .map(|v| v as u64)
             .unwrap_or(5000),
-        max_reconnect_delay_ms: config_i64(ctx, "maxReconnectDelay")
+        max_reconnect_delay_ms: ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.max_reconnect_delay)
             .map(|v| v as u64)
             .unwrap_or(300_000),
         heartbeat: Some(HeartbeatOptions {
-            interval_ms: config_i64(ctx, "heartbeatIntervalMs")
+            interval_ms: ctx
+                .runtime
+                .config
+                .earthquake_warning_section()
+                .and_then(|k| k.heartbeat_interval_ms)
                 .map(|v| v as u64)
                 .unwrap_or(60_000),
-            timeout_ms: config_i64(ctx, "heartbeatTimeoutMs")
+            timeout_ms: ctx
+                .runtime
+                .config
+                .earthquake_warning_section()
+                .and_then(|k| k.heartbeat_timeout_ms)
                 .map(|v| v as u64)
                 .unwrap_or(120_000),
         }),
@@ -618,7 +623,11 @@ async fn mark_earthquake_info_baseline(
 }
 
 async fn initialize_earthquake_info_baseline(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
-    let url = config_str(ctx, "wolfxEarthquakeInfoSnapshotUrl")
+    let url = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.wolfx_earthquake_info_snapshot_url.clone())
         .unwrap_or_else(|| "https://api.wolfx.jp/jma_eqlist.json".to_string());
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -944,7 +953,11 @@ fn special_eq_signature(report: &types::WolfxSpecialEqReport, appendix: Option<&
 }
 
 async fn initialize_wolfx_special_eq_baseline(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
-    let url = config_str(ctx, "wolfxSpecialEqSnapshotUrl")
+    let url = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.wolfx_special_eq_snapshot_url.clone())
         .unwrap_or_else(|| "https://api.wolfx.jp/jma_special_eq.json".to_string());
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -1101,7 +1114,13 @@ async fn process_wolfx_special_eq_data(
 
 /// Wolfx 津波が使えない間だけ P2P 津波へ落とす (TS parity)
 async fn should_use_p2p_tsunami_fallback(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) -> bool {
-    if config_bool(ctx, "wolfxTsunamiEnabled") == Some(false) {
+    if ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.wolfx_tsunami_enabled)
+        == Some(false)
+    {
         return true;
     }
     let st = state.lock().await;
@@ -1109,7 +1128,12 @@ async fn should_use_p2p_tsunami_fallback(ctx: &ModuleContext, state: &Arc<Mutex<
     if now - st.wolfx_tsunami_started_at < 10_000 {
         return false;
     }
-    let heartbeat_timeout_ms = config_i64(ctx, "heartbeatTimeoutMs").unwrap_or(120_000);
+    let heartbeat_timeout_ms = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.heartbeat_timeout_ms)
+        .unwrap_or(120_000);
     // socket 側で heartbeat 監視しているため、ここでは trustedUntil のみ見る
     // (TS は isOpen + heartbeat も見るが、接続状態は socket task が張り直すので
     //  実質 trustedUntil がフォールバックの決定要素になる)
@@ -1239,7 +1263,13 @@ async fn handle_p2p_quake_earthquake_data(
         return;
     };
 
-    if config_bool(ctx, "earthquakeInfoEnabled") == Some(false) {
+    if ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.earthquake_info_enabled)
+        == Some(false)
+    {
         return;
     }
     let issue_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
@@ -1601,7 +1631,11 @@ async fn initialize_jma_xml_baseline(ctx: &ModuleContext, state: &Arc<Mutex<EqSt
             return;
         }
     }
-    let url = config_str(ctx, "jmaXmlFeedUrl")
+    let url = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.jma_xml_feed_url.clone())
         .unwrap_or_else(|| "https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml".to_string());
     match fetch_text(ctx, &url).await {
         Ok(xml) => {
@@ -1684,7 +1718,11 @@ async fn process_jma_xml_feed(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) 
         process_pending_jma_xml_entry(ctx, state, &id, &entry, &report).await;
     }
 
-    let url = config_str(ctx, "jmaXmlFeedUrl")
+    let url = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.jma_xml_feed_url.clone())
         .unwrap_or_else(|| "https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml".to_string());
     let xml = match fetch_text(ctx, &url).await {
         Ok(x) => x,
@@ -1923,31 +1961,43 @@ impl Module for EarthquakeWarningModule {
     }
 
     async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        if config_bool(ctx, "enabled") != Some(true) {
+        if ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.enabled)
+            != Some(true)
+        {
             return Ok(InstallOutcome::Disabled);
         }
 
         restore_state(ctx, &self.state).await;
 
-        let urls =
-            |key: &str, default: &str| config_str(ctx, key).unwrap_or_else(|| default.to_string());
+        let wolfx_ws_url = ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.wolfx_web_socket_url.clone())
+            .unwrap_or_else(|| "wss://ws-api.wolfx.jp/jma_eew".to_string());
 
         // EEW (jma_eew)
         {
             let ctx2 = ctx.clone();
             let state = self.state.clone();
-            let opts = socket_options(
-                ctx,
-                urls("wolfxWebSocketUrl", "wss://ws-api.wolfx.jp/jma_eew"),
-                "WolfxEEW",
-            );
+            let opts = socket_options(ctx, wolfx_ws_url, "WolfxEEW");
             ctx.spawn(async move {
                 run_socket_loop(ctx2, state, opts, SocketKind::Eew).await;
             });
         }
 
         // 地震情報 (jma_eqlist)
-        if config_bool(ctx, "earthquakeInfoEnabled") != Some(false) {
+        if ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.earthquake_info_enabled)
+            != Some(false)
+        {
             let ctx2 = ctx.clone();
             let state = self.state.clone();
             let state2 = self.state.clone();
@@ -1957,10 +2007,11 @@ impl Module for EarthquakeWarningModule {
             let ctx3 = ctx.clone();
             let opts = socket_options(
                 ctx,
-                urls(
-                    "wolfxEarthquakeInfoWebSocketUrl",
-                    "wss://ws-api.wolfx.jp/jma_eqlist",
-                ),
+                ctx.runtime
+                    .config
+                    .earthquake_warning_section()
+                    .and_then(|k| k.wolfx_earthquake_info_web_socket_url.clone())
+                    .unwrap_or_else(|| "wss://ws-api.wolfx.jp/jma_eqlist".to_string()),
                 "WolfxEqList",
             );
             ctx.spawn(async move {
@@ -1969,15 +2020,22 @@ impl Module for EarthquakeWarningModule {
         }
 
         // Wolfx 津波
-        if config_bool(ctx, "wolfxTsunamiEnabled") != Some(false) {
+        if ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.wolfx_tsunami_enabled)
+            != Some(false)
+        {
             let ctx2 = ctx.clone();
             let state = self.state.clone();
             let opts = socket_options(
                 ctx,
-                urls(
-                    "wolfxTsunamiWebSocketUrl",
-                    "wss://ws-api.wolfx.jp/jma_tsunami",
-                ),
+                ctx.runtime
+                    .config
+                    .earthquake_warning_section()
+                    .and_then(|k| k.wolfx_tsunami_web_socket_url.clone())
+                    .unwrap_or_else(|| "wss://ws-api.wolfx.jp/jma_tsunami".to_string()),
                 "WolfxTsunami",
             );
             ctx.spawn(async move {
@@ -1986,16 +2044,23 @@ impl Module for EarthquakeWarningModule {
         }
 
         // Wolfx 特別地震情報
-        if config_bool(ctx, "wolfxSpecialEqEnabled") != Some(false) {
+        if ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.wolfx_special_eq_enabled)
+            != Some(false)
+        {
             let ctx2 = ctx.clone();
             let state = self.state.clone();
             let state2 = self.state.clone();
             let opts = socket_options(
                 ctx,
-                urls(
-                    "wolfxSpecialEqWebSocketUrl",
-                    "wss://ws-api.wolfx.jp/jma_special_eq",
-                ),
+                ctx.runtime
+                    .config
+                    .earthquake_warning_section()
+                    .and_then(|k| k.wolfx_special_eq_web_socket_url.clone())
+                    .unwrap_or_else(|| "wss://ws-api.wolfx.jp/jma_special_eq".to_string()),
                 "WolfxSpecialEq",
             );
             ctx.spawn(async move {
@@ -2010,7 +2075,11 @@ impl Module for EarthquakeWarningModule {
             let state = self.state.clone();
             let mut opts = socket_options(
                 ctx,
-                urls("p2pWebSocketUrl", "wss://api.p2pquake.net/v2/ws"),
+                ctx.runtime
+                    .config
+                    .earthquake_warning_section()
+                    .and_then(|k| k.p2p_web_socket_url.clone())
+                    .unwrap_or_else(|| "wss://api.p2pquake.net/v2/ws".to_string()),
                 "P2PQuake",
             );
             opts.heartbeat = None; // P2P は heartbeat なし (TS parity)
@@ -2020,11 +2089,21 @@ impl Module for EarthquakeWarningModule {
         }
 
         // JMA XML ポーリング
-        if config_bool(ctx, "jmaXmlEnabled") != Some(false) {
+        if ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.jma_xml_enabled)
+            != Some(false)
+        {
             let ctx2 = ctx.clone();
             let state = self.state.clone();
             let state2 = self.state.clone();
-            let interval = config_i64(ctx, "jmaXmlPollIntervalMs")
+            let interval = ctx
+                .runtime
+                .config
+                .earthquake_warning_section()
+                .and_then(|k| k.jma_xml_poll_interval_ms)
                 .map(|v| v as u64)
                 .unwrap_or(60_000);
             ctx.spawn(async move {

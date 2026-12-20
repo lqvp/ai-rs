@@ -75,13 +75,13 @@ pub struct Config {
     #[serde(default)]
     pub aichat: Option<AichatSection>,
     #[serde(default)]
-    pub weather: Option<toml::Value>,
+    pub weather: Option<WeatherSection>,
     #[serde(default)]
-    pub mecab: Option<toml::Value>,
+    pub mecab: Option<MecabSection>,
     #[serde(default, rename = "earthquakeWarning")]
-    pub earthquake_warning: Option<toml::Value>,
+    pub earthquake_warning: Option<EarthquakeWarningSection>,
     #[serde(default)]
-    pub kiatsu: Option<toml::Value>,
+    pub kiatsu: Option<KiatsuSection>,
     #[serde(default)]
     pub sentry: Option<toml::Value>,
     #[serde(default)]
@@ -803,4 +803,96 @@ pub struct AichatToolsMisskey {
     pub allow_reaction: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeatherSection {
+    pub place: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub post_hour: Option<i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MecabSection {
+    pub path: Option<String>,
+    pub dictionary_path: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KiatsuSection {
+    pub enabled: Option<bool>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub location_name: Option<String>,
+    pub alert_threshold_hpa: Option<f64>,
+    pub hysteresis_hpa: Option<f64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub error_cooldown_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_error_retries: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_posts_per_day: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub request_timeout_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub update_interval_ms: Option<i64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarthquakeWarningSection {
+    pub enabled: Option<bool>,
+    pub earthquake_info_enabled: Option<bool>,
+    pub jma_xml_enabled: Option<bool>,
+    pub wolfx_special_eq_enabled: Option<bool>,
+    pub wolfx_tsunami_enabled: Option<bool>,
+    pub min_magnitude_for_weak: Option<f64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub heartbeat_interval_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub heartbeat_timeout_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub jma_xml_poll_interval_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_reconnect_delay: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub min_intensity_threshold: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub websocket_reconnect_delay: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub websocket_reconnect_max_attempts: Option<i64>,
+    pub jma_xml_feed_url: Option<String>,
+    pub wolfx_earthquake_info_snapshot_url: Option<String>,
+    pub wolfx_web_socket_url: Option<String>,
+    pub wolfx_earthquake_info_web_socket_url: Option<String>,
+    pub wolfx_tsunami_web_socket_url: Option<String>,
+    pub wolfx_special_eq_web_socket_url: Option<String>,
+    pub p2p_web_socket_url: Option<String>,
+    pub wolfx_special_eq_snapshot_url: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl Config {
+    pub fn weather_section(&self) -> Option<&WeatherSection> {
+        self.weather.as_ref()
+    }
+    pub fn mecab_section(&self) -> Option<&MecabSection> {
+        self.mecab.as_ref()
+    }
+    pub fn kiatsu_section(&self) -> Option<&KiatsuSection> {
+        self.kiatsu.as_ref()
+    }
+    pub fn earthquake_warning_section(&self) -> Option<&EarthquakeWarningSection> {
+        self.earthquake_warning.as_ref()
+    }
 }
