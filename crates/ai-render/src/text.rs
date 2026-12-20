@@ -86,10 +86,17 @@ fn biz_font_data() -> Option<Vec<(String, Vec<u8>)>> {
     for h in handles {
         out.push(h.join().ok().flatten()?);
     }
-    // ベストエフォートでキャッシュ — 書けなくてもメモリ上のバイトで描画する
+    // ベストエフォートでキャッシュ — 書けなくてもメモリ上のバイトで描画する。
+    // 書き込み途中のファイルを他スレッドの初回描画が読まないよう、
+    // 一意な一時ファイルに書いてからリネームで原子化する (レビュー指摘)
     if std::fs::create_dir_all("./fonts").is_ok() {
         for (path, bytes) in files.iter().zip(out.iter()) {
-            let _ = std::fs::write(path, bytes);
+            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
     let names = ["BIZUDPGothic-Regular.ttf", "BIZUDPGothic-Bold.ttf"];
