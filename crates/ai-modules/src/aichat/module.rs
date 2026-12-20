@@ -299,10 +299,8 @@ impl Module for AichatModule {
             ctx.runtime.clone(),
             ctx.runtime
                 .config
-                .weather
-                .as_ref()
-                .and_then(|w| w.get("place"))
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .weather_section()
+                .and_then(|w| w.place.clone())
                 .unwrap_or_else(|| "東京都".to_string()),
             server_host,
             ctx.runtime.self_user_id.clone().unwrap_or_default(),

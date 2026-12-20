@@ -92,11 +92,8 @@ impl KeywordModule {
         let ext_path = ctx
             .runtime
             .config
-            .mecab
-            .as_ref()
-            .and_then(|v| v.get("dictionaryPath"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .mecab_section()
+            .and_then(|m| m.dictionary_path.clone());
 
         let embedded_fallback = || {
             lindera::dictionary::load_dictionary("embedded://ipadic")

@@ -529,31 +529,20 @@ fn normalize_date_label(day_input: Option<&str>) -> &'static str {
     }
 }
 
-fn weather_config_str(ctx: &ModuleContext, key: &str) -> Option<String> {
-    ctx.runtime
-        .config
-        .weather
-        .as_ref()
-        .and_then(|v| v.get(key))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-}
-
-fn weather_config_i64(ctx: &ModuleContext, key: &str) -> Option<i64> {
-    ctx.runtime
-        .config
-        .weather
-        .as_ref()
-        .and_then(|v| v.get(key))
-        .and_then(|v| v.as_integer())
-}
-
 fn default_place(ctx: &ModuleContext) -> String {
-    weather_config_str(ctx, "place").unwrap_or_else(|| "東京都".to_string())
+    ctx.runtime
+        .config
+        .weather_section()
+        .and_then(|k| k.place.clone())
+        .unwrap_or_else(|| "東京都".to_string())
 }
 
 fn default_post_hour(ctx: &ModuleContext) -> i64 {
-    weather_config_i64(ctx, "postHour").unwrap_or(7)
+    ctx.runtime
+        .config
+        .weather_section()
+        .and_then(|k| k.post_hour)
+        .unwrap_or(7)
 }
 
 #[allow(clippy::large_enum_variant)]

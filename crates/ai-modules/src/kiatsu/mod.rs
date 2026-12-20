@@ -189,56 +189,56 @@ fn parse_local_hour_ms(time_local: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn kiatsu_config(ctx: &ModuleContext, key: &str) -> Option<toml::Value> {
-    ctx.runtime
-        .config
-        .kiatsu
-        .as_ref()
-        .and_then(|v| v.get(key))
-        .cloned()
-}
-
-fn config_i64(ctx: &ModuleContext, key: &str) -> Option<i64> {
-    kiatsu_config(ctx, key).and_then(|v| v.as_integer())
-}
-
-fn config_f64(ctx: &ModuleContext, key: &str) -> Option<f64> {
-    kiatsu_config(ctx, key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-}
-
-fn config_str(ctx: &ModuleContext, key: &str) -> Option<String> {
-    kiatsu_config(ctx, key).and_then(|v| v.as_str().map(|s| s.to_string()))
-}
-
-fn config_bool(ctx: &ModuleContext, key: &str) -> Option<bool> {
-    kiatsu_config(ctx, key).and_then(|v| v.as_bool())
-}
-
 fn alert_options(ctx: &ModuleContext) -> AlertOptions {
     AlertOptions {
-        threshold_hpa: config_f64(ctx, "alertThresholdHpa")
+        threshold_hpa: ctx
+            .runtime
+            .config
+            .kiatsu_section()
+            .and_then(|k| k.alert_threshold_hpa)
             .unwrap_or(DEFAULT_ALERT_OPTIONS.threshold_hpa),
-        hysteresis_hpa: config_f64(ctx, "hysteresisHpa")
+        hysteresis_hpa: ctx
+            .runtime
+            .config
+            .kiatsu_section()
+            .and_then(|k| k.hysteresis_hpa)
             .unwrap_or(DEFAULT_ALERT_OPTIONS.hysteresis_hpa),
     }
 }
 
 fn spot_key(ctx: &ModuleContext) -> String {
-    let lat = config_f64(ctx, "latitude").unwrap_or(defaults::LATITUDE);
-    let lon = config_f64(ctx, "longitude").unwrap_or(defaults::LONGITUDE);
+    let lat = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.latitude)
+        .unwrap_or(defaults::LATITUDE);
+    let lon = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.longitude)
+        .unwrap_or(defaults::LONGITUDE);
     format!("{lat},{lon}")
 }
 
 /// 投稿文と画像に出す地点名 (プライバシ保護で座標は出さない — TS parity)
 fn display_location_name(ctx: &ModuleContext) -> Option<String> {
-    if let Some(name) = config_str(ctx, "locationName") {
+    if let Some(name) = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.location_name.clone())
+    {
         let trimmed = name.trim().to_string();
         if !trimmed.is_empty() {
             return Some(trimmed);
         }
     }
-    let uses_default_coordinates =
-        kiatsu_config(ctx, "latitude").is_none() && kiatsu_config(ctx, "longitude").is_none();
+    let uses_default_coordinates = {
+        let section = ctx.runtime.config.kiatsu_section();
+        section.and_then(|k| k.latitude).is_none() && section.and_then(|k| k.longitude).is_none()
+    };
     if uses_default_coordinates {
         Some(defaults::LOCATION_NAME.to_string())
     } else {
@@ -281,9 +281,23 @@ async fn evaluate_internal(
     sync_post_day(ctx, &mut st).await;
 
     let attempt_at_ms = now_ms();
-    let latitude = config_f64(ctx, "latitude").unwrap_or(defaults::LATITUDE);
-    let longitude = config_f64(ctx, "longitude").unwrap_or(defaults::LONGITUDE);
-    let timeout_ms = config_i64(ctx, "requestTimeoutMs")
+    let latitude = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.latitude)
+        .unwrap_or(defaults::LATITUDE);
+    let longitude = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.longitude)
+        .unwrap_or(defaults::LONGITUDE);
+    let timeout_ms = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.request_timeout_ms)
         .map(|v| v as u64)
         .unwrap_or(defaults::REQUEST_TIMEOUT_MS);
 
@@ -419,7 +433,12 @@ async fn flush_pending_alert(ctx: &ModuleContext, st: &mut KiatsuState) {
 
     sync_post_day(ctx, st).await;
 
-    let max_posts = config_i64(ctx, "maxPostsPerDay").unwrap_or(defaults::MAX_POSTS_PER_DAY);
+    let max_posts = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.max_posts_per_day)
+        .unwrap_or(defaults::MAX_POSTS_PER_DAY);
     if st.posts_today >= max_posts {
         tracing::info!("kiatsu: daily post limit reached");
         return;
@@ -489,7 +508,11 @@ async fn handle_error(
         return;
     }
     st.error_count += 1;
-    let max_retries = config_i64(ctx, "maxErrorRetries")
+    let max_retries = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.max_error_retries)
         .map(|v| v as u32)
         .unwrap_or(defaults::MAX_ERROR_RETRIES);
     if st.error_count <= max_retries {
@@ -497,7 +520,11 @@ async fn handle_error(
     }
 
     st.suspended = true;
-    let cooldown_ms = config_i64(ctx, "errorCooldownMs")
+    let cooldown_ms = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.error_cooldown_ms)
         .map(|v| v as u64)
         .unwrap_or(defaults::ERROR_COOLDOWN_MS);
     let backoff_ms = backoff_delay_ms(cooldown_ms, st.consecutive_suspensions);
@@ -681,8 +708,12 @@ async fn ensure_fresh_for_mention(
     trigger: &Arc<tokio::sync::Notify>,
 ) {
     // 進行中の評価がある場合、ロック取得自体が「相乗り」になる
-    let update_interval_ms =
-        config_i64(ctx, "updateIntervalMs").unwrap_or(defaults::UPDATE_INTERVAL_MS as i64);
+    let update_interval_ms = ctx
+        .runtime
+        .config
+        .kiatsu_section()
+        .and_then(|k| k.update_interval_ms)
+        .unwrap_or(defaults::UPDATE_INTERVAL_MS as i64);
     let now = now_ms();
 
     {
@@ -713,7 +744,7 @@ impl Module for KiatsuModule {
     }
 
     async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        if config_bool(ctx, "enabled") == Some(false) {
+        if ctx.runtime.config.kiatsu_section().and_then(|k| k.enabled) == Some(false) {
             return Ok(InstallOutcome::Disabled);
         }
 
@@ -727,7 +758,11 @@ impl Module for KiatsuModule {
         restore_state(ctx, &self.state).await;
 
         // 定期評価 (TS parity — 即時初回 + updateIntervalMs 周期)
-        let update_interval_ms = config_i64(ctx, "updateIntervalMs")
+        let update_interval_ms = ctx
+            .runtime
+            .config
+            .kiatsu_section()
+            .and_then(|k| k.update_interval_ms)
             .map(|v| v as u64)
             .unwrap_or(defaults::UPDATE_INTERVAL_MS);
         {
