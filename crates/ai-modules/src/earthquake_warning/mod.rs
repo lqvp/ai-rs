@@ -2770,6 +2770,10 @@ impl Module for EarthquakeWarningModule {
 
         restore_state(ctx, &self.state).await;
 
+        // フォントキャッシュを起動時に温める — 初回の画像描画 (速報初報) が
+        // ネットワーク取得でブロックされるのを防ぐ
+        std::thread::spawn(ai_render::text::warm_font_cache);
+
         let wolfx_ws_url = ctx
             .runtime
             .config
