@@ -10,3 +10,7 @@ memory.json
 aichat-*.json
 .env
 font.ttf
+
+# レンダラーが自動ダウンロードするフォントキャッシュ
+fonts/
+font.ttf
