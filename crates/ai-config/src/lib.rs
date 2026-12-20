@@ -295,6 +295,59 @@ token = "test-token"
     }
 
     #[test]
+    fn lenient_i64_accepts_integer_valued_float() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.wander]
+    minAffinity = 0.0
+    maxReactionsPerRun = 2.0
+    [llm.openai]
+    maxTokens = 2048.0
+    timeoutMs = 30000.0
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let wander = config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .expect("wander");
+        assert_eq!(wander.min_affinity, Some(0));
+        assert_eq!(wander.max_reactions_per_run, Some(2));
+        let openai = config
+            .llm
+            .as_ref()
+            .and_then(|s| s.openai.as_ref())
+            .expect("openai");
+        assert_eq!(openai.max_tokens, Some(2048));
+        assert_eq!(openai.timeout_ms, Some(30000));
+    }
+
+    #[test]
+    fn lenient_i64_rejects_fractional_and_string() {
+        for snippet in ["minAffinity = 0.5", "minAffinity = \"zero\""] {
+            let toml_src = format!(
+                r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.wander]
+    {snippet}
+    "#
+            );
+            assert!(
+                toml::from_str::<crate::Config>(&toml_src).is_err(),
+                "expected parse error for {snippet}"
+            );
+        }
+    }
+
+    #[test]
     fn aichat_typed_section_roundtrip() {
         let toml_src = r#"
     [server]
@@ -352,6 +405,32 @@ token = "test-token"
 
 use std::collections::BTreeMap;
 
+/// 整数値の浮動小数点表記 (例: `2048.0`) を許容する i64 デシリアライザ。
+/// untyped 読み出し時代は float が黙って既定値化していたが、数値的に整数と
+/// 等価な表記は受け入れ、真の型不一致 (文字列等) のみ fail-fast とする。
+fn de_lenient_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Option::<toml::Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(toml::Value::Integer(i)) => Ok(Some(i)),
+        Some(toml::Value::Float(f))
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= i64::MIN as f64
+                && f <= i64::MAX as f64 =>
+        {
+            Ok(Some(f as i64))
+        }
+        Some(other) => Err(D::Error::custom(format!(
+            "invalid type: expected integer, got {}",
+            other.type_str()
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmSection {
@@ -368,7 +447,9 @@ pub struct LlmOpenaiSection {
     pub model: Option<String>,
     pub vision_model: Option<String>,
     pub temperature: Option<f64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub timeout_ms: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -407,6 +488,7 @@ pub struct AichatSection {
 pub struct AichatOrchestrator {
     pub enabled: Option<bool>,
     pub mode: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_actions_per_turn: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -419,18 +501,31 @@ pub struct AichatWander {
     pub enable_posts: Option<bool>,
     pub append_hashtag: Option<bool>,
     pub timeline: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_affinity: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub notes_limit: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_note_age_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub reaction_max_age_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub reply_max_age_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_reactions_per_run: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_runs_per_hour: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_runs_per_hour: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_gap_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub active_hours_start: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub active_hours_end: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub user_reaction_cooldown_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub user_reply_cooldown_minutes: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -440,12 +535,17 @@ pub struct AichatWander {
 #[serde(rename_all = "camelCase")]
 pub struct AichatMemory {
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_injected_user_entries: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_injected_observations: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub observation_retention_days: Option<i64>,
     pub read_enabled: Option<bool>,
     pub write_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub extraction_min_user_turns: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub extraction_turn_interval: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -455,8 +555,11 @@ pub struct AichatMemory {
 #[serde(rename_all = "camelCase")]
 pub struct AichatAffinity {
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub decay_interval_days: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub decay_idle_days: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub ignore_threshold: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -468,6 +571,7 @@ pub struct AichatPresenceReaction {
     pub enabled: Option<bool>,
     pub thinking_emoji: Option<String>,
     pub searching_emoji: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub delay_ms: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -476,8 +580,11 @@ pub struct AichatPresenceReaction {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AichatLlmGuard {
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_calls_per_day: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_consecutive_errors: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub error_backoff_minutes: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -487,8 +594,11 @@ pub struct AichatLlmGuard {
 #[serde(rename_all = "camelCase")]
 pub struct AichatTurnCoalesce {
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub window_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_wait_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_abort_retries: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -497,6 +607,7 @@ pub struct AichatTurnCoalesce {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AichatEmojis {
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub cache_ttl_hours: Option<i64>,
     pub nsfw_categories: Option<Vec<String>>,
     #[serde(flatten)]
@@ -509,6 +620,7 @@ pub struct AichatAutoNote {
     pub enabled: Option<bool>,
     pub prompt: Option<String>,
     pub disable_night_posting: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub interval_minutes: Option<i64>,
     pub probability: Option<f64>,
     pub night_hours: Option<AichatNightHours>,
@@ -519,7 +631,9 @@ pub struct AichatAutoNote {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AichatNightHours {
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub start: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub end: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -529,9 +643,13 @@ pub struct AichatNightHours {
 #[serde(rename_all = "camelCase")]
 pub struct AichatEventFollowUp {
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub user_cooldown_hours: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_age_hours: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_age_days: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_per_day: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -557,10 +675,15 @@ pub struct AichatChat {
 #[serde(rename_all = "camelCase")]
 pub struct AichatGuardrails {
     pub dry_run: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub circuit_breaker_trip_count: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub circuit_breaker_cooldown_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_autonomous_actions_per_hour: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_autonomous_actions_per_day: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_autonomous_per_user_per_day: Option<i64>,
     /// 機能別フラグは動的キーのため生のまま保持
     pub features: Option<toml::Value>,
@@ -572,10 +695,14 @@ pub struct AichatGuardrails {
 #[serde(rename_all = "camelCase")]
 pub struct AichatReactionFollowUp {
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub note_max_age_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub user_cooldown_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub delay_seconds: Option<i64>,
     pub probability: Option<f64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_affinity: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -594,6 +721,7 @@ pub struct AichatTools {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AichatConversation {
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub auto_downgrade_visibility_after_turns: Option<i64>,
     pub enable_horizon_guidance: Option<bool>,
     #[serde(flatten)]
