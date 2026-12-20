@@ -6,22 +6,78 @@
 //! render スパイクで検証済みのグリフ合成パイプラインを使用。
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
+use std::io::Read;
 use std::sync::Mutex;
 use tiny_skia::{Color, Pixmap};
 
 static FONT_SYSTEM: Mutex<Option<FontSystem>> = Mutex::new(None);
 static SWASH_CACHE: Mutex<Option<SwashCache>> = Mutex::new(None);
 
+/// 日本語グリフを持つフォントがシステムに存在するかの簡易判定
+fn has_cjk_font(db: &fontdb::Database) -> bool {
+    db.faces().any(|f| {
+        f.families.iter().any(|(fam, _)| {
+            fam.contains("CJK")
+                || fam.contains("Noto Sans JP")
+                || fam.contains("Hiragino")
+                || fam.contains("Yu Gothic")
+                || fam.contains("Meiryo")
+                || fam.contains("IPA")
+                || fam.contains("Takao")
+                || fam.contains("VL Gothic")
+        })
+    })
+}
+
+/// font.ttf がなくシステムにも CJK フォントがない場合、Noto Sans JP を
+/// ピン留め URL からダウンロードして ./font.ttf にキャッシュする (OFL ライセンス)。
+/// TS 版はユーザー配置前提だったが、フォント未配置環境では日本語が豆腐になる
+/// ため自動取得で品質を保証する。失敗時はシステムフォントのまま続行。
+fn ensure_cjk_font(db: &mut fontdb::Database) {
+    const FONT_URL: &str =
+        "https://github.com/google/fonts/raw/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf";
+    if std::path::Path::new("./font.ttf").exists() {
+        return;
+    }
+    if has_cjk_font(db) {
+        return;
+    }
+    tracing::info!("render: no CJK font found, downloading Noto Sans JP");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(60))
+        .build();
+    match agent.get(FONT_URL).call() {
+        Ok(resp) => {
+            let mut bytes = Vec::new();
+            if resp.into_reader().read_to_end(&mut bytes).is_ok() && bytes.len() > 1_000_000 {
+                // 登録はキャッシュ成否に関わらず行う (書き込み不可環境でも使える)
+                db.load_font_data(bytes.clone());
+                if std::fs::write("./font.ttf", &bytes).is_ok() {
+                    tracing::info!("render: font.ttf downloaded and cached");
+                } else {
+                    tracing::info!("render: font downloaded (cache write failed, memory only)");
+                }
+            } else {
+                tracing::warn!("render: font download incomplete");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "render: font download failed");
+        }
+    }
+}
+
 fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
     let mut guard = FONT_SYSTEM.lock().unwrap();
     if guard.is_none() {
         let mut db = fontdb::Database::new();
-        // TS 版: ./font.ttf を優先登録 (存在すれば)
+        db.load_system_fonts();
+        // font.ttf がなくシステムにも CJK がなければ自動ダウンロード
+        ensure_cjk_font(&mut db);
+        // TS 版: ./font.ttf を優先登録 (存在すれば — ダウンロードで配置された場合も含む)
         if std::path::Path::new("./font.ttf").exists() {
             let _ = db.load_font_file("./font.ttf");
         }
-        // システムフォントも登録 (フォールバック用)
-        db.load_system_fonts();
         *guard = Some(FontSystem::new_with_locale_and_db("ja-JP".to_string(), db));
     }
     f(guard.as_mut().unwrap())

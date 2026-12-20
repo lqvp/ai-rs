@@ -2,7 +2,7 @@
 //! 操作 (fillRect / 線分 stroke / 背景 fill) の最小抽象。
 //! tiny-skia への薄いラッパで、TS 版の描画コードを構造的に移植しやすくする。
 
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
 
 pub struct Canvas {
     pixmap: Pixmap,
@@ -163,6 +163,67 @@ impl Canvas {
         };
         self.pixmap
             .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// 円の塗りつぶし (震度ドット等)
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, hex: &str) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, radius);
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// 円の縁取り
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, width: f32, hex: &str) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, radius);
+        let Some(path) = pb.finish() else { return };
+        let mut paint = Paint::default();
+        paint.set_color(parse_hex(hex));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// 別キャンバスの内容を (x, y) に転写する (地図等のオフスクリーン描画用)
+    pub fn blit(&mut self, src: &Canvas, x: i32, y: i32) {
+        let paint = PixmapPaint::default();
+        self.pixmap.draw_pixmap(
+            x,
+            y,
+            src.pixmap.as_ref(),
+            &paint,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// 幅 (blit レイアウト用)
+    pub fn width(&self) -> u32 {
+        self.pixmap.width()
+    }
+
+    /// 高さ
+    pub fn height(&self) -> u32 {
+        self.pixmap.height()
+    }
+
+    /// 高度な描画 (ポリゴン結合 fill 等) のための生アクセス
+    pub fn pixmap_mut(&mut self) -> &mut Pixmap {
+        &mut self.pixmap
     }
 
     /// PNG バイト列にエンコード (canvas.toBuffer('image/png') 相当)

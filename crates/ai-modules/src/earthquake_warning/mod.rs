@@ -10,6 +10,7 @@
 
 pub mod format;
 pub mod jma_xml;
+pub mod render;
 pub mod socket;
 pub mod types;
 pub mod validation;
@@ -144,6 +145,15 @@ struct PersistedData {
     wolfx_special_eq_events: HashMap<String, WolfxSpecialEqEvent>,
     #[serde(rename = "detailedEarthquakePosts", default)]
     detailed_earthquake_posts: HashMap<String, String>,
+    /// 震度速報の投稿記録 (key = 発表時刻の分までの数字列)。
+    /// 同じ分に別々の地震が起きうるため Vec で保持し区域照合で区別する。
+    /// DetailScale 到着時に時間近傍で引いて返信チェインする
+    #[serde(rename = "scalepromptPosts", default)]
+    scaleprompt_posts: HashMap<String, Vec<ScalepromptPost>>,
+    /// 地震ごとの描画済み画像ファイル (key = "発生時刻分|kind")。
+    /// 続報では再描画・再アップロードせず同じ drive file を再利用する
+    #[serde(rename = "quakeRenderedFiles", default)]
+    quake_rendered_files: HashMap<String, RenderedQuakeFile>,
     #[serde(rename = "processedJmaXmlIds", default)]
     processed_jma_xml_ids: HashMap<String, i64>,
     #[serde(rename = "pendingJmaXmlEntries", default)]
@@ -160,6 +170,26 @@ struct EqState {
     wolfx_tsunami_trusted_until: i64,
     has_wolfx_special_eq_baseline: bool,
     has_earthquake_info_baseline: bool,
+}
+
+/// 描画済み地震マップ画像 (チェイン内で再利用)
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct RenderedQuakeFile {
+    pub file_id: String,
+    pub rendered_at: i64,
+}
+
+/// 震度速報の投稿記録 (TS parity なし — renderer 拡張)
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ScalepromptPost {
+    pub post_id: String,
+    pub posted_at: i64,
+    /// 発生時刻 (P2P earthquake.time — DetailScale との時刻照合に使う)
+    #[serde(default)]
+    pub occurrence_time: String,
+    /// 震度速報に含まれた細分区域名のリスト (照合の補助)
+    #[serde(default)]
+    pub areas: Vec<String>,
 }
 
 pub struct EarthquakeWarningModule {
@@ -219,16 +249,93 @@ async fn post_note(
     text: &str,
     reply_id: Option<String>,
 ) -> Result<String, String> {
+    post_note_with_file(ctx, text, reply_id, None).await
+}
+
+async fn post_note_with_file(
+    ctx: &ModuleContext,
+    text: &str,
+    reply_id: Option<String>,
+    file_id: Option<String>,
+) -> Result<String, String> {
     ctx.runtime
         .api
         .create_note(ai_misskey::CreateNote {
             text: Some(text.to_string()),
             reply_id,
+            file_ids: file_id.map(|f| vec![f]),
             ..Default::default()
         })
         .await
         .map(|n| n.id)
         .map_err(|e| e.to_string())
+}
+
+/// 画像A (震源・震度情報マップ) — チェイン内では描画済みファイルを再利用する。
+/// 毎回の続報で再描画+再アップロードするのは無駄なので、同一地震の続報では
+/// 最初に描画した drive file をそのまま添付する (テキスト側が最新情報を持つ)
+async fn render_and_upload_quake_map(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &P2PQuakeEarthquakeData,
+) -> Option<String> {
+    let enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.image_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    let cache_key = data.earthquake.as_ref().map(|eq| {
+        let digits: String = eq
+            .time
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(12)
+            .collect();
+        // 同分の別地震と区別するため震源地もキーに含める
+        let hypo = eq
+            .hypocenter
+            .as_ref()
+            .map(|h| h.name.as_str())
+            .unwrap_or("");
+        format!("{digits}|detail|{hypo}")
+    });
+    if let Some(key) = &cache_key {
+        let st = state.lock().await;
+        if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
+            return Some(cached.file_id.clone());
+        }
+    }
+    let png = render::render_quake_map(data)?;
+    match ctx
+        .runtime
+        .api
+        .upload_drive_file(png, "earthquake.png", "image/png")
+        .await
+    {
+        Ok(file) => {
+            if let Some(key) = &cache_key {
+                let mut st = state.lock().await;
+                st.persisted.quake_rendered_files.insert(
+                    key.clone(),
+                    RenderedQuakeFile {
+                        file_id: file.id.clone(),
+                        rendered_at: now_ms(),
+                    },
+                );
+                // ここで persist しない — 投稿成功時の永続化に載せる
+                // (先に保存すると未投稿の報告が処理済みとして残る)
+            }
+            Some(file.id.clone())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: image upload failed");
+            None
+        }
+    }
 }
 
 async fn persist_state(ctx: &ModuleContext, state: &EqState) {
@@ -1202,6 +1309,286 @@ async fn handle_tsunami_data(
     }
 }
 
+/// 震度速報の投稿検索: 発生時刻が近い (±10分) 速報投稿を返す。
+/// 同時刻帯に独立した大地震が複数発生するケースは稀なため時刻のみで照合する
+/// (細分区域名と DetailScale 観測点の pref は命名体系が違い厳密照合が困難なため)
+/// "yyyy/MM/dd HH:mm:ss" 形式をエポックミリ秒にパース (JST として解釈)
+fn parse_p2p_time_ms(value: &str) -> Option<i64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(value.trim(), "%Y/%m/%d %H:%M:%S").ok()?;
+    let jst = chrono::FixedOffset::east_opt(9 * 3600)?;
+    Some(naive.and_local_timezone(jst).single()?.timestamp_millis())
+}
+
+/// 震度速報の投稿検索: 発生時刻が近い (±10分) 速報投稿を返す。
+/// 同時刻帯に独立した大地震が複数発生するケースは稀なため時刻のみで照合する
+/// (細分区域名と DetailScale 観測点の pref は命名体系が違い厳密照合が困難なため)
+fn find_matching_scaleprompt_post(st: &EqState, data: &P2PQuakeEarthquakeData) -> Option<String> {
+    let eq = data.earthquake.as_ref()?;
+    let detail_ms = parse_p2p_time_ms(&eq.time)?;
+    let mut best: Option<(i64, String)> = None;
+    for entries in st.persisted.scaleprompt_posts.values() {
+        for post in entries {
+            let Some(sp_ms) = parse_p2p_time_ms(&post.occurrence_time) else {
+                continue;
+            };
+            let diff_min = (detail_ms - sp_ms).abs() / 60000;
+            if diff_min <= 10 && best.as_ref().map(|(b, _)| sp_ms > *b).unwrap_or(true) {
+                best = Some((sp_ms, post.post_id.clone()));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// 震度速報 (ScalePrompt) の処理 — 区域塗り分けマップ画像つきで投稿する。
+/// 震度速報は震度3以上でのみ発表されるため、しきい値フィルタは行わない
+/// (config の image_enabled が false なら画像なしテキスト投稿)。
+/// ただし renderer 画像生成自体は image_enabled に従う。
+async fn handle_p2p_scaleprompt(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &P2PQuakeEarthquakeData,
+) {
+    if ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.scaleprompt_enabled)
+        == Some(false)
+    {
+        return;
+    }
+    {
+        let st = state.lock().await;
+        if st.persisted.processed_earthquake_ids.contains_key(&data.id) {
+            return;
+        }
+    }
+    let Some(eq) = &data.earthquake else { return };
+
+    // 投稿テキスト — 既存のメッセージ生成が DetailScale 前提のため速報用に組み立てる
+    let max_intensity_label = match eq.max_scale {
+        30 => "3",
+        40 => "4",
+        45 => "5弱",
+        46 => "5弱以上(推定)",
+        50 => "5強",
+        55 => "6弱",
+        60 => "6強",
+        70 => "7",
+        _ => "不明",
+    };
+    let time_str = format::format_p2p_date_time(&eq.time);
+    let mut lines = vec![
+        "**【震度速報】**".to_string(),
+        String::new(),
+        format!("最大震度: **{max_intensity_label}**"),
+        format!("発生時刻: {time_str} ごろ"),
+        String::new(),
+        "震源については現在調査中です。".to_string(),
+    ];
+    // 震度3以上の区域を列挙 (降順・先頭数件)
+    if let Some(points) = &data.points {
+        let mut areas: Vec<(i64, String)> = points
+            .iter()
+            .filter(|p| p.is_area && p.scale >= 30)
+            .map(|p| (p.scale, p.addr.clone()))
+            .collect();
+        areas.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let areas: std::collections::BTreeMap<i64, Vec<String>> =
+            areas
+                .into_iter()
+                .fold(Default::default(), |mut acc, (s, n)| {
+                    acc.entry(s).or_default().push(n);
+                    acc
+                });
+        lines.push(String::new());
+        for (scale, names) in areas.iter().rev().take(3) {
+            let label = match scale {
+                30 => "3",
+                40 => "4",
+                45 => "5弱",
+                46 => "5弱以上(推定)",
+                50 => "5強",
+                55 => "6弱",
+                60 => "6強",
+                70 => "7",
+                _ => "?",
+            };
+            let joined = names.join(" ");
+            lines.push(format!("震度{label}: {joined}"));
+        }
+    }
+    let text = lines.join("\n");
+
+    // 同一地震の速報続報 (訂正・追加) は初報への返信として繋ぐ。
+    // key は発生時刻の分 — 同一イベントの更新は発生時刻を共有する
+    let key: String = eq
+        .time
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(12)
+        .collect();
+    // 同一地震判定: 発生時刻は気象庁の公開情報では分精度 (秒は常に00) なので
+    // 同分の別地震と区別する実効的な判別子は区域の重なりのみとなる。
+    // 区域に重なりがない場合は別スレッドとする — 誤ったスレッド混在より
+    // 分割のほうが読者にとって正直 (訂正報で区域が全置換される稀なケースでは
+    // チェインが切れるトレードオフを受け入れる)
+    let new_areas: std::collections::HashSet<String> = data
+        .points
+        .as_ref()
+        .map(|pts| {
+            pts.iter()
+                .filter(|p| p.is_area)
+                .map(|p| p.addr.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let reply_to = {
+        let st = state.lock().await;
+        st.persisted
+            .scaleprompt_posts
+            .get(&key)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .filter(|p| {
+                        !p.areas.is_empty()
+                            && !new_areas.is_empty()
+                            && p.areas.iter().any(|a| new_areas.contains(a))
+                    })
+                    .max_by_key(|p| p.posted_at)
+                    .map(|p| p.post_id.clone())
+            })
+    };
+    let file_id = render_and_upload_scaleprompt_map(ctx, state, data).await;
+    match post_note_with_file(ctx, &text, reply_to, file_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted
+                .processed_earthquake_ids
+                .insert(data.id.clone(), now_ms());
+            let area_names: Vec<String> = data
+                .points
+                .as_ref()
+                .map(|pts| {
+                    pts.iter()
+                        .filter(|p| p.is_area)
+                        .map(|p| p.addr.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let entries = st.persisted.scaleprompt_posts.entry(key).or_default();
+            // 区域が重なる既存エントリ = 同一地震とみなし最新投稿で更新、
+            // なければ別地震として新規エントリを追加 (review finding)
+            let overlap = entries.iter().position(|p| {
+                !p.areas.is_empty() && p.areas.iter().any(|a| area_names.contains(a))
+            });
+            match overlap {
+                Some(i) => {
+                    entries[i].post_id = post_id.clone();
+                    entries[i].posted_at = now_ms();
+                    entries[i].areas = area_names;
+                }
+                None => {
+                    entries.push(ScalepromptPost {
+                        post_id: post_id.clone(),
+                        posted_at: now_ms(),
+                        occurrence_time: eq.time.clone(),
+                        areas: area_names,
+                    });
+                }
+            }
+            // TTL 整理 — 2時間以上前の速報投稿はチェイン対象外なので捨てる
+            let cutoff = now_ms() - 2 * 3600 * 1000;
+            st.persisted.scaleprompt_posts.retain(|_, entries| {
+                entries.retain(|p| p.posted_at > cutoff);
+                !entries.is_empty()
+            });
+            st.persisted
+                .quake_rendered_files
+                .retain(|_, f| f.rendered_at > cutoff);
+            persist_state(ctx, &st).await;
+            tracing::info!(id = %data.id, "earthquake: scaleprompt posted");
+        }
+        Err(e) => {
+            // detail と同じく画像キャッシュを無効化 (添付起因の失敗に備える)
+            let mut st = state.lock().await;
+            st.persisted
+                .quake_rendered_files
+                .retain(|k, _| !k.starts_with(&key));
+            persist_state(ctx, &st).await;
+            tracing::warn!(error = %e, "earthquake: scaleprompt post failed");
+        }
+    }
+}
+
+/// 震度速報マップ (画像B) — detail と同じくチェイン内で再利用
+async fn render_and_upload_scaleprompt_map(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &P2PQuakeEarthquakeData,
+) -> Option<String> {
+    let enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.image_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    // 速報は震源不明なので先頭区域を判別子にする (同分の別地震の誤添付防止)
+    let first_area = data
+        .points
+        .as_ref()
+        .and_then(|pts| pts.iter().find(|p| p.is_area))
+        .map(|p| p.addr.clone())
+        .unwrap_or_default();
+    let cache_key = data.earthquake.as_ref().map(|eq| {
+        let digits: String = eq
+            .time
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(12)
+            .collect();
+        format!("{digits}|scaleprompt|{first_area}")
+    });
+    if let Some(key) = &cache_key {
+        let st = state.lock().await;
+        if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
+            return Some(cached.file_id.clone());
+        }
+    }
+    let png = render::render_scaleprompt_map(data)?;
+    match ctx
+        .runtime
+        .api
+        .upload_drive_file(png, "quake_scaleprompt.png", "image/png")
+        .await
+    {
+        Ok(file) => {
+            if let Some(key) = &cache_key {
+                let mut st = state.lock().await;
+                st.persisted.quake_rendered_files.insert(
+                    key.clone(),
+                    RenderedQuakeFile {
+                        file_id: file.id.clone(),
+                        rendered_at: now_ms(),
+                    },
+                );
+                // ここで persist しない — 投稿成功時の永続化に載せる
+                // (先に保存すると未投稿の報告が処理済みとして残る)
+            }
+            Some(file.id.clone())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: scaleprompt image upload failed");
+            None
+        }
+    }
+}
+
 fn find_matching_earthquake_event(
     st: &EqState,
     data: &P2PQuakeEarthquakeData,
@@ -1258,11 +1645,6 @@ async fn handle_p2p_quake_earthquake_data(
     let Ok(data) = serde_json::from_value::<P2PQuakeEarthquakeData>(raw.clone()) else {
         return;
     };
-    let Some(eq) = &data.earthquake else { return };
-    let Some(hypocenter) = &eq.hypocenter else {
-        return;
-    };
-
     if ctx
         .runtime
         .config
@@ -1273,6 +1655,16 @@ async fn handle_p2p_quake_earthquake_data(
         return;
     }
     let issue_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
+    // 震度速報 (ScalePrompt) は震源未確定のため hypocenter を持たない — 専用パス
+    if issue_type == "ScalePrompt" {
+        handle_p2p_scaleprompt(ctx, state, &data).await;
+        return;
+    }
+    let Some(eq) = &data.earthquake else { return };
+    let Some(hypocenter) = &eq.hypocenter else {
+        return;
+    };
+
     if !["DetailScale", "ScaleAndDestination"].contains(&issue_type) {
         let mut st = state.lock().await;
         st.persisted
@@ -1300,6 +1692,12 @@ async fn handle_p2p_quake_earthquake_data(
                 .cloned(),
         )
     };
+    // 返信チェイン優先順位: wolfx EEW イベント → 直前の DetailScale → 震度速報
+    // (ScalePrompt 速報を立てていれば、その続報として返信で繋ぐ)
+    let scaleprompt_reply = {
+        let st = state.lock().await;
+        find_matching_scaleprompt_post(&st, &data)
+    };
     let reply_id = matched_event
         .as_ref()
         .and_then(|e| {
@@ -1311,7 +1709,8 @@ async fn handle_p2p_quake_earthquake_data(
                 None
             }
         })
-        .or(detail_post);
+        .or(detail_post)
+        .or(scaleprompt_reply);
     let threshold = report_threshold(ctx);
     let should_post = reply_id.is_some() || should_report_p2p_quake_earthquake(&data, &threshold);
 
@@ -1333,7 +1732,8 @@ async fn handle_p2p_quake_earthquake_data(
     }
 
     let text = generate_p2p_quake_earthquake_info_message(&data);
-    match post_note(ctx, &text, reply_id).await {
+    let file_id = render_and_upload_quake_map(ctx, state, &data).await;
+    match post_note_with_file(ctx, &text, reply_id, file_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             st.persisted
@@ -1346,6 +1746,17 @@ async fn handle_p2p_quake_earthquake_data(
             let mut st = state.lock().await;
             st.persisted.processed_earthquake_ids.remove(&data.id);
             st.persisted.detailed_earthquake_keys.remove(&detail_key);
+            // 添付ファイル起因の失敗に備えて画像キャッシュも無効化する
+            // (drive で削除済みだと再投稿も同じ ID で失敗し続ける)
+            let cache_prefix: String = eq
+                .time
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(12)
+                .collect();
+            st.persisted
+                .quake_rendered_files
+                .retain(|k, _| !k.starts_with(&cache_prefix));
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: p2p detail post failed");
         }
@@ -2137,5 +2548,86 @@ impl Module for EarthquakeWarningModule {
     ) -> anyhow::Result<MentionResult> {
         // TS parity: このモジュールはメンション応答を持たない
         Ok(MentionResult::Pass)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_p2p_time_works() {
+        let ms = parse_p2p_time_ms("2026/12/18 21:55:00").unwrap();
+        // JST 21:55 = UTC 12:55 — 1分後との差がちょうど 60秒であること
+        let ms2 = parse_p2p_time_ms("2026/12/18 21:56:00").unwrap();
+        assert_eq!(ms2 - ms, 60_000);
+        assert!(ms > 0);
+        assert!(parse_p2p_time_ms("invalid").is_none());
+    }
+
+    fn make_scaleprompt_state(entries: Vec<(&str, ScalepromptPost)>) -> EqState {
+        let mut st = EqState::default();
+        for (k, v) in entries {
+            st.persisted
+                .scaleprompt_posts
+                .insert(k.to_string(), vec![v]);
+        }
+        st
+    }
+
+    fn detail_with_time(time: &str) -> P2PQuakeEarthquakeData {
+        serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "code": 551,
+            "earthquake": {
+                "time": time,
+                "maxScale": 30,
+                "hypocenter": {"name": "テスト震源", "depth": 10, "latitude": 35.0, "longitude": 139.0, "magnitude": 4.0}
+            },
+            "issue": {"type": "DetailScale", "time": time, "source": "気象庁"},
+            "points": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn scaleprompt_matching_within_window() {
+        let st = make_scaleprompt_state(vec![(
+            "202612182155",
+            ScalepromptPost {
+                post_id: "note1".into(),
+                posted_at: 0,
+                occurrence_time: "2026/12/18 21:55:00".into(),
+                areas: vec![],
+            },
+        )]);
+        // 5分後の DetailScale はマッチする
+        let data = detail_with_time("2026/12/18 22:00:00");
+        assert_eq!(
+            find_matching_scaleprompt_post(&st, &data),
+            Some("note1".to_string())
+        );
+        // 30分後はマッチしない
+        let data = detail_with_time("2026/12/18 22:25:01");
+        assert_eq!(find_matching_scaleprompt_post(&st, &data), None);
+    }
+
+    #[test]
+    fn scaleprompt_matching_across_hour_boundary() {
+        let st = make_scaleprompt_state(vec![(
+            "202612182359",
+            ScalepromptPost {
+                post_id: "note2".into(),
+                posted_at: 0,
+                occurrence_time: "2026/12/18 23:59:30".into(),
+                areas: vec![],
+            },
+        )]);
+        // 時またぎでも ±10分以内ならマッチする (chrono 実時間比較の効果)
+        let data = detail_with_time("2026/12/19 00:05:00");
+        assert_eq!(
+            find_matching_scaleprompt_post(&st, &data),
+            Some("note2".to_string())
+        );
     }
 }

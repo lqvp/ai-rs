@@ -3,6 +3,8 @@
 //! モジュール (chart/kiatsu) で cosmic-text を追加する。
 
 pub mod canvas;
+pub mod intensity;
+pub mod japan_map;
 pub mod text;
 pub mod uheprng;
 

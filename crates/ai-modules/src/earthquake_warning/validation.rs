@@ -110,22 +110,31 @@ pub fn validate_p2p_quake_earthquake_data(data: &serde_json::Value) -> bool {
     {
         return false;
     }
-    let Some(hypo) = eq.get("hypocenter").and_then(|v| v.as_object()) else {
-        return false;
-    };
-    if !hypo.get("name").map(|v| v.is_string()).unwrap_or(false)
-        || !hypo.get("depth").map(|v| v.is_number()).unwrap_or(false)
-        || !hypo.get("latitude").map(|v| v.is_number()).unwrap_or(false)
-        || !hypo
-            .get("longitude")
-            .map(|v| v.is_number())
-            .unwrap_or(false)
-        || !hypo
-            .get("magnitude")
-            .map(|v| v.is_number())
-            .unwrap_or(false)
-    {
-        return false;
+    // 震源欄の検証 — ただし震度速報 (ScalePrompt) は発表時点で震源未確定のため
+    // P2P 仕様上 hypocenter 自体が省略されうる。その場合も速報として有効とする
+    let is_scaleprompt = issue
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|t| t == "ScalePrompt")
+        .unwrap_or(false);
+    if !is_scaleprompt {
+        let Some(hypo) = eq.get("hypocenter").and_then(|v| v.as_object()) else {
+            return false;
+        };
+        if !hypo.get("name").map(|v| v.is_string()).unwrap_or(false)
+            || !hypo.get("depth").map(|v| v.is_number()).unwrap_or(false)
+            || !hypo.get("latitude").map(|v| v.is_number()).unwrap_or(false)
+            || !hypo
+                .get("longitude")
+                .map(|v| v.is_number())
+                .unwrap_or(false)
+            || !hypo
+                .get("magnitude")
+                .map(|v| v.is_number())
+                .unwrap_or(false)
+        {
+            return false;
+        }
     }
     if let Some(points) = obj.get("points") {
         if !points.is_array() {
