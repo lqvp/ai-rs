@@ -179,6 +179,14 @@ pub struct RenderedQuakeFile {
     pub rendered_at: i64,
 }
 
+/// 画像生成パイプラインの計測結果 (perf リプライ用)
+#[derive(Debug, Clone, Default)]
+pub struct RenderPerf {
+    pub render_ms: Option<u64>,
+    pub upload_ms: Option<u64>,
+    pub cache_hit: bool,
+}
+
 /// 震度速報の投稿記録 (TS parity なし — renderer 拡張)
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ScalepromptPost {
@@ -271,6 +279,59 @@ async fn post_note_with_file(
         .map_err(|e| e.to_string())
 }
 
+/// 計測値を home+localOnly の独立リプライとして投稿する。
+/// 地震の続報チェインとは無関係の情報ノイズなので公開範囲を絞り、
+/// チェイン対象にもしない (ユーザーの指定仕様)
+async fn post_perf_stats(
+    ctx: &ModuleContext,
+    reply_to: &str,
+    kind: &str,
+    perf: &RenderPerf,
+    post_ms: u64,
+    total_ms: u64,
+) {
+    let enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.perf_stats_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    let render_part = if perf.cache_hit {
+        "cache".to_string()
+    } else {
+        perf.render_ms
+            .map(|v| format!("{v}ms"))
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let upload_part = if perf.cache_hit {
+        "cache".to_string()
+    } else {
+        perf.upload_ms
+            .map(|v| format!("{v}ms"))
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let text = format!(
+        "**【計測】** {kind}\nrender: {render_part} / upload: {upload_part} / post+保存: {post_ms}ms / 合計: {total_ms}ms"
+    );
+    let result = ctx
+        .runtime
+        .api
+        .create_note(ai_misskey::CreateNote {
+            text: Some(text),
+            visibility: Some("home".to_string()),
+            local_only: Some(true),
+            reply_id: Some(reply_to.to_string()),
+            ..Default::default()
+        })
+        .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "earthquake: perf stats post failed");
+    }
+}
+
 /// 画像A (震源・震度情報マップ) — チェイン内では描画済みファイルを再利用する。
 /// 毎回の続報で再描画+再アップロードするのは無駄なので、同一地震の続報では
 /// 最初に描画した drive file をそのまま添付する (テキスト側が最新情報を持つ)
@@ -278,7 +339,7 @@ async fn render_and_upload_quake_map(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
     data: &P2PQuakeEarthquakeData,
-) -> Option<String> {
+) -> (Option<String>, RenderPerf) {
     let enabled = ctx
         .runtime
         .config
@@ -286,7 +347,7 @@ async fn render_and_upload_quake_map(
         .and_then(|k| k.image_enabled)
         .unwrap_or(true);
     if !enabled {
-        return None;
+        return (None, RenderPerf::default());
     }
     let cache_key = data.earthquake.as_ref().map(|eq| {
         let digits: String = eq
@@ -307,11 +368,19 @@ async fn render_and_upload_quake_map(
         let st = state.lock().await;
         if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
             tracing::info!("earthquake: image cache hit");
-            return Some(cached.file_id.clone());
+            return (
+                Some(cached.file_id.clone()),
+                RenderPerf {
+                    cache_hit: true,
+                    ..Default::default()
+                },
+            );
         }
     }
     let render_start = std::time::Instant::now();
-    let png = render::render_quake_map(data)?;
+    let Some(png) = render::render_quake_map(data) else {
+        return (None, RenderPerf::default());
+    };
     let render_ms = render_start.elapsed().as_millis();
     let upload_start = std::time::Instant::now();
     match ctx
@@ -339,11 +408,18 @@ async fn render_and_upload_quake_map(
                 // ここで persist しない — 投稿成功時の永続化に載せる
                 // (先に保存すると未投稿の報告が処理済みとして残る)
             }
-            Some(file.id.clone())
+            (
+                Some(file.id.clone()),
+                RenderPerf {
+                    render_ms: Some(render_ms as u64),
+                    upload_ms: Some(upload_start.elapsed().as_millis() as u64),
+                    cache_hit: false,
+                },
+            )
         }
         Err(e) => {
             tracing::warn!(error = %e, "earthquake: image upload failed");
-            None
+            (None, RenderPerf::default())
         }
     }
 }
@@ -1472,9 +1548,13 @@ async fn handle_p2p_scaleprompt(
                     .map(|p| p.post_id.clone())
             })
     };
-    let file_id = render_and_upload_scaleprompt_map(ctx, state, data).await;
+    let (file_id, perf) = render_and_upload_scaleprompt_map(ctx, state, data).await;
+    let has_image = file_id.is_some();
+    let post_start = std::time::Instant::now();
     match post_note_with_file(ctx, &text, reply_to, file_id).await {
         Ok(post_id) => {
+            let post_ms = post_start.elapsed().as_millis() as u64;
+            let total_ms = started.elapsed().as_millis() as u64;
             let mut st = state.lock().await;
             st.persisted
                 .processed_earthquake_ids
@@ -1522,9 +1602,15 @@ async fn handle_p2p_scaleprompt(
             persist_state(ctx, &st).await;
             tracing::info!(
                 id = %data.id,
-                total_ms = started.elapsed().as_millis() as u64,
+                total_ms = total_ms,
                 "earthquake: scaleprompt posted"
             );
+            drop(st);
+            // 計測リプライ (独立 — チェイン対象にしない)
+            // ユーザー仕様は「画像を載せた投稿に」なので画像がない投稿には付けない
+            if has_image {
+                post_perf_stats(ctx, &post_id, "震度速報マップ", &perf, post_ms, total_ms).await;
+            }
         }
         Err(e) => {
             // detail と同じく画像キャッシュを無効化 (添付起因の失敗に備える)
@@ -1543,7 +1629,7 @@ async fn render_and_upload_scaleprompt_map(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
     data: &P2PQuakeEarthquakeData,
-) -> Option<String> {
+) -> (Option<String>, RenderPerf) {
     let enabled = ctx
         .runtime
         .config
@@ -1551,7 +1637,7 @@ async fn render_and_upload_scaleprompt_map(
         .and_then(|k| k.image_enabled)
         .unwrap_or(true);
     if !enabled {
-        return None;
+        return (None, RenderPerf::default());
     }
     // 速報は震源不明なので先頭区域を判別子にする (同分の別地震の誤添付防止)
     let first_area = data
@@ -1573,11 +1659,19 @@ async fn render_and_upload_scaleprompt_map(
         let st = state.lock().await;
         if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
             tracing::info!("earthquake: image cache hit");
-            return Some(cached.file_id.clone());
+            return (
+                Some(cached.file_id.clone()),
+                RenderPerf {
+                    cache_hit: true,
+                    ..Default::default()
+                },
+            );
         }
     }
     let render_start = std::time::Instant::now();
-    let png = render::render_scaleprompt_map(data)?;
+    let Some(png) = render::render_scaleprompt_map(data) else {
+        return (None, RenderPerf::default());
+    };
     let render_ms = render_start.elapsed().as_millis();
     let upload_start = std::time::Instant::now();
     match ctx
@@ -1605,11 +1699,18 @@ async fn render_and_upload_scaleprompt_map(
                 // ここで persist しない — 投稿成功時の永続化に載せる
                 // (先に保存すると未投稿の報告が処理済みとして残る)
             }
-            Some(file.id.clone())
+            (
+                Some(file.id.clone()),
+                RenderPerf {
+                    render_ms: Some(render_ms as u64),
+                    upload_ms: Some(upload_start.elapsed().as_millis() as u64),
+                    cache_hit: false,
+                },
+            )
         }
         Err(e) => {
             tracing::warn!(error = %e, "earthquake: scaleprompt image upload failed");
-            None
+            (None, RenderPerf::default())
         }
     }
 }
@@ -1758,19 +1859,36 @@ async fn handle_p2p_quake_earthquake_data(
     }
 
     let text = generate_p2p_quake_earthquake_info_message(&data);
-    let file_id = render_and_upload_quake_map(ctx, state, &data).await;
+    let (file_id, perf) = render_and_upload_quake_map(ctx, state, &data).await;
+    let has_image = file_id.is_some();
+    let post_start = std::time::Instant::now();
     match post_note_with_file(ctx, &text, reply_id, file_id).await {
         Ok(post_id) => {
+            let post_ms = post_start.elapsed().as_millis() as u64;
+            let total_ms = started.elapsed().as_millis() as u64;
             let mut st = state.lock().await;
             st.persisted
                 .detailed_earthquake_posts
-                .insert(detail_key, post_id);
+                .insert(detail_key, post_id.clone());
             persist_state(ctx, &st).await;
+            drop(st);
             tracing::info!(
                 hypocenter = %hypocenter.name,
-                total_ms = started.elapsed().as_millis() as u64,
+                total_ms = total_ms,
                 "earthquake: p2p detail posted"
             );
+            // 計測リプライ (独立 — チェイン対象にしない)。画像がある場合のみ
+            if has_image {
+                post_perf_stats(
+                    ctx,
+                    &post_id,
+                    "震源・震度情報マップ",
+                    &perf,
+                    post_ms,
+                    total_ms,
+                )
+                .await;
+            }
         }
         Err(e) => {
             let mut st = state.lock().await;
