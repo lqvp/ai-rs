@@ -132,13 +132,20 @@ fn gif_bytes_to_intensities(gif_bytes: &[u8]) -> Option<Vec<KyoshinSample>> {
     let frame = decoder.read_next_frame().ok()??;
     let width = frame.width as usize;
     let height = frame.height as usize;
+    // 透明パレットインデックス — 未観測・休止の観測点は透明で配信される。
+    // これを背景色として震度変換すると「静穏」と区別がつかないので除外する
+    let transparent = frame.transparent;
 
     let mut out = Vec::new();
     for p in observation_points() {
         if p.suspended || p.x as usize >= width || p.y as usize >= height {
             continue;
         }
-        let idx = frame.buffer[p.y as usize * width + p.x as usize] as usize;
+        let raw = frame.buffer[p.y as usize * width + p.x as usize];
+        if Some(raw) == transparent {
+            continue;
+        }
+        let idx = raw as usize;
         if idx * 3 + 2 >= palette.len() {
             continue;
         }
