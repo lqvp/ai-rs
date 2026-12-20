@@ -351,6 +351,55 @@ fn build_regions_path(regions: &[PolygonRegion], proj: &Projection) -> Option<ti
     pb.finish()
 }
 
+/// 区域ポリゴンの塗りつぶし (オフセット付き、震度速報の区域塗り分け用)。
+/// alpha 255 未満を指定すると県界が透けて見える。
+pub fn fill_region_at(
+    canvas: &mut Canvas,
+    proj: &Projection,
+    region: &PolygonRegion,
+    hex: &str,
+    alpha: u8,
+    ox: f32,
+    oy: f32,
+) {
+    let h = hex.trim_start_matches('#');
+    let color = Color::from_rgba8(
+        u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
+        u8::from_str_radix(&h[2..4], 16).unwrap_or(0),
+        u8::from_str_radix(&h[4..6], 16).unwrap_or(0),
+        alpha,
+    );
+    let mut pb = PathBuilder::new();
+    for part in &region.parts {
+        if part.is_empty() {
+            continue;
+        }
+        let (x, y) = proj.project(part[0].0, part[0].1);
+        pb.move_to(x, y);
+        for (lat, lon) in &part[1..] {
+            let (x, y) = proj.project(*lat, *lon);
+            pb.line_to(x, y);
+        }
+        pb.close();
+    }
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+    canvas.pixmap_mut().fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::EvenOdd,
+        Transform::from_translate(ox, oy),
+        None,
+    );
+}
+
+/// 区域名で検索 (完全一致)
+pub fn find_area_by_name(name: &str) -> Option<&'static PolygonRegion> {
+    areas().iter().find(|a| a.name == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

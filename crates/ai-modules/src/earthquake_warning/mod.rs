@@ -145,6 +145,10 @@ struct PersistedData {
     wolfx_special_eq_events: HashMap<String, WolfxSpecialEqEvent>,
     #[serde(rename = "detailedEarthquakePosts", default)]
     detailed_earthquake_posts: HashMap<String, String>,
+    /// 震度速報の投稿記録 (key = 発表時刻の分までの数字列)。
+    /// DetailScale 到着時に時間近傍で引いて返信チェインする
+    #[serde(rename = "scalepromptPosts", default)]
+    scaleprompt_posts: HashMap<String, ScalepromptPost>,
     #[serde(rename = "processedJmaXmlIds", default)]
     processed_jma_xml_ids: HashMap<String, i64>,
     #[serde(rename = "pendingJmaXmlEntries", default)]
@@ -161,6 +165,19 @@ struct EqState {
     wolfx_tsunami_trusted_until: i64,
     has_wolfx_special_eq_baseline: bool,
     has_earthquake_info_baseline: bool,
+}
+
+/// 震度速報の投稿記録 (TS parity なし — renderer 拡張)
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ScalepromptPost {
+    pub post_id: String,
+    pub posted_at: i64,
+    /// 発生時刻 (P2P earthquake.time — DetailScale との時刻照合に使う)
+    #[serde(default)]
+    pub occurrence_time: String,
+    /// 震度速報に含まれた細分区域名のリスト (照合の補助)
+    #[serde(default)]
+    pub areas: Vec<String>,
 }
 
 pub struct EarthquakeWarningModule {
@@ -220,16 +237,56 @@ async fn post_note(
     text: &str,
     reply_id: Option<String>,
 ) -> Result<String, String> {
+    post_note_with_file(ctx, text, reply_id, None).await
+}
+
+async fn post_note_with_file(
+    ctx: &ModuleContext,
+    text: &str,
+    reply_id: Option<String>,
+    file_id: Option<String>,
+) -> Result<String, String> {
     ctx.runtime
         .api
         .create_note(ai_misskey::CreateNote {
             text: Some(text.to_string()),
             reply_id,
+            file_ids: file_id.map(|f| vec![f]),
             ..Default::default()
         })
         .await
         .map(|n| n.id)
         .map_err(|e| e.to_string())
+}
+
+/// 画像A (震源・震度情報マップ) の生成とドライブアップロード。
+/// 失敗してもテキスト投稿は行うため Option で返す。
+async fn render_and_upload_quake_map(
+    ctx: &ModuleContext,
+    data: &P2PQuakeEarthquakeData,
+) -> Option<String> {
+    let enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.image_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    let png = render::render_quake_map(data)?;
+    match ctx
+        .runtime
+        .api
+        .upload_drive_file(png, "earthquake.png", "image/png")
+        .await
+    {
+        Ok(file) => Some(file.id.clone()),
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: image upload failed");
+            None
+        }
+    }
 }
 
 async fn persist_state(ctx: &ModuleContext, state: &EqState) {
@@ -1203,6 +1260,191 @@ async fn handle_tsunami_data(
     }
 }
 
+/// 震度速報の投稿検索: 発生時刻が近い (±10分) 速報投稿を返す。
+/// 同時刻帯に独立した大地震が複数発生するケースは稀なため時刻のみで照合する
+/// (細分区域名と DetailScale 観測点の pref は命名体系が違い厳密照合が困難なため)
+/// "yyyy/MM/dd HH:mm:ss" 形式をエポックミリ秒にパース (JST として解釈)
+fn parse_p2p_time_ms(value: &str) -> Option<i64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(value.trim(), "%Y/%m/%d %H:%M:%S").ok()?;
+    let jst = chrono::FixedOffset::east_opt(9 * 3600)?;
+    Some(naive.and_local_timezone(jst).single()?.timestamp_millis())
+}
+
+/// 震度速報の投稿検索: 発生時刻が近い (±10分) 速報投稿を返す。
+/// 同時刻帯に独立した大地震が複数発生するケースは稀なため時刻のみで照合する
+/// (細分区域名と DetailScale 観測点の pref は命名体系が違い厳密照合が困難なため)
+fn find_matching_scaleprompt_post(st: &EqState, data: &P2PQuakeEarthquakeData) -> Option<String> {
+    let eq = data.earthquake.as_ref()?;
+    let detail_ms = parse_p2p_time_ms(&eq.time)?;
+    let mut best: Option<(i64, String)> = None;
+    for post in st.persisted.scaleprompt_posts.values() {
+        let Some(sp_ms) = parse_p2p_time_ms(&post.occurrence_time) else {
+            continue;
+        };
+        let diff_min = (detail_ms - sp_ms).abs() / 60000;
+        if diff_min <= 10 && best.as_ref().map(|(b, _)| sp_ms > *b).unwrap_or(true) {
+            best = Some((sp_ms, post.post_id.clone()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// 震度速報 (ScalePrompt) の処理 — 区域塗り分けマップ画像つきで投稿する。
+/// 震度速報は震度3以上でのみ発表されるため、しきい値フィルタは行わない
+/// (config の image_enabled が false なら画像なしテキスト投稿)。
+/// ただし renderer 画像生成自体は image_enabled に従う。
+async fn handle_p2p_scaleprompt(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    data: &P2PQuakeEarthquakeData,
+) {
+    if ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.scaleprompt_enabled)
+        == Some(false)
+    {
+        return;
+    }
+    {
+        let st = state.lock().await;
+        if st.persisted.processed_earthquake_ids.contains_key(&data.id) {
+            return;
+        }
+    }
+    let Some(eq) = &data.earthquake else { return };
+
+    // 投稿テキスト — 既存のメッセージ生成が DetailScale 前提のため速報用に組み立てる
+    let max_intensity_label = match eq.max_scale {
+        30 => "3",
+        40 => "4",
+        45 => "5弱",
+        46 => "5弱以上(推定)",
+        50 => "5強",
+        55 => "6弱",
+        60 => "6強",
+        70 => "7",
+        _ => "不明",
+    };
+    let time_str = format::format_p2p_date_time(&eq.time);
+    let mut lines = vec![
+        "**【震度速報】**".to_string(),
+        String::new(),
+        format!("最大震度: **{max_intensity_label}**"),
+        format!("発生時刻: {time_str} ごろ"),
+        String::new(),
+        "震源については現在調査中です。".to_string(),
+    ];
+    // 震度3以上の区域を列挙 (降順・先頭数件)
+    if let Some(points) = &data.points {
+        let mut areas: Vec<(i64, String)> = points
+            .iter()
+            .filter(|p| p.is_area && p.scale >= 30)
+            .map(|p| (p.scale, p.addr.clone()))
+            .collect();
+        areas.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let areas: std::collections::BTreeMap<i64, Vec<String>> =
+            areas
+                .into_iter()
+                .fold(Default::default(), |mut acc, (s, n)| {
+                    acc.entry(s).or_default().push(n);
+                    acc
+                });
+        lines.push(String::new());
+        for (scale, names) in areas.iter().rev().take(3) {
+            let label = match scale {
+                30 => "3",
+                40 => "4",
+                45 => "5弱",
+                46 => "5弱以上(推定)",
+                50 => "5強",
+                55 => "6弱",
+                60 => "6強",
+                70 => "7",
+                _ => "?",
+            };
+            let joined = names.join(" ");
+            lines.push(format!("震度{label}: {joined}"));
+        }
+    }
+    let text = lines.join("\n");
+
+    let file_id = render_and_upload_scaleprompt_map(ctx, data).await;
+    match post_note_with_file(ctx, &text, None, file_id).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted
+                .processed_earthquake_ids
+                .insert(data.id.clone(), now_ms());
+            let key: String = eq
+                .time
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(12)
+                .collect();
+            let area_names: Vec<String> = data
+                .points
+                .as_ref()
+                .map(|pts| {
+                    pts.iter()
+                        .filter(|p| p.is_area)
+                        .map(|p| p.addr.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            st.persisted.scaleprompt_posts.insert(
+                key,
+                ScalepromptPost {
+                    post_id: post_id.clone(),
+                    posted_at: now_ms(),
+                    occurrence_time: eq.time.clone(),
+                    areas: area_names,
+                },
+            );
+            // TTL 整理 — 2時間以上前の速報投稿はチェイン対象外なので捨てる
+            let cutoff = now_ms() - 2 * 3600 * 1000;
+            st.persisted
+                .scaleprompt_posts
+                .retain(|_, p| p.posted_at > cutoff);
+            persist_state(ctx, &st).await;
+            tracing::info!(id = %data.id, "earthquake: scaleprompt posted");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: scaleprompt post failed");
+        }
+    }
+}
+
+/// 震度速報マップ (画像B) の生成とアップロード
+async fn render_and_upload_scaleprompt_map(
+    ctx: &ModuleContext,
+    data: &P2PQuakeEarthquakeData,
+) -> Option<String> {
+    let enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.image_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    let png = render::render_scaleprompt_map(data)?;
+    match ctx
+        .runtime
+        .api
+        .upload_drive_file(png, "quake_scaleprompt.png", "image/png")
+        .await
+    {
+        Ok(file) => Some(file.id.clone()),
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: scaleprompt image upload failed");
+            None
+        }
+    }
+}
+
 fn find_matching_earthquake_event(
     st: &EqState,
     data: &P2PQuakeEarthquakeData,
@@ -1259,11 +1501,6 @@ async fn handle_p2p_quake_earthquake_data(
     let Ok(data) = serde_json::from_value::<P2PQuakeEarthquakeData>(raw.clone()) else {
         return;
     };
-    let Some(eq) = &data.earthquake else { return };
-    let Some(hypocenter) = &eq.hypocenter else {
-        return;
-    };
-
     if ctx
         .runtime
         .config
@@ -1274,6 +1511,16 @@ async fn handle_p2p_quake_earthquake_data(
         return;
     }
     let issue_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
+    // 震度速報 (ScalePrompt) は震源未確定のため hypocenter を持たない — 専用パス
+    if issue_type == "ScalePrompt" {
+        handle_p2p_scaleprompt(ctx, state, &data).await;
+        return;
+    }
+    let Some(eq) = &data.earthquake else { return };
+    let Some(hypocenter) = &eq.hypocenter else {
+        return;
+    };
+
     if !["DetailScale", "ScaleAndDestination"].contains(&issue_type) {
         let mut st = state.lock().await;
         st.persisted
@@ -1301,6 +1548,12 @@ async fn handle_p2p_quake_earthquake_data(
                 .cloned(),
         )
     };
+    // 返信チェイン優先順位: wolfx EEW イベント → 直前の DetailScale → 震度速報
+    // (ScalePrompt 速報を立てていれば、その続報として返信で繋ぐ)
+    let scaleprompt_reply = {
+        let st = state.lock().await;
+        find_matching_scaleprompt_post(&st, &data)
+    };
     let reply_id = matched_event
         .as_ref()
         .and_then(|e| {
@@ -1312,7 +1565,8 @@ async fn handle_p2p_quake_earthquake_data(
                 None
             }
         })
-        .or(detail_post);
+        .or(detail_post)
+        .or(scaleprompt_reply);
     let threshold = report_threshold(ctx);
     let should_post = reply_id.is_some() || should_report_p2p_quake_earthquake(&data, &threshold);
 
@@ -1334,7 +1588,8 @@ async fn handle_p2p_quake_earthquake_data(
     }
 
     let text = generate_p2p_quake_earthquake_info_message(&data);
-    match post_note(ctx, &text, reply_id).await {
+    let file_id = render_and_upload_quake_map(ctx, &data).await;
+    match post_note_with_file(ctx, &text, reply_id, file_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             st.persisted

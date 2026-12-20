@@ -906,6 +906,10 @@ pub struct EarthquakeWarningSection {
     pub max_reconnect_delay: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_intensity_threshold: Option<i64>,
+    /// 震源・震度情報マップ画像の生成・添付 (既定 true)
+    pub image_enabled: Option<bool>,
+    /// 震度速報 (ScalePrompt) の投稿 (既定 true — renderer 拡張)
+    pub scaleprompt_enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub websocket_reconnect_delay: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]

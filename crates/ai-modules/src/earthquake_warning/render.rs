@@ -384,6 +384,177 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
     Some(canvas.to_png())
 }
 
+// ===== 画像B: 震度速報マップ (ScalePrompt の細分区域塗り分け) =====
+
+use ai_render::japan_map::{fill_region_at, find_area_by_name};
+
+/// 震度速報マップ (画像B) を描画して PNG を返す。
+/// ScalePrompt は震源未確定の速報であり、細分区域の塗り分けで表現する。
+pub fn render_scaleprompt_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
+    let eq = data.earthquake.as_ref()?;
+    let points = data.points.as_ref()?;
+    // 区域ごとの最大震度を集約
+    let mut area_intensity: Vec<(String, Intensity)> = Vec::new();
+    for p in points {
+        if !p.is_area {
+            continue;
+        }
+        let inten = Intensity::from_scale(p.scale);
+        if inten == Intensity::Unknown {
+            continue;
+        }
+        if let Some(existing) = area_intensity.iter_mut().find(|(n, _)| n == &p.addr) {
+            if inten.rank() > existing.1.rank() {
+                existing.1 = inten;
+            }
+        } else {
+            area_intensity.push((p.addr.clone(), inten));
+        }
+    }
+    if area_intensity.is_empty() {
+        return None;
+    }
+    let max_intensity = Intensity::from_scale(eq.max_scale);
+    let style = MapStyle::default();
+    let mut canvas = Canvas::with_background(IMAGE_WIDTH, IMAGE_HEIGHT, "#1B1E28");
+
+    let header_h = 56.0f32;
+    let footer_h = 28.0f32;
+    let map_x = 0.0f32;
+    let map_y = header_h;
+    let map_w = IMAGE_WIDTH as f32 * 0.65;
+    let map_h = IMAGE_HEIGHT as f32 - header_h - footer_h;
+    let side_x = map_w + 16.0;
+    let side_w = IMAGE_WIDTH as f32 - side_x - 16.0;
+
+    // ---- ヘッダ
+    canvas.draw_text_ex("震度速報", 16.0, 38.0, 26.0, "#FFFFFF", true);
+    if let Some(issue) = &data.issue {
+        let t = super::format::format_p2p_date_time(&issue.time);
+        let title_w = Canvas::measure_text_ex("震度速報", 26.0, true);
+        canvas.draw_text(&format!("{t} 発表"), 56.0 + title_w, 38.0, 18.0, "#9AA0B0");
+    }
+    // 速報バッジ
+    canvas.fill_rect(IMAGE_WIDTH as f32 - 160.0, 12.0, 144.0, 32.0, "#FF9900");
+    canvas.draw_centered_text(
+        "震源調査中",
+        IMAGE_WIDTH as f32 - 160.0,
+        12.0,
+        144.0,
+        32.0,
+        17.0,
+        "#1A1A1A",
+        true,
+    );
+
+    // ---- 地図 (塗り分け対象区域の bbox で自動ズーム)
+    let mut interest: Vec<(f32, f32)> = Vec::new();
+    let mut colored: Vec<(&ai_render::japan_map::PolygonRegion, Intensity)> = Vec::new();
+    for (name, inten) in &area_intensity {
+        if let Some(region) = find_area_by_name(name) {
+            for part in &region.parts {
+                for (lat, lon) in part {
+                    interest.push((*lat, *lon));
+                }
+            }
+            colored.push((region, *inten));
+        } else {
+            tracing::warn!(area = %name, "quake-render: unknown area for scaleprompt");
+        }
+    }
+    // ポリゴン全点だと過剰なので代表として bbox を手計算しつつ全点は使わない
+    // (点数が多いが auto_zoom は min/max のみ見るので問題ない)
+    let vp = Viewport::auto_zoom(&interest);
+    let proj = Projection::new(vp, map_w, map_h);
+    canvas.fill_rect(map_x, map_y, map_w, IMAGE_HEIGHT as f32 - map_y, style.sea);
+    draw_base_map_at(&mut canvas, &proj, &style, map_x, map_y);
+
+    // 区域の塗り分け (震度昇順 — 強い震度を上に)
+    colored.sort_by_key(|(_, i)| i.rank());
+    for (region, inten) in &colored {
+        fill_region_at(&mut canvas, &proj, region, inten.color(), 200, map_x, map_y);
+    }
+
+    // ---- サイドパネル
+    let mut sy = header_h + 16.0;
+    canvas.fill_rect(side_x, sy, side_w, 64.0, max_intensity.color());
+    canvas.draw_centered_text(
+        &format!("最大震度 {}", max_intensity.label()),
+        side_x,
+        sy,
+        side_w,
+        64.0,
+        26.0,
+        max_intensity.text_color(),
+        true,
+    );
+    sy += 84.0;
+    canvas.draw_text("震源については現在調査中です", side_x, sy, 15.0, "#C8CCD8");
+    sy += 34.0;
+    canvas.draw_text_ex("震度分布", side_x, sy, 16.0, "#C8CCD8", true);
+    sy += 18.0;
+
+    // 区域リスト (震度降順)
+    let line_h = 24.0f32;
+    let max_y = IMAGE_HEIGHT as f32 - footer_h - 8.0;
+    let mut sorted_areas = area_intensity.clone();
+    sorted_areas.sort_by_key(|(_, i)| std::cmp::Reverse(i.rank()));
+    let mut grouped: std::collections::BTreeMap<u8, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (name, inten) in &sorted_areas {
+        grouped.entry(inten.rank()).or_default().push(name.clone());
+    }
+    for (_rank, names) in grouped.iter().rev() {
+        let inten = sorted_areas
+            .iter()
+            .find(|(n, _)| n == &names[0])
+            .map(|(_, i)| *i)
+            .unwrap_or(Intensity::Unknown);
+        let joined = names.join(" ");
+        let lines = wrap_text(&joined, side_w - 66.0, 14.0);
+        let needed = line_h * lines.len() as f32 + 4.0;
+        if sy + needed > max_y {
+            break;
+        }
+        for (li, line) in lines.iter().enumerate() {
+            if li == 0 {
+                canvas.fill_rect(side_x, sy - 14.0, 52.0, 20.0, inten.color());
+                canvas.draw_centered_text(
+                    inten.label(),
+                    side_x,
+                    sy - 14.0,
+                    52.0,
+                    20.0,
+                    13.0,
+                    inten.text_color(),
+                    true,
+                );
+            }
+            canvas.draw_text(line, side_x + 62.0, sy + 4.0, 14.0, "#E8EAF0");
+            sy += line_h;
+        }
+        sy += 4.0;
+    }
+
+    // ---- フッタ
+    canvas.fill_rect(
+        0.0,
+        IMAGE_HEIGHT as f32 - footer_h,
+        IMAGE_WIDTH as f32,
+        footer_h,
+        "#1B1E28",
+    );
+    canvas.draw_text(
+        "出典: 気象庁 (P2P地震情報経由) / 地図: 気象庁GISデータ",
+        16.0,
+        IMAGE_HEIGHT as f32 - 9.0,
+        12.0,
+        "#707A8C",
+    );
+
+    Some(canvas.to_png())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,4 +591,13 @@ mod tests {
         let png = render_quake_map(&data).expect("renders");
         std::fs::write("/tmp/quake_small.png", &png).unwrap();
     }
+
+    #[test]
+    fn render_scaleprompt_produces_png() {
+        let data = load_fixture("scaleprompt.json");
+        let png = render_scaleprompt_map(&data).expect("renders scaleprompt");
+        assert!(png.len() > 10000);
+        std::fs::write("/tmp/quake_scaleprompt.png", &png).unwrap();
+    }
 }
+
