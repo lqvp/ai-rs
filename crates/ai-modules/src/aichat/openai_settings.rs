@@ -33,27 +33,20 @@ pub fn resolve_openai_settings(ctx: &ModuleContext) -> OpenaiSettings {
         .config
         .llm
         .as_ref()
-        .and_then(|l| l.get("openai"))
-        .cloned();
-    let get_str = |key: &str| {
-        conf.as_ref()
-            .and_then(|c| c.get(key))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    };
-    let get_f64 = |key: &str| {
-        conf.as_ref()
-            .and_then(|c| c.get(key))
-            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-    };
-    let base_url = get_str("baseUrl").unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        .and_then(|l| l.openai.as_ref());
+    let base_url = conf
+        .and_then(|c| c.base_url.clone())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
     OpenaiSettings {
-        model: get_str("model").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        model: conf
+            .and_then(|c| c.model.clone())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
         api_url: build_chat_completions_url(&base_url),
-        api_key: get_str("apiKey"),
-        temperature: get_f64("temperature"),
-        max_tokens: get_f64("maxTokens").map(|v| v as u32),
-        timeout_ms: get_f64("timeoutMs")
+        api_key: conf.and_then(|c| c.api_key.clone()),
+        temperature: conf.and_then(|c| c.temperature),
+        max_tokens: conf.and_then(|c| c.max_tokens).map(|v| v as u32),
+        timeout_ms: conf
+            .and_then(|c| c.timeout_ms)
             .map(|v| v as u64)
             .unwrap_or(DEFAULT_TIMEOUT_MS),
     }

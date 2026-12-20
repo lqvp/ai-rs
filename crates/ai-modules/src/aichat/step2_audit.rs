@@ -14,22 +14,6 @@ use super::presence_signaler::{FinalReactionReplacement, PresenceSignaler};
 use super::prompt_templates::PromptTemplateLoader;
 use ai_core::ModuleContext;
 
-fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::Value> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut current: Option<&toml::Value> = None;
-    for (i, part) in parts.iter().enumerate() {
-        current = match i {
-            0 => match *part {
-                "llm" => config.llm.as_ref(),
-                "aichat" => config.aichat.as_ref(),
-                _ => None,
-            },
-            _ => current?.get(*part),
-        };
-    }
-    current
-}
-
 /// presence signaler 用の汎用 API 呼び出しクロージャを構築
 pub fn build_presence_api_call(api: ai_misskey::ApiClient) -> super::presence_signaler::ApiCall {
     std::sync::Arc::new(move |endpoint: String, params: serde_json::Value| {
@@ -151,8 +135,13 @@ impl Step2AuditCoordinator {
         )
         .await;
 
-        let affinity_enabled = cfg_path(&ctx.runtime.config, "aichat.affinity.enabled")
-            .and_then(|v| v.as_bool())
+        let affinity_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.affinity.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(true);
         if affinity_enabled {
             let params = InteractionParams {
@@ -214,8 +203,13 @@ impl Step2AuditCoordinator {
             }
         };
 
-        let audit_enabled = cfg_path(&ctx.runtime.config, "aichat.audit.enabled")
-            .and_then(|v| v.as_bool())
+        let audit_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.audit.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(true);
         if !audit_enabled {
             if !is_chat && !self.is_tool_reacted(note_id).await {
@@ -307,8 +301,13 @@ impl Step2AuditCoordinator {
         initial_love_seed: Option<f64>,
         is_remote: bool,
     ) -> String {
-        let audit_enabled = cfg_path(&ctx.runtime.config, "aichat.audit.enabled")
-            .and_then(|v| v.as_bool())
+        let audit_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.audit.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(true);
         if !audit_enabled {
             self.remember_reaction(FALLBACK_REACTION).await;

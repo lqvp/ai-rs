@@ -173,31 +173,19 @@ pub fn is_orchestrator_enabled(config: &ai_config::Config) -> bool {
     let Some(aichat) = &config.aichat else {
         return false;
     };
-    if aichat.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+    if aichat.enabled == Some(false) {
         return false;
     }
-    let orchestrator_on = aichat
-        .get("orchestrator")
-        .and_then(|o| o.get("enabled"))
-        .and_then(|e| e.as_bool())
-        == Some(true);
+    let orchestrator_on = aichat.orchestrator.as_ref().and_then(|o| o.enabled) == Some(true);
     if !orchestrator_on {
         return false;
     }
     // OpenAI 互換プロバイダの鍵またはベースURLがあるか
-    let Some(llm) = &config.llm else {
+    let Some(openai) = config.llm.as_ref().and_then(|l| l.openai.as_ref()) else {
         return false;
     };
-    let Some(openai) = llm.get("openai") else {
-        return false;
-    };
-    let non_empty = |key: &str| {
-        openai
-            .get(key)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-    };
-    non_empty("apiKey") || non_empty("baseUrl")
+    let non_empty = |v: &Option<String>| v.as_ref().is_some_and(|s| !s.trim().is_empty());
+    non_empty(&openai.api_key) || non_empty(&openai.base_url)
 }
 
 pub fn is_full_orchestrator_mode(config: &ai_config::Config) -> bool {
@@ -207,9 +195,8 @@ pub fn is_full_orchestrator_mode(config: &ai_config::Config) -> bool {
     config
         .aichat
         .as_ref()
-        .and_then(|a| a.get("orchestrator"))
-        .and_then(|o| o.get("mode"))
-        .and_then(|m| m.as_str())
+        .and_then(|a| a.orchestrator.as_ref())
+        .and_then(|o| o.mode.as_deref())
         == Some("full")
 }
 

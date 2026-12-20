@@ -37,27 +37,6 @@ fn is_verified_master_user_id(config: &ai_config::Config, msg: &Message) -> bool
     !configured.is_empty() && msg.host.is_none() && msg.user_id == configured
 }
 
-/// config の aichat/llm セクションアクセス用ヘルパー (toml::Value 経由)
-fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::Value> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut current: Option<&toml::Value> = None;
-    for (i, part) in parts.iter().enumerate() {
-        current = match i {
-            0 => match *part {
-                "llm" => config.llm.as_ref(),
-                "aichat" => config.aichat.as_ref(),
-                "bot" => None, // bot は型付きなので別途処理
-                _ => None,
-            },
-            _ => current.and_then(|c| c.get(*part)),
-        };
-        if i == 0 && *part == "bot" {
-            return None;
-        }
-    }
-    current
-}
-
 type ToolExecBox = Box<
     dyn Fn(
             &str,
@@ -172,8 +151,13 @@ fn spawn_memory_extraction(
     session: &super::history_repository::AiChatHist,
     reason: &'static str,
 ) {
-    let write_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.writeEnabled")
-        .and_then(|v| v.as_bool())
+    let write_enabled = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.memory.as_ref())
+        .and_then(|s| s.write_enabled)
         .unwrap_or(true);
     if !write_enabled {
         return;
@@ -210,11 +194,21 @@ fn spawn_memory_extraction(
         .into_iter()
         .flatten()
         .collect();
-    let min_user_turns = cfg_path(&ctx.runtime.config, "aichat.memory.extractionMinUserTurns")
-        .and_then(|v| v.as_integer())
+    let min_user_turns = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.memory.as_ref())
+        .and_then(|s| s.extraction_min_user_turns)
         .unwrap_or(2) as usize;
-    let interval_turns = cfg_path(&ctx.runtime.config, "aichat.memory.extractionTurnInterval")
-        .and_then(|v| v.as_integer())
+    let interval_turns = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.memory.as_ref())
+        .and_then(|s| s.extraction_turn_interval)
         .unwrap_or(4) as usize;
 
     let store = memory_store.clone();
@@ -291,40 +285,51 @@ fn build_guardrail_config(
     config: &ai_config::Config,
 ) -> super::guardrails::provenance_gate::AutonomyGuardrailConfig {
     let c = super::guardrails::provenance_gate::AutonomyGuardrailConfig {
-        dry_run: cfg_path(config, "aichat.guardrails.dryRun").and_then(|v| v.as_bool()),
-        features: cfg_path(config, "aichat.guardrails.features")
+        dry_run: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.dry_run),
+        features: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.features.as_ref())
             .and_then(|v| v.as_table())
             .map(|t| {
                 t.iter()
                     .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
                     .collect()
             }),
-        max_autonomous_actions_per_hour: cfg_path(
-            config,
-            "aichat.guardrails.maxAutonomousActionsPerHour",
-        )
-        .and_then(|v| v.as_integer())
-        .map(|v| v as usize),
-        max_autonomous_actions_per_day: cfg_path(
-            config,
-            "aichat.guardrails.maxAutonomousActionsPerDay",
-        )
-        .and_then(|v| v.as_integer())
-        .map(|v| v as usize),
-        max_autonomous_per_user_per_day: cfg_path(
-            config,
-            "aichat.guardrails.maxAutonomousPerUserPerDay",
-        )
-        .and_then(|v| v.as_integer())
-        .map(|v| v as usize),
-        circuit_breaker_trip_count: cfg_path(config, "aichat.guardrails.circuitBreakerTripCount")
-            .and_then(|v| v.as_integer())
+        max_autonomous_actions_per_hour: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.max_autonomous_actions_per_hour)
             .map(|v| v as usize),
-        circuit_breaker_cooldown_minutes: cfg_path(
-            config,
-            "aichat.guardrails.circuitBreakerCooldownMinutes",
-        )
-        .and_then(|v| v.as_integer()),
+        max_autonomous_actions_per_day: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.max_autonomous_actions_per_day)
+            .map(|v| v as usize),
+        max_autonomous_per_user_per_day: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.max_autonomous_per_user_per_day)
+            .map(|v| v as usize),
+        circuit_breaker_trip_count: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.circuit_breaker_trip_count)
+            .map(|v| v as usize),
+        circuit_breaker_cooldown_minutes: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.guardrails.as_ref())
+            .and_then(|s| s.circuit_breaker_cooldown_minutes),
     };
     c
 }
@@ -416,8 +421,13 @@ async fn handle_reaction_notification(
         .await;
 
     // 追いリプゲート群 (TS parity — 順序も同一)
-    let cfg_enabled = cfg_path(&ctx.runtime.config, "aichat.reactionFollowUp.enabled")
-        .and_then(|v| v.as_bool())
+    let cfg_enabled = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.reaction_follow_up.as_ref())
+        .and_then(|s| s.enabled)
         .unwrap_or(true);
     if !cfg_enabled {
         return;
@@ -468,37 +478,51 @@ async fn handle_reaction_notification(
         }
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let note_max_age_ms = cfg_path(
-        &ctx.runtime.config,
-        "aichat.reactionFollowUp.noteMaxAgeMinutes",
-    )
-    .and_then(|v| v.as_integer())
-    .unwrap_or(15)
+    let note_max_age_ms = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.reaction_follow_up.as_ref())
+        .and_then(|s| s.note_max_age_minutes)
+        .unwrap_or(15)
         * 60_000;
     let ref_ts = session.updated_at.unwrap_or(session.created_at);
     if now_ms - ref_ts > note_max_age_ms {
         return;
     }
-    let min_affinity = cfg_path(&ctx.runtime.config, "aichat.reactionFollowUp.minAffinity")
-        .and_then(|v| v.as_integer())
+    let min_affinity = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.reaction_follow_up.as_ref())
+        .and_then(|s| s.min_affinity)
         .unwrap_or(30);
     if !is_master && entry.score < min_affinity {
         return;
     }
-    let cooldown_ms = cfg_path(
-        &ctx.runtime.config,
-        "aichat.reactionFollowUp.userCooldownMinutes",
-    )
-    .and_then(|v| v.as_integer())
-    .unwrap_or(360)
+    let cooldown_ms = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.reaction_follow_up.as_ref())
+        .and_then(|s| s.user_cooldown_minutes)
+        .unwrap_or(360)
         * 60_000;
     if let Some(last) = state.followup_store.last_follow_up_at(&reactor_id).await {
         if now_ms - last < cooldown_ms {
             return;
         }
     }
-    let probability = cfg_path(&ctx.runtime.config, "aichat.reactionFollowUp.probability")
-        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+    let probability = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.reaction_follow_up.as_ref())
+        .and_then(|s| s.probability)
         .unwrap_or(0.25);
     {
         use rand::Rng;
@@ -521,8 +545,13 @@ async fn handle_reaction_notification(
         .to_string();
     let note_visibility_owned = note_visibility.to_string();
     let reactor_id_owned = reactor_id.clone();
-    let delay_seconds = cfg_path(&ctx.runtime.config, "aichat.reactionFollowUp.delaySeconds")
-        .and_then(|v| v.as_integer())
+    let delay_seconds = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.reaction_follow_up.as_ref())
+        .and_then(|s| s.delay_seconds)
         .unwrap_or(10);
     let delay_ms = if delay_seconds <= 0 {
         0u64
@@ -599,24 +628,54 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     // wander 有効判定 (TS parity)
-    let wander_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enabled")
-        .and_then(|v| v.as_bool())
+    let wander_enabled = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.enabled)
         .unwrap_or(false);
     if !wander_enabled {
         return;
     }
 
     let options = super::wander_scheduler::WanderSchedulerOptions {
-        active_hours_start: cfg_path(&ctx.runtime.config, "aichat.wander.activeHoursStart")
-            .and_then(|v| v.as_integer()),
-        active_hours_end: cfg_path(&ctx.runtime.config, "aichat.wander.activeHoursEnd")
-            .and_then(|v| v.as_integer()),
-        min_gap_minutes: cfg_path(&ctx.runtime.config, "aichat.wander.minGapMinutes")
-            .and_then(|v| v.as_integer()),
-        min_runs_per_hour: cfg_path(&ctx.runtime.config, "aichat.wander.minRunsPerHour")
-            .and_then(|v| v.as_integer()),
-        max_runs_per_hour: cfg_path(&ctx.runtime.config, "aichat.wander.maxRunsPerHour")
-            .and_then(|v| v.as_integer()),
+        active_hours_start: ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .and_then(|s| s.active_hours_start),
+        active_hours_end: ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .and_then(|s| s.active_hours_end),
+        min_gap_minutes: ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .and_then(|s| s.min_gap_minutes),
+        min_runs_per_hour: ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .and_then(|s| s.min_runs_per_hour),
+        max_runs_per_hour: ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .and_then(|s| s.max_runs_per_hour),
     };
 
     let decision = {
@@ -653,8 +712,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     }
 
     // タイムライン取得 (TS parity — timeline種別に応じたエンドポイント)
-    let timeline_kind = cfg_path(&ctx.runtime.config, "aichat.wander.timeline")
-        .and_then(|v| v.as_str())
+    let timeline_kind = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.timeline.as_deref())
         .unwrap_or("hybrid")
         .to_string();
     let endpoint = match timeline_kind.as_str() {
@@ -663,8 +727,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         "global" => "notes/global-timeline",
         _ => "notes/hybrid-timeline",
     };
-    let notes_limit = cfg_path(&ctx.runtime.config, "aichat.wander.notesLimit")
-        .and_then(|v| v.as_integer())
+    let notes_limit = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.notes_limit)
         .unwrap_or(30);
 
     let notes: Vec<serde_json::Value> = match ctx
@@ -678,8 +747,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     };
 
     // 候補フィルタ (TS parity — bot投稿/restricted/古いノート/自分を除外)
-    let max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.maxNoteAgeMinutes")
-        .and_then(|v| v.as_integer())
+    let max_age_ms = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.max_note_age_minutes)
         .unwrap_or(60)
         * 60_000;
     let self_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
@@ -741,29 +815,48 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     )
     .unwrap();
 
-    let reaction_max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.reactionMaxAgeMinutes")
-        .and_then(|v| v.as_integer())
+    let reaction_max_age_ms = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.reaction_max_age_minutes)
         .unwrap_or(180)
         * 60_000;
-    let reply_max_age_ms = cfg_path(&ctx.runtime.config, "aichat.wander.replyMaxAgeMinutes")
-        .and_then(|v| v.as_integer())
+    let reply_max_age_ms = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.reply_max_age_minutes)
         .unwrap_or(60)
         * 60_000;
-    let user_react_cooldown_ms = cfg_path(
-        &ctx.runtime.config,
-        "aichat.wander.userReactionCooldownMinutes",
-    )
-    .and_then(|v| v.as_integer())
-    .unwrap_or(60)
+    let user_react_cooldown_ms = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.user_reaction_cooldown_minutes)
+        .unwrap_or(60)
         * 60_000;
-    let user_reply_cooldown_min = cfg_path(
-        &ctx.runtime.config,
-        "aichat.wander.userReplyCooldownMinutes",
-    )
-    .and_then(|v| v.as_integer())
-    .unwrap_or(360);
-    let min_affinity = cfg_path(&ctx.runtime.config, "aichat.wander.minAffinity")
-        .and_then(|v| v.as_integer())
+    let user_reply_cooldown_min = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.user_reply_cooldown_minutes)
+        .unwrap_or(360);
+    let min_affinity = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.min_affinity)
         .unwrap_or(0);
 
     let mut prepared: Vec<PreparedCandidate> = Vec::new();
@@ -913,24 +1006,46 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     // P-07: 直接会話で覚えた出来事記憶の1回限りTL浮上フォロー候補を最大1件付与
     // (TS parity — reply 可能な候補のみ・safe-surface のみ)
     {
-        let followup_enabled = cfg_path(&ctx.runtime.config, "aichat.eventFollowUp.enabled")
-            .and_then(|v| v.as_bool())
+        let followup_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.event_follow_up.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(false);
         if followup_enabled {
-            let max_per_day = cfg_path(&ctx.runtime.config, "aichat.eventFollowUp.maxPerDay")
-                .and_then(|v| v.as_integer())
+            let max_per_day = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.event_follow_up.as_ref())
+                .and_then(|s| s.max_per_day)
                 .unwrap_or(3);
-            let user_cooldown_hours = cfg_path(
-                &ctx.runtime.config,
-                "aichat.eventFollowUp.userCooldownHours",
-            )
-            .and_then(|v| v.as_integer())
-            .unwrap_or(72);
-            let min_age_hours = cfg_path(&ctx.runtime.config, "aichat.eventFollowUp.minAgeHours")
-                .and_then(|v| v.as_integer())
+            let user_cooldown_hours = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.event_follow_up.as_ref())
+                .and_then(|s| s.user_cooldown_hours)
+                .unwrap_or(72);
+            let min_age_hours = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.event_follow_up.as_ref())
+                .and_then(|s| s.min_age_hours)
                 .unwrap_or(12);
-            let max_age_days = cfg_path(&ctx.runtime.config, "aichat.eventFollowUp.maxAgeDays")
-                .and_then(|v| v.as_integer())
+            let max_age_days = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.event_follow_up.as_ref())
+                .and_then(|s| s.max_age_days)
                 .unwrap_or(7);
             let guard = state_ref.lock().await;
             let components = guard.as_ref().and_then(|st| {
@@ -1164,8 +1279,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
     );
 
     // アクション実行 (TS parity — budget capped)
-    let max_reactions = cfg_path(&ctx.runtime.config, "aichat.wander.maxReactionsPerRun")
-        .and_then(|v| v.as_integer())
+    let max_reactions = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.wander.as_ref())
+        .and_then(|s| s.max_reactions_per_run)
         .unwrap_or(3) as usize;
     let mut acted_ids: Vec<String> = Vec::new();
     let mut reacted_accts: Vec<String> = Vec::new();
@@ -1308,8 +1428,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                 // 対象の visibility をそのまま継承する (2値化すると followers 等で
                 // 公開範囲が広がってしまう — hardening)
                 let reply_visibility = target_visibility;
-                let append_hashtag = cfg_path(&ctx.runtime.config, "aichat.wander.appendHashtag")
-                    .and_then(|v| v.as_bool())
+                let append_hashtag = ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.wander.as_ref())
+                    .and_then(|s| s.append_hashtag)
                     .unwrap_or(false);
                 let final_text = if append_hashtag {
                     format!("{} #aichat", reply.text.trim())
@@ -1399,16 +1524,22 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
 
                         // bot 行動の observation memory (TS createBotActionObservation parity)
                         {
-                            let write_enabled =
-                                cfg_path(&ctx.runtime.config, "aichat.memory.writeEnabled")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(true);
-                            let retention_days = cfg_path(
-                                &ctx.runtime.config,
-                                "aichat.memory.observationRetentionDays",
-                            )
-                            .and_then(|v| v.as_integer())
-                            .unwrap_or(14);
+                            let write_enabled = ctx
+                                .runtime
+                                .config
+                                .aichat
+                                .as_ref()
+                                .and_then(|s| s.memory.as_ref())
+                                .and_then(|s| s.write_enabled)
+                                .unwrap_or(true);
+                            let retention_days = ctx
+                                .runtime
+                                .config
+                                .aichat
+                                .as_ref()
+                                .and_then(|s| s.memory.as_ref())
+                                .and_then(|s| s.observation_retention_days)
+                                .unwrap_or(14);
                             let guard = state_ref.lock().await;
                             if write_enabled {
                                 if let Some(st) = guard.as_ref() {
@@ -1543,8 +1674,13 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
 
     // 自律投稿 (TS parity — cooldown + probability gate)
     if let Some(post) = &decision.post {
-        let posts_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enablePosts")
-            .and_then(|v| v.as_bool())
+        let posts_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .and_then(|s| s.enable_posts)
             .unwrap_or(false)
             && {
                 let guard = state_ref.lock().await;
@@ -1608,15 +1744,22 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
                         summary: post.text.chars().take(80).collect(),
                     });
                     // bot 行動の observation memory (TS parity)
-                    let write_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.writeEnabled")
-                        .and_then(|v| v.as_bool())
+                    let write_enabled = ctx
+                        .runtime
+                        .config
+                        .aichat
+                        .as_ref()
+                        .and_then(|s| s.memory.as_ref())
+                        .and_then(|s| s.write_enabled)
                         .unwrap_or(true);
-                    let retention_days = cfg_path(
-                        &ctx.runtime.config,
-                        "aichat.memory.observationRetentionDays",
-                    )
-                    .and_then(|v| v.as_integer())
-                    .unwrap_or(14);
+                    let retention_days = ctx
+                        .runtime
+                        .config
+                        .aichat
+                        .as_ref()
+                        .and_then(|s| s.memory.as_ref())
+                        .and_then(|s| s.observation_retention_days)
+                        .unwrap_or(14);
                     if write_enabled {
                         let note_id = result.as_ref().map(|n| n.id.clone()).unwrap_or_default();
                         let guard = state_ref.lock().await;
@@ -1721,20 +1864,34 @@ impl Module for AichatModule {
 
     async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
         // 有効判定 (TS parity — enabled=false または API 設定なしで無効)
-        let enabled = cfg_path(&ctx.runtime.config, "aichat.enabled")
-            .and_then(|v| v.as_bool())
+        let enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.enabled)
             .unwrap_or(true);
         if !enabled {
             tracing::info!("aichat機能が無効になっています");
             return Ok(InstallOutcome::Disabled);
         }
 
-        let api_key = cfg_path(&ctx.runtime.config, "llm.openai.apiKey")
-            .and_then(|v| v.as_str())
+        let api_key = ctx
+            .runtime
+            .config
+            .llm
+            .as_ref()
+            .and_then(|s| s.openai.as_ref())
+            .and_then(|s| s.api_key.as_deref())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let base_url = cfg_path(&ctx.runtime.config, "llm.openai.baseUrl")
-            .and_then(|v| v.as_str())
+        let base_url = ctx
+            .runtime
+            .config
+            .llm
+            .as_ref()
+            .and_then(|s| s.openai.as_ref())
+            .and_then(|s| s.base_url.as_deref())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if api_key.is_none() && base_url.is_none() {
@@ -1760,34 +1917,56 @@ impl Module for AichatModule {
             .clone()
             .unwrap_or_else(|| "admin".to_string());
 
-        let playbook_path = cfg_path(&ctx.runtime.config, "aichat.playbookPath")
-            .and_then(|v| v.as_str())
+        let playbook_path = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.playbook_path.as_deref())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&memory_dir).join("PLAYBOOK.md"));
 
-        let ignore_threshold = cfg_path(&ctx.runtime.config, "aichat.affinity.ignoreThreshold")
-            .and_then(|v| v.as_integer())
+        let ignore_threshold = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.affinity.as_ref())
+            .and_then(|s| s.ignore_threshold)
             .unwrap_or(-30);
-        let decay_idle_days = cfg_path(&ctx.runtime.config, "aichat.affinity.decayIdleDays")
-            .and_then(|v| v.as_integer())
+        let decay_idle_days = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.affinity.as_ref())
+            .and_then(|s| s.decay_idle_days)
             .unwrap_or(7);
-        let decay_interval_days =
-            cfg_path(&ctx.runtime.config, "aichat.affinity.decayIntervalDays")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(3);
+        let decay_interval_days = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.affinity.as_ref())
+            .and_then(|s| s.decay_interval_days)
+            .unwrap_or(3);
 
-        let cache_ttl_hours = cfg_path(&ctx.runtime.config, "aichat.emojis.cacheTtlHours")
-            .and_then(|v| v.as_integer())
+        let cache_ttl_hours = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.emojis.as_ref())
+            .and_then(|s| s.cache_ttl_hours)
             .unwrap_or(6);
-        let nsfw_categories: Vec<String> =
-            cfg_path(&ctx.runtime.config, "aichat.emojis.nsfwCategories")
-                .and_then(|v| v.as_array().cloned())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
+        let nsfw_categories: Vec<String> = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.emojis.as_ref())
+            .and_then(|s| s.nsfw_categories.clone())
+            .unwrap_or_default();
 
         let pending_confirmations = std::sync::Arc::new(
             crate::misskey_actions::pending_confirmations::PendingConfirmations::new(),
@@ -1843,8 +2022,13 @@ impl Module for AichatModule {
             .with_api(ctx.runtime.api.clone()),
             wander_store: WanderStore::new(PathBuf::from(&memory_dir).join("aichat-wander.json")),
             memory_store: {
-                let memory_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.enabled")
-                    .and_then(|v| v.as_bool())
+                let memory_enabled = ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.memory.as_ref())
+                    .and_then(|s| s.enabled)
                     .unwrap_or(true);
                 if memory_enabled {
                     Some(super::memory::memory_store::AichatMemoryStore::new(
@@ -1868,14 +2052,26 @@ impl Module for AichatModule {
             step2_audit: Arc::new(super::step2_audit::Step2AuditCoordinator::new()),
             llm_guard: Arc::new(super::llm_usage_guard::LlmUsageGuard::new(
                 PathBuf::from(&memory_dir).join("aichat-llm-usage.json"),
-                cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxCallsPerDay")
-                    .and_then(|v| v.as_integer())
+                ctx.runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.llm_guard.as_ref())
+                    .and_then(|s| s.max_calls_per_day)
                     .unwrap_or(1000),
-                cfg_path(&ctx.runtime.config, "aichat.llmGuard.maxConsecutiveErrors")
-                    .and_then(|v| v.as_integer())
+                ctx.runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.llm_guard.as_ref())
+                    .and_then(|s| s.max_consecutive_errors)
                     .unwrap_or(5),
-                cfg_path(&ctx.runtime.config, "aichat.llmGuard.errorBackoffMinutes")
-                    .and_then(|v| v.as_integer())
+                ctx.runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.llm_guard.as_ref())
+                    .and_then(|s| s.error_backoff_minutes)
                     .unwrap_or(30),
                 true,
             )),
@@ -2031,15 +2227,29 @@ impl Module for AichatModule {
 
         // レガシー autoNote (wander 無効時のみ — TS 排他制御 parity)
         {
-            let wander_enabled = cfg_path(&ctx.runtime.config, "aichat.wander.enabled")
-                .and_then(|v| v.as_bool())
+            let wander_enabled = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.wander.as_ref())
+                .and_then(|s| s.enabled)
                 .unwrap_or_else(|| {
-                    cfg_path(&ctx.runtime.config, "aichat.randomTalk.enabled")
-                        .and_then(|v| v.as_bool())
+                    ctx.runtime
+                        .config
+                        .aichat
+                        .as_ref()
+                        .and_then(|s| s.random_talk.as_ref())
+                        .and_then(|s| s.enabled)
                         .unwrap_or(false)
                 });
-            let auto_note_enabled = cfg_path(&ctx.runtime.config, "aichat.autoNote.enabled")
-                .and_then(|v| v.as_bool())
+            let auto_note_enabled = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.auto_note.as_ref())
+                .and_then(|s| s.enabled)
                 .unwrap_or(false);
             if wander_enabled && auto_note_enabled {
                 tracing::info!(
@@ -2047,8 +2257,13 @@ impl Module for AichatModule {
                 );
             } else if auto_note_enabled {
                 const AUTO_NOTE_INTERVAL_HOURS: u64 = 6;
-                let interval_ms = cfg_path(&ctx.runtime.config, "aichat.autoNote.intervalMinutes")
-                    .and_then(|v| v.as_integer())
+                let interval_ms = ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.auto_note.as_ref())
+                    .and_then(|s| s.interval_minutes)
                     .map(|m| (m as u64) * 60_000)
                     .unwrap_or(AUTO_NOTE_INTERVAL_HOURS * 3_600_000);
                 // TS parity — interval + ランダムジッタ (interval6h/20 相当)
@@ -2262,8 +2477,12 @@ impl Module for AichatModule {
 
         // followingOnly ゲート (TS parity — フォローしていないユーザーは拒否)
         {
-            let require_following = cfg_path(&ctx.runtime.config, "aichat.followingOnly")
-                .and_then(|v| v.as_bool())
+            let require_following = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.following_only)
                 .unwrap_or(true);
             if require_following && !check_is_master(ctx, msg) {
                 let bot_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
@@ -2336,11 +2555,20 @@ impl Module for AichatModule {
         if self.with_state(|_| ()).await.is_none() {
             return Ok(MentionResult::Pass);
         }
-        let orchestrator_enabled = cfg_path(&ctx.runtime.config, "aichat.orchestrator.enabled")
-            .and_then(|v| v.as_bool())
+        let orchestrator_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.orchestrator.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(false);
-        let respond_all = cfg_path(&ctx.runtime.config, "aichat.respondToAllMentions")
-            .and_then(|v| v.as_bool())
+        let respond_all = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.respond_to_all_mentions)
             .unwrap_or(false);
         if !respond_all && !orchestrator_enabled {
             return Ok(MentionResult::Pass);
@@ -2379,8 +2607,12 @@ impl Module for AichatModule {
         // followingOnly ゲート (TS parity — startNewConversation は fallback 経路でも
         // フォローしていないユーザーを拒否する)
         {
-            let require_following = cfg_path(&ctx.runtime.config, "aichat.followingOnly")
-                .and_then(|v| v.as_bool())
+            let require_following = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.following_only)
                 .unwrap_or(true);
             if require_following && !check_is_master(ctx, msg) {
                 let bot_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
@@ -2635,29 +2867,51 @@ impl AichatModule {
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         // 連投 coalesce (TS index.ts parity — 設定で有効時のみ)
-        let coalesce_window_check = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
-            .and_then(|v| v.as_integer())
+        let coalesce_window_check = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.turn_coalesce.as_ref())
+            .and_then(|s| s.window_ms)
             .unwrap_or(0);
-        let coalesce_enabled = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.enabled")
-            .and_then(|v| v.as_bool())
+        let coalesce_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.turn_coalesce.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(true)
             && coalesce_window_check > 0;
         let mut msg_owned = msg.clone();
         if coalesce_enabled {
             let coalesce_cfg = super::turn_controller::CoalesceConfig {
                 // TS parity — デフォルトは 0 (無効)。config.aichat.conversation.coalesceWindowMs 相当
-                coalesce_window_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
-                    .and_then(|v| v.as_integer())
+                coalesce_window_ms: ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.turn_coalesce.as_ref())
+                    .and_then(|s| s.window_ms)
                     .unwrap_or(0) as u64,
-                coalesce_max_wait_ms: cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.maxWaitMs")
-                    .and_then(|v| v.as_integer())
+                coalesce_max_wait_ms: ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.turn_coalesce.as_ref())
+                    .and_then(|s| s.max_wait_ms)
                     .unwrap_or(8000) as u64,
-                max_abort_retries: cfg_path(
-                    &ctx.runtime.config,
-                    "aichat.turnCoalesce.maxAbortRetries",
-                )
-                .and_then(|v| v.as_integer())
-                .unwrap_or(3) as u32,
+                max_abort_retries: ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.turn_coalesce.as_ref())
+                    .and_then(|s| s.max_abort_retries)
+                    .unwrap_or(3) as u32,
             };
             // 可視性/宛先が異なるメッセージは合流しない (SEC hardening —
             // 宛先の異なるノートが混ざると内容が受信者外へ漏れる)
@@ -2808,18 +3062,32 @@ impl AichatModule {
         // 生成中ターンの中断 (TS tryAbortGenerating parity) —
         // 新着発言で生成中なら中断してマージ再生成へ進む
         let turn_key = lock_key.clone();
-        let abort_gate_window = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.windowMs")
-            .and_then(|v| v.as_integer())
+        let abort_gate_window = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.turn_coalesce.as_ref())
+            .and_then(|s| s.window_ms)
             .unwrap_or(0);
-        let abort_gate_enabled = cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.enabled")
-            .and_then(|v| v.as_bool())
+        let abort_gate_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.turn_coalesce.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(true)
             && abort_gate_window > 0;
         if interrupted_by_active_turn && abort_gate_enabled {
-            let max_abort_retries =
-                cfg_path(&ctx.runtime.config, "aichat.turnCoalesce.maxAbortRetries")
-                    .and_then(|v| v.as_integer())
-                    .unwrap_or(3) as u32;
+            let max_abort_retries = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.turn_coalesce.as_ref())
+                .and_then(|s| s.max_abort_retries)
+                .unwrap_or(3) as u32;
             if self.turn_controller.get_phase(&turn_key).await
                 == super::turn_controller::TurnPhase::Generating
             {
@@ -2957,12 +3225,22 @@ impl AichatModule {
         }
 
         // LLM 設定の解決
-        let llm_cfg = cfg_path(&ctx.runtime.config, "llm.openai.baseUrl")
-            .and_then(|v| v.as_str())
+        let llm_cfg = ctx
+            .runtime
+            .config
+            .llm
+            .as_ref()
+            .and_then(|s| s.openai.as_ref())
+            .and_then(|s| s.base_url.as_deref())
             .unwrap_or("https://api.openai.com")
             .to_string();
-        let api_key = cfg_path(&ctx.runtime.config, "llm.openai.apiKey")
-            .and_then(|v| v.as_str())
+        let api_key = ctx
+            .runtime
+            .config
+            .llm
+            .as_ref()
+            .and_then(|s| s.openai.as_ref())
+            .and_then(|s| s.api_key.as_deref())
             .unwrap_or("")
             .to_string();
 
@@ -2978,21 +3256,30 @@ impl AichatModule {
         }
 
         // ターン準備 (TS ChatHandler parity)
-        let web_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.chat.webSearch")
-            .and_then(|v| v.as_bool())
+        let web_tools_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.chat.as_ref())
+            .and_then(|s| s.web_search)
             .unwrap_or(false);
-        let auto_downgrade_turns = cfg_path(
-            &ctx.runtime.config,
-            "aichat.conversation.autoDowngradeVisibilityAfterTurns",
-        )
-        .and_then(|v| v.as_integer())
-        .unwrap_or(3);
-        let enable_horizon_guidance = cfg_path(
-            &ctx.runtime.config,
-            "aichat.conversation.enableHorizonGuidance",
-        )
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        let auto_downgrade_turns = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.conversation.as_ref())
+            .and_then(|s| s.auto_downgrade_visibility_after_turns)
+            .unwrap_or(3);
+        let enable_horizon_guidance = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.conversation.as_ref())
+            .and_then(|s| s.enable_horizon_guidance)
+            .unwrap_or(true);
 
         let is_master = check_is_master(ctx, msg);
         let is_direct_mention = exist.from_mention && exist.is_fallback_mention != Some(true);
@@ -3026,20 +3313,37 @@ impl AichatModule {
 
         // presence 思考中リアクション (TS P-03 parity — 非チャットのみ)
         let presence_cfg = super::presence_signaler::PresenceReactionConfig {
-            enabled: cfg_path(&ctx.runtime.config, "aichat.presenceReaction.enabled")
-                .and_then(|v| v.as_bool()),
-            delay_ms: cfg_path(&ctx.runtime.config, "aichat.presenceReaction.delayMs")
-                .and_then(|v| v.as_integer())
+            enabled: ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.presence_reaction.as_ref())
+                .and_then(|s| s.enabled),
+            delay_ms: ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.presence_reaction.as_ref())
+                .and_then(|s| s.delay_ms)
                 .map(|v| v as u64),
-            thinking_emoji: cfg_path(&ctx.runtime.config, "aichat.presenceReaction.thinkingEmoji")
-                .and_then(|v| v.as_str())
+            thinking_emoji: ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.presence_reaction.as_ref())
+                .and_then(|s| s.thinking_emoji.as_deref())
                 .map(|s| s.to_string()),
-            searching_emoji: cfg_path(
-                &ctx.runtime.config,
-                "aichat.presenceReaction.searchingEmoji",
-            )
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+            searching_emoji: ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.presence_reaction.as_ref())
+                .and_then(|s| s.searching_emoji.as_deref())
+                .map(|s| s.to_string()),
         };
         if !msg.is_chat {
             presence_signaler.start_thinking(
@@ -3068,10 +3372,14 @@ impl AichatModule {
                     .affinity_store
                     .get_entry(&user_ref, is_master, None)
                     .await;
-                let ignore_threshold =
-                    cfg_path(&ctx.runtime.config, "aichat.affinity.ignoreThreshold")
-                        .and_then(|v| v.as_integer())
-                        .unwrap_or(-30);
+                let ignore_threshold = ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.affinity.as_ref())
+                    .and_then(|s| s.ignore_threshold)
+                    .unwrap_or(-30);
                 affinity_text = super::affinity_store::format_affinity_prompt_context(
                     &entry,
                     is_master,
@@ -3083,18 +3391,24 @@ impl AichatModule {
                         &super::memory::memory_context::BuildMemoryContextOptions {
                             user_id: msg.user_id.clone(),
                             query_text: query_hint.clone(),
-                            max_user_entries: cfg_path(
-                                &ctx.runtime.config,
-                                "aichat.memory.maxInjectedUserEntries",
-                            )
-                            .and_then(|v| v.as_integer())
-                            .unwrap_or(4) as usize,
-                            max_observations: cfg_path(
-                                &ctx.runtime.config,
-                                "aichat.memory.maxInjectedObservations",
-                            )
-                            .and_then(|v| v.as_integer())
-                            .unwrap_or(2) as usize,
+                            max_user_entries: ctx
+                                .runtime
+                                .config
+                                .aichat
+                                .as_ref()
+                                .and_then(|s| s.memory.as_ref())
+                                .and_then(|s| s.max_injected_user_entries)
+                                .unwrap_or(4)
+                                as usize,
+                            max_observations: ctx
+                                .runtime
+                                .config
+                                .aichat
+                                .as_ref()
+                                .and_then(|s| s.memory.as_ref())
+                                .and_then(|s| s.max_injected_observations)
+                                .unwrap_or(2)
+                                as usize,
                             include_private: msg.is_chat,
                             now: now_ms,
                         },
@@ -3144,7 +3458,7 @@ impl AichatModule {
 
         // LLM 生成 (providers/openai 経由)
         let integrations =
-            super::tools::IntegrationConfig::from_toml(ctx.runtime.config.llm.as_ref());
+            super::tools::IntegrationConfig::from_llm_section(ctx.runtime.config.llm.as_ref());
         let _memory_dir2 = ctx.runtime.config.bot.memory_dir.clone();
         // 共有ガード (TS singleton parity)
         let guard = {
@@ -3155,8 +3469,14 @@ impl AichatModule {
             }
         };
         // misskey/memory ツールの有効判定 (TS index.ts parity)
-        let misskey_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.tools.misskey.enabled")
-            .and_then(|v| v.as_bool())
+        let misskey_tools_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.tools.as_ref())
+            .and_then(|s| s.misskey.as_ref())
+            .and_then(|s| s.enabled)
             .unwrap_or(true);
 
         // 第三者コンテキスト判定 (TS hasThirdPartyContext parity) —
@@ -3216,8 +3536,13 @@ impl AichatModule {
             || has_third_party_history
             || msg.quote_id.is_some();
 
-        let memory_tools_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.readEnabled")
-            .and_then(|v| v.as_bool())
+        let memory_tools_enabled = ctx
+            .runtime
+            .config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.memory.as_ref())
+            .and_then(|s| s.read_enabled)
             .unwrap_or(true)
             && has_explicit_memory_reference
             && !has_third_party_context;
@@ -3289,10 +3614,14 @@ impl AichatModule {
                             visible_user_ids: msg.visible_user_ids.clone(),
                         };
                         // TS parity: max(items数, config maxActionsPerTurn ?? 2)
-                        let configured_max =
-                            cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
-                                .and_then(|v| v.as_integer())
-                                .unwrap_or(2) as usize;
+                        let configured_max = ctx
+                            .runtime
+                            .config
+                            .aichat
+                            .as_ref()
+                            .and_then(|s| s.orchestrator.as_ref())
+                            .and_then(|s| s.max_actions_per_turn)
+                            .unwrap_or(2) as usize;
                         let max_actions = pending.items.len().max(configured_max);
                         let runtime = ai_core::capability::CapabilityRuntime::new(
                             ctx.runtime.capabilities.clone(),
@@ -3386,8 +3715,13 @@ impl AichatModule {
         // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
         // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
         let capability_state = {
-            let orchestrator_enabled = cfg_path(&ctx.runtime.config, "aichat.orchestrator.enabled")
-                .and_then(|v| v.as_bool())
+            let orchestrator_enabled = ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.orchestrator.as_ref())
+                .and_then(|s| s.enabled)
                 .unwrap_or(false);
             if orchestrator_enabled {
                 {
@@ -3406,10 +3740,14 @@ impl AichatModule {
                         visibility: msg.visibility.clone(),
                         visible_user_ids: msg.visible_user_ids.clone(),
                     };
-                    let max_actions =
-                        cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
-                            .and_then(|v| v.as_integer())
-                            .unwrap_or(2) as usize;
+                    let max_actions = ctx
+                        .runtime
+                        .config
+                        .aichat
+                        .as_ref()
+                        .and_then(|s| s.orchestrator.as_ref())
+                        .and_then(|s| s.max_actions_per_turn)
+                        .unwrap_or(2) as usize;
                     // 第三者文脈+非検証master では read-only capability のみ公開
                     // (TS openai.ts:403-406 parity — write系は確認フロー経由のみ)
                     let verified_master = is_verified_master_user_id(&ctx.runtime.config, msg);
@@ -3486,12 +3824,15 @@ impl AichatModule {
             integrations_allow_misskey_tools: misskey_tools_enabled,
             // TS parity — リアクションは master の直接依頼かつ
             // 第三者コンテキストがない場合のみ許可 (注入経由のbot操作防止)
-            misskey_allow_reaction: cfg_path(
-                &ctx.runtime.config,
-                "aichat.tools.misskey.allowReaction",
-            )
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
+            misskey_allow_reaction: ctx
+                .runtime
+                .config
+                .aichat
+                .as_ref()
+                .and_then(|s| s.tools.as_ref())
+                .and_then(|s| s.misskey.as_ref())
+                .and_then(|s| s.allow_reaction)
+                .unwrap_or(true)
                 && is_master
                 && !has_third_party_context,
             include_memory_tools: memory_tools_enabled,
@@ -3500,10 +3841,17 @@ impl AichatModule {
                 // discovery はマネージャでキャッシュされる)
                 let servers: Option<
                     std::collections::HashMap<String, super::mcp_tools::McpServerConfig>,
-                > = cfg_path(&ctx.runtime.config, "aichat.tools.mcpServers").and_then(|v| {
-                    let j = serde_json::to_value(v.clone()).ok()?;
-                    serde_json::from_value(j).ok()
-                });
+                > = ctx
+                    .runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.tools.as_ref())
+                    .and_then(|s| s.mcp_servers.clone())
+                    .and_then(|v| {
+                        let j = serde_json::to_value(v).ok()?;
+                        serde_json::from_value(j).ok()
+                    });
                 match servers {
                     Some(map) if !map.is_empty() => {
                         let policy = super::mcp_tools::McpToolRuntimePolicy {
