@@ -12,6 +12,25 @@ use std::path::Path;
 
 pub const MIGRATED_FLAG: &str = "memory_json_migrated";
 
+/// LokiJS の実際のシリアライズ形式 (`root.collections[]` の name 一致) から
+/// コレクションの data 配列を取り出す。トップレベルキー形式もフォールバックで
+/// 受け付ける (旧来のテストフィクスチャ互換)
+fn collection_data<'a>(root: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
+    if let Some(cols) = root.get("collections").and_then(Value::as_array) {
+        if let Some(data) = cols
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|c| c.get("data"))
+            .and_then(Value::as_array)
+        {
+            return Some(data);
+        }
+    }
+    root.get(name)
+        .and_then(|c| c.get("data"))
+        .and_then(Value::as_array)
+}
+
 /// memory.json を読み込んで SQLite へインポートする。件数サマリを返す。
 pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSummary, StoreError> {
     let raw = std::fs::read_to_string(path)
@@ -21,11 +40,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
     let mut summary = MigrationSummary::default();
     let tx = conn.unchecked_transaction()?;
 
-    if let Some(friends) = root
-        .get("friends")
-        .and_then(|c| c.get("data"))
-        .and_then(Value::as_array)
-    {
+    if let Some(friends) = collection_data(&root, "friends") {
         for doc in friends {
             let doc = strip_loki(doc.clone());
             let user = doc.get("user").cloned().unwrap_or(Value::Null);
@@ -56,11 +71,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
         }
     }
 
-    if let Some(contexts) = root
-        .get("contexts")
-        .and_then(|c| c.get("data"))
-        .and_then(Value::as_array)
-    {
+    if let Some(contexts) = collection_data(&root, "contexts") {
         let now = chrono::Utc::now().timestamp_millis();
         for doc in contexts {
             let module = doc
@@ -92,11 +103,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
         }
     }
 
-    if let Some(timers) = root
-        .get("timers")
-        .and_then(|c| c.get("data"))
-        .and_then(Value::as_array)
-    {
+    if let Some(timers) = collection_data(&root, "timers") {
         for doc in timers {
             let id = doc.get("id").and_then(Value::as_str).unwrap_or_default();
             let module = doc
@@ -116,11 +123,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
         }
     }
 
-    if let Some(module_data) = root
-        .get("moduleData")
-        .and_then(|c| c.get("data"))
-        .and_then(Value::as_array)
-    {
+    if let Some(module_data) = collection_data(&root, "moduleData") {
         for doc in module_data {
             let module = doc
                 .get("module")
@@ -181,6 +184,51 @@ pub struct MigrationSummary {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn imports_lokijs_collections_format() {
+        // 実際の LokiJS シリアライズ形式: コレクションは collections 配列の下に
+        // name 付きで入る (トップレベルキーではない) — 本番 memory.json 由来の構造
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.json");
+        let doc = serde_json::json!({
+            "filename": "/ai/data/memory.json",
+            "collections": [
+                {"name": "meta", "data": [{"lastWakingAt": 1}]},
+                {"name": "friends", "data": [
+                    {"userId": "u1", "user": {"id": "u1", "username": "foo"}, "love": 10,
+                     "lastInteractedAt": 100, "perModulesData": {}, "$loki": 2,
+                     "meta": {"revision": 0}}
+                ]},
+                {"name": "contexts", "data": [
+                    {"module": "talk", "key": "k", "isChat": true, "noteId": "n1",
+                     "data": {}, "$loki": 3}
+                ]},
+                {"name": "timers", "data": [
+                    {"id": "t1", "module": "reminder", "insertedAt": 1000, "delay": 500,
+                     "data": {}}
+                ]},
+                {"name": "moduleData", "data": [
+                    {"module": "keyword", "data": {"x": 1}}
+                ]}
+            ]
+        });
+        std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::create_tables(&conn).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let summary = import_memory_json(&conn, &path).unwrap();
+        assert_eq!(summary.friends, 1);
+        assert_eq!(summary.contexts, 1);
+        assert_eq!(summary.timers, 1);
+        assert_eq!(summary.module_data, 1);
+        let love: i64 = conn
+            .query_row("SELECT love FROM friends WHERE user_id = 'u1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(love, 10);
+    }
 
     #[test]
     fn strips_loki_fields() {
