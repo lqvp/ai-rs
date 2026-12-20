@@ -171,7 +171,8 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
     if let Some(tsunami) = &eq.domestic_tsunami {
         if tsunami != "None" {
             let label = match tsunami.as_str() {
-                "Warning" => "津波警報等",
+                "Warning" => "津波予報",
+                "Watch" => "津波注意報",
                 _ => "津波情報",
             };
             canvas.fill_rect(IMAGE_WIDTH as f32 - 160.0, 12.0, 144.0, 32.0, "#FF2800");
