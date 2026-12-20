@@ -8,6 +8,7 @@
 //! 全状態を1つの tokio Mutex で保持する。TS より強い直列化だが、
 //! 地震情報は低頻度なため実害はなく、イベント間の状態不整合は防げる。
 
+pub mod arrival;
 pub mod format;
 pub mod jma_xml;
 pub mod render;
@@ -424,6 +425,47 @@ async fn render_and_upload_quake_map(
     }
 }
 
+/// 画像C (EEW 波到達予測マップ) を描画してアップロードする。
+/// キャッシュは持たない — 初報1回限りの使い切りで再利用の機会がないため
+async fn render_and_upload_eew_arrival_map(
+    ctx: &ModuleContext,
+    data: &WolfxEarthquakeData,
+) -> Option<String> {
+    let enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.image_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    let render_start = std::time::Instant::now();
+    let png = arrival::render_eew_arrival_map(data, now_ms())?;
+    let render_ms = render_start.elapsed().as_millis();
+    let upload_start = std::time::Instant::now();
+    match ctx
+        .runtime
+        .api
+        .upload_drive_file(png, "eew_arrival.png", "image/png")
+        .await
+    {
+        Ok(file) => {
+            tracing::info!(
+                render_ms = render_ms as u64,
+                upload_ms = upload_start.elapsed().as_millis() as u64,
+                kind = "eew_arrival",
+                "earthquake: image timing"
+            );
+            Some(file.id)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "earthquake: eew arrival image upload failed");
+            None
+        }
+    }
+}
+
 async fn persist_state(ctx: &ModuleContext, state: &EqState) {
     if let Err(e) = ctx
         .runtime
@@ -518,7 +560,11 @@ async fn process_new_earthquake(
         message
     };
 
-    match post_note(ctx, &final_message, None).await {
+    // 波到達予測マップ (画像C): EEW の震源・発生時刻から物理計算で推定する。
+    // 初報のみ添付 — 続報で何度も描画・投稿するほどの情報追加はない
+    let file_id = render_and_upload_eew_arrival_map(ctx, data).await;
+
+    match post_note_with_file(ctx, &final_message, None, file_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             st.persisted.last_earthquake_data.insert(
