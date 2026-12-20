@@ -99,9 +99,8 @@ impl Module for MisskeyActionsModule {
             .config
             .aichat
             .as_ref()
-            .and_then(|a| a.get("orchestrator"))
-            .and_then(|o| o.get("enabled"))
-            .and_then(|v| v.as_bool())
+            .and_then(|a| a.orchestrator.as_ref())
+            .and_then(|o| o.enabled)
             .unwrap_or(false);
         if !enabled {
             tracing::info!("misskey-actions: orchestrator無効のため待機 (capability登録のみ)");

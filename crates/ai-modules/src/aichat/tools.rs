@@ -86,6 +86,13 @@ pub struct IntegrationConfig {
 
 impl IntegrationConfig {
     /// config.integrations (toml::Value) から読む (TS parity — enabled 既定値の扱いまで同一)
+    /// 型付き LlmSection からの構築 — extra flatten のキー (exa/kagi) を
+    /// 含めてシリアライズし直すため従来と同じ探索ができる
+    pub fn from_llm_section(section: Option<&ai_config::LlmSection>) -> Self {
+        let value = section.and_then(|s| toml::Value::try_from(s.clone()).ok());
+        Self::from_toml(value.as_ref())
+    }
+
     pub fn from_toml(integrations: Option<&toml::Value>) -> Self {
         let empty = toml::Value::Table(toml::map::Map::new());
         let root = integrations.unwrap_or(&empty);

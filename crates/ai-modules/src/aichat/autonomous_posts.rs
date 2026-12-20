@@ -9,35 +9,19 @@ use super::llm_usage_guard::LlmUsageGuard;
 use super::providers::openai::{gen_text_by_openai_detailed, OpenaiProviderContext};
 use super::types::AiChat;
 
-fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::Value> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut current: Option<&toml::Value> = None;
-    for (i, part) in parts.iter().enumerate() {
-        current = match i {
-            0 => match *part {
-                "llm" => config.llm.as_ref(),
-                "aichat" => config.aichat.as_ref(),
-                _ => None,
-            },
-            _ => current?.get(*part),
-        };
-    }
-    current
-}
-
-fn cfg_bool(config: &ai_config::Config, path: &str, default: bool) -> bool {
-    cfg_path(config, path)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(default)
-}
-
 fn resolve_llm(config: &ai_config::Config) -> (String, String) {
-    let api_url = cfg_path(config, "llm.openai.baseUrl")
-        .and_then(|v| v.as_str())
+    let api_url = config
+        .llm
+        .as_ref()
+        .and_then(|s| s.openai.as_ref())
+        .and_then(|s| s.base_url.as_deref())
         .unwrap_or("https://api.openai.com")
         .to_string();
-    let api_key = cfg_path(config, "llm.openai.apiKey")
-        .and_then(|v| v.as_str())
+    let api_key = config
+        .llm
+        .as_ref()
+        .and_then(|s| s.openai.as_ref())
+        .and_then(|s| s.api_key.as_deref())
         .unwrap_or("")
         .to_string();
     (api_url, api_key)
@@ -49,7 +33,8 @@ async fn gen_simple_text(
     guard: &Arc<LlmUsageGuard>,
     ai_chat: &AiChat,
 ) -> Option<String> {
-    let integrations = super::tools::IntegrationConfig::from_toml(ctx.runtime.config.llm.as_ref());
+    let integrations =
+        super::tools::IntegrationConfig::from_llm_section(ctx.runtime.config.llm.as_ref());
     let provider_ctx = OpenaiProviderContext {
         capability_specs: Vec::new(),
         capability_names: std::collections::HashSet::new(),
@@ -85,17 +70,42 @@ async fn gen_simple_text(
 pub async fn run_auto_note(ctx: &ModuleContext, guard: &Arc<LlmUsageGuard>) {
     let config = &ctx.runtime.config;
     let gate_config = super::auto_note::AutoNoteConfig {
-        enabled: cfg_bool(config, "aichat.autoNote.enabled", false),
-        disable_night_posting: cfg_bool(config, "aichat.autoNote.disableNightPosting", false),
-        night_start: cfg_path(config, "aichat.autoNote.nightHours.start")
-            .and_then(|v| v.as_integer())
+        enabled: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.auto_note.as_ref())
+            .and_then(|s| s.enabled)
+            .unwrap_or(false),
+        disable_night_posting: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.auto_note.as_ref())
+            .and_then(|s| s.disable_night_posting)
+            .unwrap_or(false),
+        night_start: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.auto_note.as_ref())
+            .and_then(|s| s.night_hours.as_ref())
+            .and_then(|s| s.start)
             .unwrap_or(23),
-        night_end: cfg_path(config, "aichat.autoNote.nightHours.end")
-            .and_then(|v| v.as_integer())
+        night_end: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.auto_note.as_ref())
+            .and_then(|s| s.night_hours.as_ref())
+            .and_then(|s| s.end)
             .unwrap_or(5),
-        probability: cfg_path(config, "aichat.autoNote.probability").and_then(|v| v.as_float()),
-        prompt: cfg_path(config, "aichat.autoNote.prompt")
-            .and_then(|v| v.as_str())
+        probability: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.auto_note.as_ref())
+            .and_then(|s| s.probability),
+        prompt: config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.auto_note.as_ref())
+            .and_then(|s| s.prompt.as_deref())
             .map(|s| s.to_string()),
     };
     let (api_url, api_key) = resolve_llm(config);
