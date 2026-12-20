@@ -444,13 +444,25 @@ async fn render_and_upload_eew_arrival_map(
     let png = arrival::render_eew_arrival_map(data, now_ms())?;
     let render_ms = render_start.elapsed().as_millis();
     let upload_start = std::time::Instant::now();
-    match ctx
-        .runtime
-        .api
-        .upload_drive_file(png, "eew_arrival.png", "image/png")
-        .await
-    {
-        Ok(file) => {
+    // EEW は秒を争うので、アップロードが病理的に遅い場合は画像を諦めて
+    // 本文だけでも速やかに投稿する (レビュー指摘: 30s タイムアウト待ちの遅延)
+    let upload = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ctx.runtime
+            .api
+            .upload_drive_file(png, "eew_arrival.png", "image/png"),
+    )
+    .await;
+    match upload {
+        Err(_) => {
+            tracing::warn!("earthquake: eew arrival image upload timed out");
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "earthquake: eew arrival image upload failed");
+            None
+        }
+        Ok(Ok(file)) => {
             tracing::info!(
                 render_ms = render_ms as u64,
                 upload_ms = upload_start.elapsed().as_millis() as u64,
@@ -458,10 +470,6 @@ async fn render_and_upload_eew_arrival_map(
                 "earthquake: image timing"
             );
             Some(file.id)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "earthquake: eew arrival image upload failed");
-            None
         }
     }
 }
