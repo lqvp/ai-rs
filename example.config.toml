@@ -101,5 +101,6 @@ poll = true
 # earthquakeInfoEnabled = true   # P2P 地震情報の投稿
 # scalepromptEnabled = true      # 震度速報 (震度3+) の投稿 — renderer 拡張
 # imageEnabled = true            # 震源・震度情報マップ/震度速報マップ画像の生成・添付
+# kyoshinEnabled = false          # 強震モニタ観測値オーバーレイ — 個人利用(連合切断)専用。公開botでは絶対に有効化しないこと
 # perfStatsEnabled = true         # 計測値を home+localOnly の独立リプライとして投稿
 # minIntensityThreshold = 3      # 地震情報の投稿しきい値 (震度)

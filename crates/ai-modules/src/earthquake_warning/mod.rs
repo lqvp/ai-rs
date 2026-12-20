@@ -11,6 +11,7 @@
 pub mod arrival;
 pub mod format;
 pub mod jma_xml;
+pub mod kyoshin;
 pub mod render;
 pub mod socket;
 pub mod types;
@@ -440,8 +441,29 @@ async fn render_and_upload_eew_arrival_map(
     if !enabled {
         return None;
     }
+    // 強震モニタのオーバーレイは個人利用専用ゲート。
+    // 連合を切断した個人 bot でのみ有効化すること (NIED 利用条件)
+    let kyoshin_enabled = ctx
+        .runtime
+        .config
+        .earthquake_warning_section()
+        .and_then(|k| k.kyoshin_enabled)
+        .unwrap_or(false);
+    // 初報の速報性が最優先: 取得ループ全体に 3 秒の総デッドラインをかける。
+    // 各試行 2.5 秒 × 6 回だと最悪 15 秒遅延しうる (レビュー指摘)
+    let kyoshin_samples = if kyoshin_enabled {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            kyoshin::fetch_realtime_intensities(6),
+        )
+        .await
+        .unwrap_or(None)
+    } else {
+        None
+    };
+
     let render_start = std::time::Instant::now();
-    let png = arrival::render_eew_arrival_map(data, now_ms())?;
+    let png = arrival::render_eew_arrival_map(data, now_ms(), kyoshin_samples.as_deref())?;
     let render_ms = render_start.elapsed().as_millis();
     let upload_start = std::time::Instant::now();
     // EEW は秒を争うので、アップロードが病理的に遅い場合は画像を諦めて
