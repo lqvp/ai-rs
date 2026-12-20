@@ -38,8 +38,14 @@ jobs:
         run: |
           cp example.config.toml /tmp/smoke-config.toml
           cargo build -p ai
-          timeout 15 env AI_CONFIG=/tmp/smoke-config.toml ./target/debug/ai > /tmp/boot.log 2>&1 || true
+          timeout 15 env AI_CONFIG=/tmp/smoke-config.toml ./target/debug/ai > /tmp/boot.log 2>&1 || code=$?
+          code=${code:-0}
           grep -q "config loaded" /tmp/boot.log
+          if [ "$code" -ne 124 ]; then
+            echo "binary exited early with code $code — boot failure"
+            cat /tmp/boot.log
+            exit 1
+          fi
           echo "boot smoke ok"
 
       - name: build
