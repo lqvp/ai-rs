@@ -299,26 +299,47 @@ impl ShakeDetectionEngine {
             }
 
             // 有効な近傍観測点の重み合計
+            // 長期欠測の観測点は重みに含めない — 一度でも受信すると有効扱いが
+            // 残り続け、近傍が実際より多く見えて単独検知を妨げる (レビュー指摘)
             let available_total_weight: f64 = self.points[i]
                 .near_points
                 .iter()
-                .filter(|n| self.points[n.index].has_valid_history)
+                .filter(|n| self.points[n.index].latest().is_some())
                 .map(|n| n.weight)
                 .sum();
 
             // 離島 (単独検知)
             if available_total_weight < ISOLATED_THRESHOLD {
-                if self.points[i].intensity_diff >= ISOLATED_DETECTION_DIFF
-                    && self.points[i].event.is_none()
-                {
-                    let level = EventLevel::from_intensity(self.points[i].latest().unwrap_or(-3.0));
-                    let evt_idx = self.create_event(now_ms, i, level);
-                    self.events[evt_idx].confirmed = level > EventLevel::Weak;
-                    tracing::debug!(
-                        point = i,
-                        diff = self.points[i].intensity_diff,
-                        "shake: detected (isolated)"
-                    );
+                if self.points[i].intensity_diff >= ISOLATED_DETECTION_DIFF {
+                    if self.points[i].event.is_none() {
+                        let level =
+                            EventLevel::from_intensity(self.points[i].latest().unwrap_or(-3.0));
+                        let evt_idx = self.create_event(now_ms, i, level);
+                        self.events[evt_idx].confirmed = level > EventLevel::Weak;
+                        tracing::debug!(
+                            point = i,
+                            diff = self.points[i].intensity_diff,
+                            "shake: detected (isolated)"
+                        );
+                    } else if let Some(evt_idx) = self.points[i].event {
+                        // 既存イベントも再評価する — 弱く始まった揺れが強まっても
+                        // 通知されない upstream の欠陥を修正 (レビュー指摘)。
+                        // 単独イベントは他点の裏付けが原理的にありえないので
+                        // レベルと確定を直接更新する
+                        let level =
+                            EventLevel::from_intensity(self.points[i].latest().unwrap_or(-3.0));
+                        if self.events[evt_idx].level < level {
+                            self.events[evt_idx].level = level;
+                        }
+                        if level > EventLevel::Weak {
+                            self.events[evt_idx].confirmed = true;
+                        }
+                        self.points[i].evented_at_ms = now_ms;
+                        let expire = now_ms + level.expire_seconds() * 1000;
+                        if self.points[i].evented_expire_at_ms < expire {
+                            self.points[i].evented_expire_at_ms = expire;
+                        }
+                    }
                 }
                 continue;
             }
@@ -334,7 +355,7 @@ impl ShakeDetectionEngine {
             let near: Vec<NearPoint> = self.points[i].near_points.clone();
             for n in &near {
                 let np = &self.points[n.index];
-                if np.is_tmp_disabled || !np.has_valid_history {
+                if np.is_tmp_disabled || np.latest().is_none() {
                     continue;
                 }
                 if np.intensity_diff >= MIN_DETECTION_DIFF {
@@ -507,8 +528,11 @@ impl ShakeDetectionEngine {
 
         // レベルアップは同レベル以上の点が既にある場合のみ (1点ノイズ防止)
         let current_level = self.events[evt_idx].level;
+        // 観測点自身は裏付けに数えない — 再追加のたびに自己裏付けで
+        // レベルアップしてしまい1点のみで確定しうる (レビュー指摘)
         let has_same_level = self.events[evt_idx].points.iter().any(|&pi| {
-            EventLevel::from_intensity(self.points[pi].latest().unwrap_or(-3.0)) >= level
+            pi != point_idx
+                && EventLevel::from_intensity(self.points[pi].latest().unwrap_or(-3.0)) >= level
         });
         if current_level < level && has_same_level {
             self.events[evt_idx].level = level;
@@ -972,6 +996,39 @@ mod tests {
         let png = render_detection_map(&engine, evt_idx, &frame, maxi, &regions).expect("renders");
         assert_eq!(&png[1..4], b"PNG");
         std::fs::write("/tmp/shake_detection_demo.png", &png).unwrap();
+    }
+
+    #[test]
+    fn isolated_strengthening_shake_becomes_confirmed() {
+        // レビュー指摘の回帰テスト: 離島で弱く始まった揺れが強まった場合、
+        // 既存イベントが再評価されて確定しなければならない。
+        // 久米島 (26.35, 126.75) は 60km 圏に近傍がない完全な離島
+        let mut engine = ShakeDetectionEngine::new();
+        let idx = find_point(&engine, 26.35, 126.75, 20.0)[0];
+        // ベースラインがやや負のノイズ環境
+        let quiet = frame_with_shaking(&[]);
+        let mut base = quiet.clone();
+        base[idx] = Some(-1.5);
+        for f in 0..10 {
+            engine.process_frame(&base, f * 1000);
+        }
+        // 弱い揺れ: -1.5 → 0.3 で diff は 1.8 (単独検知閾値超え) だが震度は Weak
+        let mut weak = quiet.clone();
+        weak[idx] = Some(0.3);
+        engine.process_frame(&weak, 10_000);
+        assert!(
+            engine.events.iter().any(|e| !e.confirmed),
+            "weak isolated event should exist unconfirmed: {:?}",
+            engine.events.len()
+        );
+        // 強まる: 0.3 → 3.0 — 再評価で確定するはず
+        let mut strong = quiet.clone();
+        strong[idx] = Some(3.0);
+        engine.process_frame(&strong, 11_000);
+        assert!(
+            engine.events.iter().any(|e| e.confirmed),
+            "strengthened isolated shake should confirm"
+        );
     }
 
     #[test]

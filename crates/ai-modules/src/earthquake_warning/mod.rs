@@ -2579,8 +2579,11 @@ async fn run_shake_detection_loop(ctx: ModuleContext) {
     };
     let mut last_frame_key = String::new();
     tracing::info!("shake-detect: loop started (10秒の履歴ウォームアップ後に検知開始)");
+    // interval を使う — sleep だと取得・投稿の処理時間だけ周期が延びて
+    // フレームが抜け、短い揺れを見逃しうる (レビュー指摘)
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        timer.tick().await;
         let now_jst = chrono::Utc::now() + chrono::Duration::hours(9);
         // 配信遅延 (1-2秒) を考慮して 2 秒前のフレームを狙う
         let t = now_jst - chrono::Duration::seconds(2);
