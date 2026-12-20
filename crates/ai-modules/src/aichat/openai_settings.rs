@@ -28,12 +28,7 @@ pub fn build_chat_completions_url(base_url: &str) -> String {
 
 /// config.llm.openai から設定を解決 (TS parity)
 pub fn resolve_openai_settings(ctx: &ModuleContext) -> OpenaiSettings {
-    let conf = ctx
-        .runtime
-        .config
-        .llm
-        .as_ref()
-        .and_then(|l| l.openai.as_ref());
+    let conf = ctx.runtime.config.llm_openai();
     let base_url = conf
         .and_then(|c| c.base_url.clone())
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());

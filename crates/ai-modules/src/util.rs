@@ -181,7 +181,7 @@ pub fn is_orchestrator_enabled(config: &ai_config::Config) -> bool {
         return false;
     }
     // OpenAI 互換プロバイダの鍵またはベースURLがあるか
-    let Some(openai) = config.llm.as_ref().and_then(|l| l.openai.as_ref()) else {
+    let Some(openai) = config.llm_openai() else {
         return false;
     };
     let non_empty = |v: &Option<String>| v.as_ref().is_some_and(|s| !s.trim().is_empty());
@@ -192,12 +192,7 @@ pub fn is_full_orchestrator_mode(config: &ai_config::Config) -> bool {
     if !is_orchestrator_enabled(config) {
         return false;
     }
-    config
-        .aichat
-        .as_ref()
-        .and_then(|a| a.orchestrator.as_ref())
-        .and_then(|o| o.mode.as_deref())
-        == Some("full")
+    config.aichat_orchestrator().and_then(|o| o.mode.as_deref()) == Some("full")
 }
 
 /// オーケストレーター有効時、canonical コマンドでなければ mention フックを通さない

@@ -86,15 +86,9 @@ pub(super) fn build_guardrail_config(
     config: &ai_config::Config,
 ) -> super::guardrails::provenance_gate::AutonomyGuardrailConfig {
     let c = super::guardrails::provenance_gate::AutonomyGuardrailConfig {
-        dry_run: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
-            .and_then(|s| s.dry_run),
+        dry_run: config.aichat_guardrails().and_then(|s| s.dry_run),
         features: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
+            .aichat_guardrails()
             .and_then(|s| s.features.as_ref())
             .and_then(|v| v.as_table())
             .map(|t| {
@@ -103,33 +97,23 @@ pub(super) fn build_guardrail_config(
                     .collect()
             }),
         max_autonomous_actions_per_hour: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
+            .aichat_guardrails()
             .and_then(|s| s.max_autonomous_actions_per_hour)
             .map(|v| v as usize),
         max_autonomous_actions_per_day: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
+            .aichat_guardrails()
             .and_then(|s| s.max_autonomous_actions_per_day)
             .map(|v| v as usize),
         max_autonomous_per_user_per_day: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
+            .aichat_guardrails()
             .and_then(|s| s.max_autonomous_per_user_per_day)
             .map(|v| v as usize),
         circuit_breaker_trip_count: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
+            .aichat_guardrails()
             .and_then(|s| s.circuit_breaker_trip_count)
             .map(|v| v as usize),
         circuit_breaker_cooldown_minutes: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.guardrails.as_ref())
+            .aichat_guardrails()
             .and_then(|s| s.circuit_breaker_cooldown_minutes),
     };
     c
@@ -198,18 +182,14 @@ impl Module for AichatModule {
         let api_key = ctx
             .runtime
             .config
-            .llm
-            .as_ref()
-            .and_then(|s| s.openai.as_ref())
+            .llm_openai()
             .and_then(|s| s.api_key.as_deref())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let base_url = ctx
             .runtime
             .config
-            .llm
-            .as_ref()
-            .and_then(|s| s.openai.as_ref())
+            .llm_openai()
             .and_then(|s| s.base_url.as_deref())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -248,42 +228,32 @@ impl Module for AichatModule {
         let ignore_threshold = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.affinity.as_ref())
+            .aichat_affinity()
             .and_then(|s| s.ignore_threshold)
             .unwrap_or(-30);
         let decay_idle_days = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.affinity.as_ref())
+            .aichat_affinity()
             .and_then(|s| s.decay_idle_days)
             .unwrap_or(7);
         let decay_interval_days = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.affinity.as_ref())
+            .aichat_affinity()
             .and_then(|s| s.decay_interval_days)
             .unwrap_or(3);
 
         let cache_ttl_hours = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.emojis.as_ref())
+            .aichat_emojis()
             .and_then(|s| s.cache_ttl_hours)
             .unwrap_or(6);
         let nsfw_categories: Vec<String> = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.emojis.as_ref())
+            .aichat_emojis()
             .and_then(|s| s.nsfw_categories.clone())
             .unwrap_or_default();
 
@@ -344,9 +314,7 @@ impl Module for AichatModule {
                 let memory_enabled = ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.memory.as_ref())
+                    .aichat_memory()
                     .and_then(|s| s.enabled)
                     .unwrap_or(true);
                 if memory_enabled {
@@ -373,23 +341,17 @@ impl Module for AichatModule {
                 PathBuf::from(&memory_dir).join("aichat-llm-usage.json"),
                 ctx.runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.llm_guard.as_ref())
+                    .aichat_llm_guard()
                     .and_then(|s| s.max_calls_per_day)
                     .unwrap_or(1000),
                 ctx.runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.llm_guard.as_ref())
+                    .aichat_llm_guard()
                     .and_then(|s| s.max_consecutive_errors)
                     .unwrap_or(5),
                 ctx.runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.llm_guard.as_ref())
+                    .aichat_llm_guard()
                     .and_then(|s| s.error_backoff_minutes)
                     .unwrap_or(30),
                 true,
@@ -549,25 +511,19 @@ impl Module for AichatModule {
             let wander_enabled = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.wander.as_ref())
+                .aichat_wander()
                 .and_then(|s| s.enabled)
                 .unwrap_or_else(|| {
                     ctx.runtime
                         .config
-                        .aichat
-                        .as_ref()
-                        .and_then(|s| s.random_talk.as_ref())
+                        .aichat_random_talk()
                         .and_then(|s| s.enabled)
                         .unwrap_or(false)
                 });
             let auto_note_enabled = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.auto_note.as_ref())
+                .aichat_auto_note()
                 .and_then(|s| s.enabled)
                 .unwrap_or(false);
             if wander_enabled && auto_note_enabled {
@@ -579,9 +535,7 @@ impl Module for AichatModule {
                 let interval_ms = ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.auto_note.as_ref())
+                    .aichat_auto_note()
                     .and_then(|s| s.interval_minutes)
                     .map(|m| (m as u64) * 60_000)
                     .unwrap_or(AUTO_NOTE_INTERVAL_HOURS * 3_600_000);
@@ -882,9 +836,7 @@ impl Module for AichatModule {
         let orchestrator_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.orchestrator.as_ref())
+            .aichat_orchestrator()
             .and_then(|s| s.enabled)
             .unwrap_or(false);
         let respond_all = ctx

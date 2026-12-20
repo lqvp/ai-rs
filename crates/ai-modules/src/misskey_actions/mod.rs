@@ -97,9 +97,7 @@ impl Module for MisskeyActionsModule {
         let enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|a| a.orchestrator.as_ref())
+            .aichat_orchestrator()
             .and_then(|o| o.enabled)
             .unwrap_or(false);
         if !enabled {

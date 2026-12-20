@@ -96,9 +96,7 @@ pub(super) async fn handle_reaction_notification(
     let cfg_enabled = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.reaction_follow_up.as_ref())
+        .aichat_reaction_follow_up()
         .and_then(|s| s.enabled)
         .unwrap_or(true);
     if !cfg_enabled {
@@ -153,9 +151,7 @@ pub(super) async fn handle_reaction_notification(
     let note_max_age_ms = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.reaction_follow_up.as_ref())
+        .aichat_reaction_follow_up()
         .and_then(|s| s.note_max_age_minutes)
         .unwrap_or(15)
         * 60_000;
@@ -166,9 +162,7 @@ pub(super) async fn handle_reaction_notification(
     let min_affinity = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.reaction_follow_up.as_ref())
+        .aichat_reaction_follow_up()
         .and_then(|s| s.min_affinity)
         .unwrap_or(30);
     if !is_master && entry.score < min_affinity {
@@ -177,9 +171,7 @@ pub(super) async fn handle_reaction_notification(
     let cooldown_ms = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.reaction_follow_up.as_ref())
+        .aichat_reaction_follow_up()
         .and_then(|s| s.user_cooldown_minutes)
         .unwrap_or(360)
         * 60_000;
@@ -191,9 +183,7 @@ pub(super) async fn handle_reaction_notification(
     let probability = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.reaction_follow_up.as_ref())
+        .aichat_reaction_follow_up()
         .and_then(|s| s.probability)
         .unwrap_or(0.25);
     {
@@ -220,9 +210,7 @@ pub(super) async fn handle_reaction_notification(
     let delay_seconds = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.reaction_follow_up.as_ref())
+        .aichat_reaction_follow_up()
         .and_then(|s| s.delay_seconds)
         .unwrap_or(10);
     let delay_ms = if delay_seconds <= 0 {

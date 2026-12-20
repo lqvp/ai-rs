@@ -11,16 +11,12 @@ use super::types::AiChat;
 
 fn resolve_llm(config: &ai_config::Config) -> (String, String) {
     let api_url = config
-        .llm
-        .as_ref()
-        .and_then(|s| s.openai.as_ref())
+        .llm_openai()
         .and_then(|s| s.base_url.as_deref())
         .unwrap_or("https://api.openai.com")
         .to_string();
     let api_key = config
-        .llm
-        .as_ref()
-        .and_then(|s| s.openai.as_ref())
+        .llm_openai()
         .and_then(|s| s.api_key.as_deref())
         .unwrap_or("")
         .to_string();
@@ -71,40 +67,26 @@ pub async fn run_auto_note(ctx: &ModuleContext, guard: &Arc<LlmUsageGuard>) {
     let config = &ctx.runtime.config;
     let gate_config = super::auto_note::AutoNoteConfig {
         enabled: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.auto_note.as_ref())
+            .aichat_auto_note()
             .and_then(|s| s.enabled)
             .unwrap_or(false),
         disable_night_posting: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.auto_note.as_ref())
+            .aichat_auto_note()
             .and_then(|s| s.disable_night_posting)
             .unwrap_or(false),
         night_start: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.auto_note.as_ref())
+            .aichat_auto_note()
             .and_then(|s| s.night_hours.as_ref())
             .and_then(|s| s.start)
             .unwrap_or(23),
         night_end: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.auto_note.as_ref())
+            .aichat_auto_note()
             .and_then(|s| s.night_hours.as_ref())
             .and_then(|s| s.end)
             .unwrap_or(5),
-        probability: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.auto_note.as_ref())
-            .and_then(|s| s.probability),
+        probability: config.aichat_auto_note().and_then(|s| s.probability),
         prompt: config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.auto_note.as_ref())
+            .aichat_auto_note()
             .and_then(|s| s.prompt.as_deref())
             .map(|s| s.to_string()),
     };

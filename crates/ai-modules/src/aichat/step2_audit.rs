@@ -138,9 +138,7 @@ impl Step2AuditCoordinator {
         let affinity_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.affinity.as_ref())
+            .aichat_affinity()
             .and_then(|s| s.enabled)
             .unwrap_or(true);
         if affinity_enabled {
@@ -206,9 +204,7 @@ impl Step2AuditCoordinator {
         let audit_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.audit.as_ref())
+            .aichat_audit()
             .and_then(|s| s.enabled)
             .unwrap_or(true);
         if !audit_enabled {
@@ -304,9 +300,7 @@ impl Step2AuditCoordinator {
         let audit_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.audit.as_ref())
+            .aichat_audit()
             .and_then(|s| s.enabled)
             .unwrap_or(true);
         if !audit_enabled {

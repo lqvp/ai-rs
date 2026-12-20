@@ -80,9 +80,7 @@ pub(super) fn spawn_memory_extraction(
     let write_enabled = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.memory.as_ref())
+        .aichat_memory()
         .and_then(|s| s.write_enabled)
         .unwrap_or(true);
     if !write_enabled {
@@ -123,17 +121,13 @@ pub(super) fn spawn_memory_extraction(
     let min_user_turns = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.memory.as_ref())
+        .aichat_memory()
         .and_then(|s| s.extraction_min_user_turns)
         .unwrap_or(2) as usize;
     let interval_turns = ctx
         .runtime
         .config
-        .aichat
-        .as_ref()
-        .and_then(|s| s.memory.as_ref())
+        .aichat_memory()
         .and_then(|s| s.extraction_turn_interval)
         .unwrap_or(4) as usize;
 
@@ -220,17 +214,13 @@ impl AichatModule {
         let coalesce_window_check = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.turn_coalesce.as_ref())
+            .aichat_turn_coalesce()
             .and_then(|s| s.window_ms)
             .unwrap_or(0);
         let coalesce_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.turn_coalesce.as_ref())
+            .aichat_turn_coalesce()
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && coalesce_window_check > 0;
@@ -241,25 +231,19 @@ impl AichatModule {
                 coalesce_window_ms: ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.turn_coalesce.as_ref())
+                    .aichat_turn_coalesce()
                     .and_then(|s| s.window_ms)
                     .unwrap_or(0) as u64,
                 coalesce_max_wait_ms: ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.turn_coalesce.as_ref())
+                    .aichat_turn_coalesce()
                     .and_then(|s| s.max_wait_ms)
                     .unwrap_or(8000) as u64,
                 max_abort_retries: ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.turn_coalesce.as_ref())
+                    .aichat_turn_coalesce()
                     .and_then(|s| s.max_abort_retries)
                     .unwrap_or(3) as u32,
             };
@@ -415,17 +399,13 @@ impl AichatModule {
         let abort_gate_window = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.turn_coalesce.as_ref())
+            .aichat_turn_coalesce()
             .and_then(|s| s.window_ms)
             .unwrap_or(0);
         let abort_gate_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.turn_coalesce.as_ref())
+            .aichat_turn_coalesce()
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && abort_gate_window > 0;
@@ -433,9 +413,7 @@ impl AichatModule {
             let max_abort_retries = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.turn_coalesce.as_ref())
+                .aichat_turn_coalesce()
                 .and_then(|s| s.max_abort_retries)
                 .unwrap_or(3) as u32;
             if self.turn_controller.get_phase(&turn_key).await
@@ -578,18 +556,14 @@ impl AichatModule {
         let llm_cfg = ctx
             .runtime
             .config
-            .llm
-            .as_ref()
-            .and_then(|s| s.openai.as_ref())
+            .llm_openai()
             .and_then(|s| s.base_url.as_deref())
             .unwrap_or("https://api.openai.com")
             .to_string();
         let api_key = ctx
             .runtime
             .config
-            .llm
-            .as_ref()
-            .and_then(|s| s.openai.as_ref())
+            .llm_openai()
             .and_then(|s| s.api_key.as_deref())
             .unwrap_or("")
             .to_string();
@@ -609,25 +583,19 @@ impl AichatModule {
         let web_tools_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.chat.as_ref())
+            .aichat_chat()
             .and_then(|s| s.web_search)
             .unwrap_or(false);
         let auto_downgrade_turns = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.conversation.as_ref())
+            .aichat_conversation()
             .and_then(|s| s.auto_downgrade_visibility_after_turns)
             .unwrap_or(3);
         let enable_horizon_guidance = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.conversation.as_ref())
+            .aichat_conversation()
             .and_then(|s| s.enable_horizon_guidance)
             .unwrap_or(true);
 
@@ -666,32 +634,24 @@ impl AichatModule {
             enabled: ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.presence_reaction.as_ref())
+                .aichat_presence_reaction()
                 .and_then(|s| s.enabled),
             delay_ms: ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.presence_reaction.as_ref())
+                .aichat_presence_reaction()
                 .and_then(|s| s.delay_ms)
                 .map(|v| v as u64),
             thinking_emoji: ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.presence_reaction.as_ref())
+                .aichat_presence_reaction()
                 .and_then(|s| s.thinking_emoji.as_deref())
                 .map(|s| s.to_string()),
             searching_emoji: ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.presence_reaction.as_ref())
+                .aichat_presence_reaction()
                 .and_then(|s| s.searching_emoji.as_deref())
                 .map(|s| s.to_string()),
         };
@@ -725,9 +685,7 @@ impl AichatModule {
                 let ignore_threshold = ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.affinity.as_ref())
+                    .aichat_affinity()
                     .and_then(|s| s.ignore_threshold)
                     .unwrap_or(-30);
                 affinity_text = super::affinity_store::format_affinity_prompt_context(
@@ -744,18 +702,14 @@ impl AichatModule {
                             max_user_entries: ctx
                                 .runtime
                                 .config
-                                .aichat
-                                .as_ref()
-                                .and_then(|s| s.memory.as_ref())
+                                .aichat_memory()
                                 .and_then(|s| s.max_injected_user_entries)
                                 .unwrap_or(4)
                                 as usize,
                             max_observations: ctx
                                 .runtime
                                 .config
-                                .aichat
-                                .as_ref()
-                                .and_then(|s| s.memory.as_ref())
+                                .aichat_memory()
                                 .and_then(|s| s.max_injected_observations)
                                 .unwrap_or(2)
                                 as usize,
@@ -822,9 +776,7 @@ impl AichatModule {
         let misskey_tools_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.tools.as_ref())
+            .aichat_tools()
             .and_then(|s| s.misskey.as_ref())
             .and_then(|s| s.enabled)
             .unwrap_or(true);
@@ -889,9 +841,7 @@ impl AichatModule {
         let memory_tools_enabled = ctx
             .runtime
             .config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.memory.as_ref())
+            .aichat_memory()
             .and_then(|s| s.read_enabled)
             .unwrap_or(true)
             && has_explicit_memory_reference
@@ -967,9 +917,7 @@ impl AichatModule {
                         let configured_max = ctx
                             .runtime
                             .config
-                            .aichat
-                            .as_ref()
-                            .and_then(|s| s.orchestrator.as_ref())
+                            .aichat_orchestrator()
                             .and_then(|s| s.max_actions_per_turn)
                             .unwrap_or(2) as usize;
                         let max_actions = pending.items.len().max(configured_max);
@@ -1068,9 +1016,7 @@ impl AichatModule {
             let orchestrator_enabled = ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.orchestrator.as_ref())
+                .aichat_orchestrator()
                 .and_then(|s| s.enabled)
                 .unwrap_or(false);
             if orchestrator_enabled {
@@ -1093,9 +1039,7 @@ impl AichatModule {
                     let max_actions = ctx
                         .runtime
                         .config
-                        .aichat
-                        .as_ref()
-                        .and_then(|s| s.orchestrator.as_ref())
+                        .aichat_orchestrator()
                         .and_then(|s| s.max_actions_per_turn)
                         .unwrap_or(2) as usize;
                     // 第三者文脈+非検証master では read-only capability のみ公開
@@ -1177,9 +1121,7 @@ impl AichatModule {
             misskey_allow_reaction: ctx
                 .runtime
                 .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.tools.as_ref())
+                .aichat_tools()
                 .and_then(|s| s.misskey.as_ref())
                 .and_then(|s| s.allow_reaction)
                 .unwrap_or(true)
@@ -1194,9 +1136,7 @@ impl AichatModule {
                 > = ctx
                     .runtime
                     .config
-                    .aichat
-                    .as_ref()
-                    .and_then(|s| s.tools.as_ref())
+                    .aichat_tools()
                     .and_then(|s| s.mcp_servers.clone())
                     .and_then(|v| {
                         let j = serde_json::to_value(v).ok()?;
