@@ -160,7 +160,7 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
     let km_per_px_y = {
         // ビューポートの緯度スパンから縮尺を推定
         let lat_span = vp.max_lat - vp.min_lat;
-        (lat_span * KM_PER_DEG_LAT as f64) / map_h as f64
+        (lat_span * KM_PER_DEG_LAT) / map_h as f64
     };
     for (i, radius) in s_rings.iter().enumerate() {
         if *radius < 1.0 {
