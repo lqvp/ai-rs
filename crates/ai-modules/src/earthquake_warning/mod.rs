@@ -1549,6 +1549,7 @@ async fn handle_p2p_scaleprompt(
             })
     };
     let (file_id, perf) = render_and_upload_scaleprompt_map(ctx, state, data).await;
+    let has_image = file_id.is_some();
     let post_start = std::time::Instant::now();
     match post_note_with_file(ctx, &text, reply_to, file_id).await {
         Ok(post_id) => {
@@ -1606,7 +1607,10 @@ async fn handle_p2p_scaleprompt(
             );
             drop(st);
             // 計測リプライ (独立 — チェイン対象にしない)
-            post_perf_stats(ctx, &post_id, "震度速報マップ", &perf, post_ms, total_ms).await;
+            // ユーザー仕様は「画像を載せた投稿に」なので画像がない投稿には付けない
+            if has_image {
+                post_perf_stats(ctx, &post_id, "震度速報マップ", &perf, post_ms, total_ms).await;
+            }
         }
         Err(e) => {
             // detail と同じく画像キャッシュを無効化 (添付起因の失敗に備える)
@@ -1856,6 +1860,7 @@ async fn handle_p2p_quake_earthquake_data(
 
     let text = generate_p2p_quake_earthquake_info_message(&data);
     let (file_id, perf) = render_and_upload_quake_map(ctx, state, &data).await;
+    let has_image = file_id.is_some();
     let post_start = std::time::Instant::now();
     match post_note_with_file(ctx, &text, reply_id, file_id).await {
         Ok(post_id) => {
@@ -1872,16 +1877,18 @@ async fn handle_p2p_quake_earthquake_data(
                 total_ms = total_ms,
                 "earthquake: p2p detail posted"
             );
-            // 計測リプライ (独立 — チェイン対象にしない)
-            post_perf_stats(
-                ctx,
-                &post_id,
-                "震源・震度情報マップ",
-                &perf,
-                post_ms,
-                total_ms,
-            )
-            .await;
+            // 計測リプライ (独立 — チェイン対象にしない)。画像がある場合のみ
+            if has_image {
+                post_perf_stats(
+                    ctx,
+                    &post_id,
+                    "震源・震度情報マップ",
+                    &perf,
+                    post_ms,
+                    total_ms,
+                )
+                .await;
+            }
         }
         Err(e) => {
             let mut st = state.lock().await;
