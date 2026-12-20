@@ -192,7 +192,7 @@ pub fn is_full_orchestrator_mode(config: &ai_config::Config) -> bool {
     if !is_orchestrator_enabled(config) {
         return false;
     }
-    config.aichat_orchestrator().and_then(|o| o.mode.as_deref()) == Some("full")
+    config.aichat_orchestrator().and_then(|o| o.mode) == Some(ai_config::OrchestratorMode::Full)
 }
 
 /// オーケストレーター有効時、canonical コマンドでなければ mention フックを通さない

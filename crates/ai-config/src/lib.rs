@@ -442,7 +442,7 @@ token = "test-token"
         assert!(aichat.extra.contains_key("unknownFutureKey"));
         let orch = aichat.orchestrator.as_ref().expect("orchestrator");
         assert_eq!(orch.enabled, Some(true));
-        assert_eq!(orch.mode.as_deref(), Some("full"));
+        assert_eq!(orch.mode, Some(crate::OrchestratorMode::Full));
         assert_eq!(orch.max_actions_per_turn, Some(3));
         let wander = aichat.wander.as_ref().expect("wander");
         assert_eq!(wander.min_affinity, Some(5));
@@ -543,11 +543,51 @@ pub struct AichatSection {
     pub extra: BTreeMap<String, toml::Value>,
 }
 
+/// オーケストレーターモード (TS capabilities/mode.ts parity)。
+/// assist = 既存モジュール応答を残しつつLLMツールを補助利用、
+/// full = 対象モジュールのmention応答をLLMへ完全集約。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrchestratorMode {
+    Assist,
+    Full,
+}
+
+/// wander の参照タイムライン種別 (TS TIMELINE_KINDS parity)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WanderTimeline {
+    Home,
+    Local,
+    Hybrid,
+    Global,
+}
+
+impl WanderTimeline {
+    /// Misskey API エンドポイント suffix。
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::Home => "notes/timeline",
+            Self::Local => "notes/local-timeline",
+            Self::Hybrid => "notes/hybrid-timeline",
+            Self::Global => "notes/global-timeline",
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Local => "local",
+            Self::Hybrid => "hybrid",
+            Self::Global => "global",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AichatOrchestrator {
     pub enabled: Option<bool>,
-    pub mode: Option<String>,
+    pub mode: Option<OrchestratorMode>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_actions_per_turn: Option<i64>,
     #[serde(flatten)]
@@ -560,7 +600,7 @@ pub struct AichatWander {
     pub enabled: Option<bool>,
     pub enable_posts: Option<bool>,
     pub append_hashtag: Option<bool>,
-    pub timeline: Option<String>,
+    pub timeline: Option<WanderTimeline>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_affinity: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
