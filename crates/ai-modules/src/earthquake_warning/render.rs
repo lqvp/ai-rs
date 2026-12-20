@@ -283,10 +283,12 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
     // 震度別リスト (大きい順)
     canvas.draw_text_ex("主な観測点", side_x, sy + 8.0, 16.0, "#C8CCD8", true);
     sy += 26.0;
-    let mut by_intensity: std::collections::BTreeMap<u8, Vec<&ResolvedPoint>> =
+    // 震度ごとのグルーピングは階級 (enum) 単位で行う — 震度5弱 (45 確定) と
+    // 5弱以上推定 (46 未入電) は rank が同じだが意味が違うため混在させない
+    let mut by_intensity: std::collections::BTreeMap<Intensity, Vec<&ResolvedPoint>> =
         std::collections::BTreeMap::new();
     for p in &points {
-        by_intensity.entry(p.intensity.rank()).or_default().push(p);
+        by_intensity.entry(p.intensity).or_default().push(p);
     }
     let line_h = 24.0f32;
     let max_y = IMAGE_HEIGHT as f32 - footer_h - 8.0;
@@ -298,8 +300,10 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
         _marker: std::marker::PhantomData<&'a ()>,
     }
     const MAX_NAMES_IN_GROUP: usize = 12;
+    let mut sorted_groups: Vec<(&Intensity, &Vec<&ResolvedPoint>)> = by_intensity.iter().collect();
+    sorted_groups.sort_by_key(|(i, _)| std::cmp::Reverse(i.rank()));
     let mut groups: Vec<GroupLines> = Vec::new();
-    for (_rank, group) in by_intensity.iter().rev() {
+    for (_inten, group) in sorted_groups {
         let joined = if group.len() > MAX_NAMES_IN_GROUP {
             let head = group[..MAX_NAMES_IN_GROUP]
                 .iter()
@@ -500,17 +504,15 @@ pub fn render_scaleprompt_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> 
     let max_y = IMAGE_HEIGHT as f32 - footer_h - 8.0;
     let mut sorted_areas = area_intensity.clone();
     sorted_areas.sort_by_key(|(_, i)| std::cmp::Reverse(i.rank()));
-    let mut grouped: std::collections::BTreeMap<u8, Vec<String>> =
+    // 45/46 の分離のため enum 単位でグルーピング (image A と同じ理由)
+    let mut grouped: std::collections::BTreeMap<Intensity, Vec<String>> =
         std::collections::BTreeMap::new();
     for (name, inten) in &sorted_areas {
-        grouped.entry(inten.rank()).or_default().push(name.clone());
+        grouped.entry(*inten).or_default().push(name.clone());
     }
-    for (_rank, names) in grouped.iter().rev() {
-        let inten = sorted_areas
-            .iter()
-            .find(|(n, _)| n == &names[0])
-            .map(|(_, i)| *i)
-            .unwrap_or(Intensity::Unknown);
+    let mut grouped_sorted: Vec<(Intensity, Vec<String>)> = grouped.into_iter().collect();
+    grouped_sorted.sort_by_key(|(i, _)| std::cmp::Reverse(i.rank()));
+    for (inten, names) in &grouped_sorted {
         let joined = names.join(" ");
         let lines = wrap_text(&joined, side_w - 66.0, 14.0);
         let needed = line_h * lines.len() as f32 + 4.0;
