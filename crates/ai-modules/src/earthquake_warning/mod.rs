@@ -12,6 +12,7 @@ pub mod arrival;
 pub mod format;
 pub mod jma_xml;
 pub mod kyoshin;
+pub mod kyoshin_detect;
 pub mod render;
 pub mod socket;
 pub mod types;
@@ -2559,6 +2560,114 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
 
 // ===== メッセージディスパッチ =====
 
+/// 強震モニタ揺れ検知ループ — 1秒ごとに最新フレームを取得し、
+/// 検知エンジンで確定したイベントを home+localOnly で投稿する。
+/// 観測値由来なので公開範囲は厳格に絞る (perf リプライと同じ運用)
+async fn run_shake_detection_loop(ctx: ModuleContext) {
+    use kyoshin_detect::ShakeDetectionEngine;
+
+    let mut engine = ShakeDetectionEngine::new();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(2500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "shake-detect: http client init failed");
+            return;
+        }
+    };
+    let mut last_frame_key = String::new();
+    tracing::info!("shake-detect: loop started (10秒の履歴ウォームアップ後に検知開始)");
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now_jst = chrono::Utc::now() + chrono::Duration::hours(9);
+        // 配信遅延 (1-2秒) を考慮して 2 秒前のフレームを狙う
+        let t = now_jst - chrono::Duration::seconds(2);
+        let frame_key = t.format("%Y%m%d%H%M%S").to_string();
+        if frame_key == last_frame_key {
+            continue;
+        }
+        let Some(frame) = kyoshin::fetch_intensity_map_at(&client, t).await else {
+            continue;
+        };
+        last_frame_key = frame_key;
+        engine.process_frame(&frame, now_ms());
+        let confirmed = engine.take_unnotified_confirmed();
+        for evt_idx in confirmed {
+            post_shake_detection(&ctx, &engine, evt_idx, &frame).await;
+        }
+    }
+}
+
+/// 検知イベントの投稿 — 地域別最大震度 + 状況マップ画像
+async fn post_shake_detection(
+    ctx: &ModuleContext,
+    engine: &kyoshin_detect::ShakeDetectionEngine,
+    evt_idx: usize,
+    frame: &[Option<f64>],
+) {
+    let max_intensity = engine.max_intensity(evt_idx);
+    let regions = engine.region_max_intensities(evt_idx);
+    if regions.is_empty() {
+        return;
+    }
+    let region_lines: Vec<String> = regions
+        .iter()
+        .take(5)
+        .map(|(r, i)| format!("{r} 震度{i:.1}程度"))
+        .collect();
+    let text = format!(
+        "**【揺れを検知】** (強震モニタ観測値より)
+
+{}
+
+※強震モニタの観測値から揺れを検出したもので、緊急地震速報や気象庁の情報ではありません",
+        region_lines.join(
+            "
+"
+        )
+    );
+
+    let png = kyoshin_detect::render_detection_map(engine, evt_idx, frame, max_intensity, &regions);
+    let file_id = if let Some(png) = png {
+        match ctx
+            .runtime
+            .api
+            .upload_drive_file(png, "shake_detection.png", "image/png")
+            .await
+        {
+            Ok(f) => Some(f.id),
+            Err(e) => {
+                tracing::warn!(error = %e, "shake-detect: image upload failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let result = ctx
+        .runtime
+        .api
+        .create_note(ai_misskey::CreateNote {
+            text: Some(text),
+            visibility: Some("home".to_string()),
+            local_only: Some(true),
+            file_ids: file_id.map(|f| vec![f]),
+            ..Default::default()
+        })
+        .await;
+    match result {
+        Ok(_) => tracing::info!(
+            max_intensity,
+            regions = regions.len(),
+            "shake-detect: detection posted"
+        ),
+        Err(e) => tracing::warn!(error = %e, "shake-detect: post failed"),
+    }
+}
+
 /// 1つの websocket チャネルの受信ループ。
 /// メッセージの type に応じてハンドラへ振り分ける
 async fn run_socket_loop(
@@ -2797,6 +2906,21 @@ impl Module for EarthquakeWarningModule {
                     process_jma_xml_feed(&ctx2, &state).await;
                     tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
                 }
+            });
+        }
+
+        // 強震モニタ揺れ検知 (個人利用ゲート) — EEW が出ていなくても
+        // 観測値の上昇パターンから揺れを検出して投稿する
+        if ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.kyoshin_enabled)
+            .unwrap_or(false)
+        {
+            let ctx2 = ctx.clone();
+            ctx.spawn(async move {
+                run_shake_detection_loop(ctx2).await;
             });
         }
 
