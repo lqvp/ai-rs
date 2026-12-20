@@ -91,7 +91,12 @@ fn biz_font_data() -> Option<Vec<(String, Vec<u8>)>> {
     // 一意な一時ファイルに書いてからリネームで原子化する (レビュー指摘)
     if std::fs::create_dir_all("./fonts").is_ok() {
         for (path, bytes) in files.iter().zip(out.iter()) {
-            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            // 同一プロセス内で warmup スレッドと初回描画が同時に書きうるため
+            // プロセスID+カウンタで一意にする
+            static TMP_COUNTER: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let uniq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("tmp{}{}", std::process::id(), uniq));
             if std::fs::write(&tmp, bytes).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             } else {
