@@ -93,7 +93,11 @@ fn fill_ring_alpha(
 
 /// EEW 波到達予測マップを描画して PNG を返す。
 /// 震源座標が未確定 (0,0) なら None。`now_ms` は描画時刻 (到達計算の基準)。
-pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option<Vec<u8>> {
+pub fn render_eew_arrival_map(
+    data: &WolfxEarthquakeData,
+    now_ms: i64,
+    kyoshin: Option<&[super::kyoshin::KyoshinSample]>,
+) -> Option<Vec<u8>> {
     if data.latitude == 0.0 && data.longitude == 0.0 {
         return None;
     }
@@ -237,6 +241,30 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
         }
     }
 
+    // 強震モニタの観測点オーバーレイ (個人利用ゲート時のみ渡される)。
+    // 静穏点は小さく、揺れている点ほど大きく前面に
+    if let Some(samples) = kyoshin {
+        let mut sorted: Vec<&super::kyoshin::KyoshinSample> = samples.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.intensity
+                .partial_cmp(&b.intensity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for s in &sorted {
+            let (x, y) = proj.project(s.lat, s.lon);
+            if x < 0.0 || x > map_w || y < 0.0 || y > map_h {
+                continue;
+            }
+            let color = super::kyoshin::intensity_color(s.intensity);
+            if s.intensity >= 0.5 {
+                map_canvas.fill_circle(x, y, 3.5, "#FFFFFF");
+                map_canvas.fill_circle(x, y, 2.5, &color);
+            } else {
+                map_canvas.fill_circle(x, y, 1.8, &color);
+            }
+        }
+    }
+
     // 震央 × マーク
     let s = 9.0f32;
     map_canvas.stroke_line(ex - s, ey - s, ex + s, ey + s, 5.0, "#FFFFFF");
@@ -315,6 +343,46 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
         sy += 24.0;
     }
     sy += 14.0;
+    // 揺れ検知リスト: 強震モニタで震度0.5以上の観測点がある地域 (最大4件)
+    if let Some(samples) = kyoshin {
+        let mut by_region: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+        for s in samples {
+            if s.intensity >= 0.5 {
+                let e = by_region.entry(s.region.as_str()).or_insert(0.0);
+                if s.intensity > *e {
+                    *e = s.intensity;
+                }
+            }
+        }
+        let mut regions: Vec<(&&str, &f64)> = by_region.iter().collect();
+        regions.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if !regions.is_empty() {
+            canvas.draw_text_ex(
+                "揺れを検知 (強震モニタ)",
+                side_x,
+                sy + 8.0,
+                15.0,
+                "#FFB020",
+                true,
+            );
+            sy += 26.0;
+            let max_y = IMAGE_HEIGHT as f32 - footer_h - 30.0;
+            for (region, inten) in regions.iter().take(4) {
+                if sy > max_y {
+                    break;
+                }
+                canvas.draw_text(
+                    &format!("{region}  震度{:.1}程度", inten),
+                    side_x,
+                    sy + 4.0,
+                    13.0,
+                    "#E8EAF0",
+                );
+                sy += 20.0;
+            }
+            sy += 8.0;
+        }
+    }
     for line in [
         "赤い円の内側は既に強い揺れの",
         "到達した概算範囲です",
@@ -394,7 +462,7 @@ mod tests {
         let data = sample_eew();
         let origin = super::super::format::parse_jst_date_time(&data.origin_time).unwrap();
         let now = origin.timestamp_millis() + 15_000;
-        let png = render_eew_arrival_map(&data, now).expect("renders");
+        let png = render_eew_arrival_map(&data, now, None).expect("renders");
         assert!(png.len() > 10000, "png too small: {}", png.len());
         assert_eq!(&png[1..4], b"PNG");
         std::fs::write("/tmp/eew_arrival_test.png", &png).unwrap();
@@ -406,14 +474,14 @@ mod tests {
         data.latitude = 0.0;
         data.longitude = 0.0;
         let now = 0;
-        assert!(render_eew_arrival_map(&data, now).is_none());
+        assert!(render_eew_arrival_map(&data, now, None).is_none());
     }
 
     #[test]
     fn clamps_future_origin() {
         let data = sample_eew();
         // now が発生時刻より前 (クロックスキュー) でも panic せず描ける
-        let png = render_eew_arrival_map(&data, 0).expect("renders");
+        let png = render_eew_arrival_map(&data, 0, None).expect("renders");
         assert_eq!(&png[1..4], b"PNG");
     }
 }
@@ -446,7 +514,7 @@ mod warn_area_tests {
         data.serial = 3.0;
         let origin = super::super::format::parse_jst_date_time(&data.origin_time).unwrap();
         let now = origin.timestamp_millis() + 15_000;
-        let png = render_eew_arrival_map(&data, now).expect("renders");
+        let png = render_eew_arrival_map(&data, now, None).expect("renders");
         assert_eq!(&png[1..4], b"PNG");
         std::fs::write("/tmp/eew_arrival_warn.png", &png).unwrap();
         // 警報区域名が区域マスタに存在すること (名前空間の互換確認)

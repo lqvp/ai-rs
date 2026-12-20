@@ -911,6 +911,11 @@ pub struct EarthquakeWarningSection {
     /// 計測値を home+localOnly の独立リプライとして投稿する (default true)
     #[serde(rename = "perfStatsEnabled", default)]
     pub perf_stats_enabled: Option<bool>,
+    /// 強震モニタのリアルタイム震度を EEW 波到達予測マップに重ねる。
+    /// ⚠️ 個人利用専用: NIED の利用条件で観測値の公開転載は禁じられている。
+    /// 連合を切断した個人 bot でのみ有効化すること (default false)
+    #[serde(default)]
+    pub kyoshin_enabled: Option<bool>,
     /// 震度速報 (ScalePrompt) の投稿 (既定 true — renderer 拡張)
     pub scaleprompt_enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
