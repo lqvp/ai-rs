@@ -2,6 +2,7 @@
 
 pub mod aichat;
 pub mod birthday;
+pub mod capabilities;
 pub mod chart;
 pub mod check_custom_emojis;
 pub mod core;
@@ -17,6 +18,7 @@ pub mod kazutori;
 pub mod keyword;
 pub mod kiatsu;
 pub mod maze;
+pub mod misskey_action_capabilities;
 pub mod misskey_actions;
 pub mod noting;
 pub mod ping;

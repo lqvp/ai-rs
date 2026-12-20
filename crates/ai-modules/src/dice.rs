@@ -1,13 +1,9 @@
 //! dice モジュール。TS 版 `src/modules/dice/index.ts` の移植。
 //! nDm 形式のダイスロール。mention フック + capability 登録。
 
-use ai_core::capability::{
-    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk,
-};
 use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use rand::Rng;
-use serde_json::json;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,67 +92,6 @@ pub fn roll_dice(spec: DiceSpec) -> Vec<u32> {
         .collect()
 }
 
-pub struct DiceRollCapability;
-
-#[async_trait]
-impl Capability for DiceRollCapability {
-    fn name(&self) -> &'static str {
-        "dice_roll"
-    }
-
-    fn risk(&self) -> CapabilityRisk {
-        CapabilityRisk::Read
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "times": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 10,
-                    "description": "振るダイスの個数",
-                },
-                "sides": {
-                    "type": "integer",
-                    "minimum": 2,
-                    "maximum": 1000,
-                    "description": "ダイスの面数",
-                },
-            },
-            "required": ["times", "sides"],
-        })
-    }
-
-    async fn execute(
-        &self,
-        _ctx: &CapabilityExecutionContext,
-        args: serde_json::Value,
-    ) -> anyhow::Result<CapabilityResult> {
-        let times = args.get("times").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let sides = args.get("sides").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let spec = DiceSpec { times, sides };
-        let results = roll_dice(spec);
-        let total: u32 = results.iter().sum();
-        let joined = results
-            .iter()
-            .map(|r| r.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut result = CapabilityResult::ok(format!(
-            "{times}d{sides}の出目は {joined} です。合計は{total}です。"
-        ));
-        result.data = Some(json!({
-            "times": times,
-            "sides": sides,
-            "results": results,
-            "total": total,
-        }));
-        Ok(result)
-    }
-}
-
 pub struct DiceModule;
 
 impl DiceModule {
@@ -171,11 +106,7 @@ impl Module for DiceModule {
         "dice"
     }
 
-    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        ctx.runtime
-            .capabilities
-            .register(Arc::new(DiceRollCapability))
-            .await;
+    async fn install(&self, _ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
         Ok(InstallOutcome::Active)
     }
 

@@ -62,6 +62,33 @@ struct KiatsuData {
     posts_today: Option<i64>,
     #[serde(rename = "postsTodayKey", default)]
     posts_today_key: Option<String>,
+    /// 表示用地点名 (座標を漏らさない — wander/会話ツール向け)
+    #[serde(rename = "locationName", default)]
+    location_name: Option<String>,
+    /// wander 等の跨モジュール参照用サマリー (TS getCurrentPressureSummary parity)
+    #[serde(rename = "latestDelta3h", default)]
+    latest_delta3h: Option<f64>,
+    #[serde(rename = "observedAtLocal", default)]
+    observed_at_local: Option<String>,
+    #[serde(rename = "observedAtMs", default)]
+    observed_at_ms: Option<i64>,
+}
+
+/// 跨モジュール参照用の気圧サマリー (aichat wander から読む)
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct KiatsuPressureSummary {
+    #[serde(rename = "locationName", default)]
+    pub location_name: Option<String>,
+    #[serde(rename = "latestDelta3h", default)]
+    pub latest_delta3h: Option<f64>,
+    #[serde(rename = "observedAtLocal", default)]
+    pub observed_at_local: Option<String>,
+    #[serde(rename = "observedAtMs", default)]
+    pub observed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub alerting: Option<bool>,
+    #[serde(default)]
+    pub spot: Option<String>,
 }
 
 struct ForecastSnapshot {
@@ -83,6 +110,7 @@ struct KiatsuState {
     last_failed_fetch_at_ms: Option<i64>,
     latest_delta3h: Option<f64>,
     latest_observed_at_ms: Option<i64>,
+    latest_observed_at_local: Option<String>,
     alert_state: AlertState,
     last_alert_evaluated_at_ms: Option<i64>,
     pending_alert: bool,
@@ -108,6 +136,7 @@ impl Default for KiatsuState {
             last_failed_fetch_at_ms: None,
             latest_delta3h: None,
             latest_observed_at_ms: None,
+            latest_observed_at_local: None,
             alert_state: AlertState { alerting: false },
             last_alert_evaluated_at_ms: None,
             pending_alert: false,
@@ -305,6 +334,7 @@ async fn evaluate_internal(
 
     st.latest_delta3h = delta3h;
     st.latest_observed_at_ms = parse_local_hour_ms(&observed_at);
+    st.latest_observed_at_local = Some(observed_at.clone());
     if delta3h.is_some() {
         st.consecutive_missing_data = 0;
         st.last_alert_evaluated_at_ms = Some(attempt_at_ms);
@@ -528,12 +558,16 @@ async fn record_post(ctx: &ModuleContext, st: &mut KiatsuState) {
 async fn persist_state(ctx: &ModuleContext, st: &KiatsuState) {
     let data = KiatsuData {
         spot: Some(spot_key(ctx)),
+        location_name: display_location_name(ctx),
         threshold_hpa: Some(alert_options(ctx).threshold_hpa),
         saved_at_ms: st.last_alert_evaluated_at_ms,
         alerting: Some(st.alert_state.alerting),
         pending: Some(st.pending_alert),
         posts_today: Some(st.posts_today),
         posts_today_key: st.posts_today_key.clone(),
+        latest_delta3h: st.latest_delta3h,
+        observed_at_local: st.latest_observed_at_local.clone(),
+        observed_at_ms: st.latest_observed_at_ms,
     };
     if let Err(e) = ctx.runtime.store.set_module_data("kiatsu", &data).await {
         tracing::warn!(error = %e, "kiatsu: failed to persist state");

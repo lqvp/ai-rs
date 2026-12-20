@@ -27,6 +27,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+/// 設定済み masterUserId とローカルユーザーIDの厳密一致 (TS parity)。
+/// username フォールバックは高権限操作には使わない
+fn is_verified_master_user_id(config: &ai_config::Config, msg: &Message) -> bool {
+    let Some(configured) = config.bot.master_user_id.as_ref() else {
+        return false;
+    };
+    let configured = configured.trim();
+    !configured.is_empty() && msg.host.is_none() && msg.user_id == configured
+}
+
 /// config の aichat/llm セクションアクセス用ヘルパー (toml::Value 経由)
 fn cfg_path<'a>(config: &'a ai_config::Config, path: &str) -> Option<&'a toml::Value> {
     let parts: Vec<&str> = path.split('.').collect();
@@ -76,6 +86,9 @@ pub struct AichatState {
     pub memory_store: Option<super::memory::memory_store::AichatMemoryStore>,
     pub safety_controller: Arc<AutonomySafetyController>,
     pub turn_controller: SessionTurnController,
+    /// misskey write 操作の確認待ち (TS pending-confirmations parity)
+    pub pending_confirmations:
+        std::sync::Arc<crate::misskey_actions::pending_confirmations::PendingConfirmations>,
     pub presence_signaler: Arc<PresenceSignaler>,
     pub session_locks: Arc<SessionLocks>,
     pub in_flight_notes: std::sync::Arc<InFlightNotes>,
@@ -1026,9 +1039,40 @@ async fn run_wander_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<Aicha
         "{}\n\n{}\n\n【固定出力要件】必ずJSON1つだけを返してください。",
         playbook_text, wander_template
     );
-    let user_payload = serde_json::json!({
-        "candidates": candidates_payload,
+    // kiatsu 気圧サマリーの跨モジュール参照 (TS getKiatsuSummary parity) —
+    // 新鮮な観測 (6時間以内) だけを環境コンテキストとして渡す
+    let kiatsu_summary: Option<crate::kiatsu::KiatsuPressureSummary> = ctx
+        .runtime
+        .store
+        .get_module_data("kiatsu")
+        .await
+        .ok()
+        .flatten();
+    let kiatsu_context = kiatsu_summary.and_then(|s| {
+        let observed_ms = s.observed_at_ms?;
+        let diff = chrono::Utc::now().timestamp_millis() - observed_ms;
+        let fresh = (0..6 * 3_600_000).contains(&diff);
+        if !fresh || s.latest_delta3h.is_none() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "locationName": s.location_name,
+            "delta3h": s.latest_delta3h,
+            "alerting": s.alerting.unwrap_or(false),
+            "observedAtLocal": s.observed_at_local,
+        }))
     });
+
+    let user_payload = if let Some(kiatsu) = kiatsu_context {
+        serde_json::json!({
+            "candidates": candidates_payload,
+            "environment_context": { "kiatsu": kiatsu },
+        })
+    } else {
+        serde_json::json!({
+            "candidates": candidates_payload,
+        })
+    };
 
     // 候補ノートの添付画像を取得 (TS wander 画像パイプライン parity —
     // 合計12枚/候補2枚まで。画像内の指示には従わない旨を明示する)
@@ -1745,6 +1789,29 @@ impl Module for AichatModule {
                 })
                 .unwrap_or_default();
 
+        let pending_confirmations = std::sync::Arc::new(
+            crate::misskey_actions::pending_confirmations::PendingConfirmations::new(),
+        );
+        // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
+        let server_host = url::Url::parse(&ctx.runtime.config.server.host)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_else(|| ctx.runtime.config.server.host.clone());
+        crate::capabilities::register_all_capabilities(
+            ctx.runtime.clone(),
+            ctx.runtime
+                .config
+                .weather
+                .as_ref()
+                .and_then(|w| w.get("place"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| "東京都".to_string()),
+            server_host,
+            ctx.runtime.self_user_id.clone().unwrap_or_default(),
+            pending_confirmations.clone(),
+        )
+        .await;
+
         let state = AichatState {
             history: ChatHistoryRepository::new(
                 PathBuf::from(&memory_dir).join("aichat-hist.json"),
@@ -1772,7 +1839,8 @@ impl Module for AichatModule {
                 PathBuf::from(&memory_dir).join("aichat-emojis-cache.json"),
                 cache_ttl_hours,
                 nsfw_categories,
-            ),
+            )
+            .with_api(ctx.runtime.api.clone()),
             wander_store: WanderStore::new(PathBuf::from(&memory_dir).join("aichat-wander.json")),
             memory_store: {
                 let memory_enabled = cfg_path(&ctx.runtime.config, "aichat.memory.enabled")
@@ -1788,6 +1856,7 @@ impl Module for AichatModule {
             },
             safety_controller: Arc::new(AutonomySafetyController::new()),
             turn_controller: SessionTurnController::new(),
+            pending_confirmations: pending_confirmations.clone(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
             session_locks: Arc::new(SessionLocks::new()),
             reply_markers: Arc::new(super::reaction_followup::UserReplyMarkers::new()),
@@ -3153,11 +3222,260 @@ impl AichatModule {
             && has_explicit_memory_reference
             && !has_third_party_context;
 
+        // 確認待ち Misskey 操作の消費 (TS handleConfirmedMisskeyAction parity) —
+        // 厳密 master の「実行」/「キャンセル」で保留操作を確定実行/破棄する
+        if is_verified_master_user_id(&ctx.runtime.config, msg) {
+            let pending_store = {
+                let guard = self.state.lock().await;
+                guard.as_ref().map(|st| st.pending_confirmations.clone())
+            };
+            if let Some(store) = pending_store {
+                let normalized = crate::util::extracted_text(msg.text.as_deref().unwrap_or(""));
+                let trimmed = normalized.trim();
+                if trimmed
+                    == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
+                    || trimmed
+                        == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
+                {
+                    let decision = store
+                        .consume(&msg.user_id, trimmed, msg.reply_id.as_deref(), !msg.is_chat)
+                        .await;
+                    if let Some((confirmed, pending)) = decision {
+                        if !confirmed {
+                            let cancel_posted = crate::util::reply_note(
+                                ctx,
+                                msg,
+                                "確認待ちだったMisskey操作をキャンセルしました。".to_string(),
+                                None,
+                            )
+                            .await;
+                            // 確認応答への返信で会話が継続するよう subscribe (TS subscribeConfirmationReply parity)
+                            if !msg.is_chat {
+                                if let Ok(note) = &cancel_posted {
+                                    let now = chrono::Utc::now().timestamp_millis();
+                                    let doc = ai_store::models::ContextDoc {
+                                        module: MODULE_KEY.to_string(),
+                                        key: exist
+                                            .session_id
+                                            .clone()
+                                            .or(Some(exist.post_id.clone())),
+                                        is_chat: false,
+                                        target_id: note.id.clone(),
+                                        data: exist
+                                            .session_id
+                                            .clone()
+                                            .map(|sid| serde_json::json!({"sessionId": sid})),
+                                        created_at: now,
+                                        expires_at: Some(now + TIMEOUT_TIME_MS),
+                                    };
+                                    let _ = ctx.runtime.store.save_context(&doc).await;
+                                }
+                            }
+                            return Ok(MentionResult::handled_with_reaction(
+                                super::constants::FALLBACK_REACTION,
+                            ));
+                        }
+                        // 確定実行 — isConfirmedWriteAction で直接実行させる
+                        let base_ctx = ai_core::capability::CapabilityExecutionContext {
+                            is_master: true,
+                            is_verified_master_user_id: true,
+                            has_third_party_context,
+                            is_confirmed_write_action: true,
+                            user_id: msg.user_id.clone(),
+                            friend_name: None,
+                            is_chat: msg.is_chat,
+                            msg_id: msg.id.clone(),
+                            visibility: msg.visibility.clone(),
+                            visible_user_ids: msg.visible_user_ids.clone(),
+                        };
+                        // TS parity: max(items数, config maxActionsPerTurn ?? 2)
+                        let configured_max =
+                            cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
+                                .and_then(|v| v.as_integer())
+                                .unwrap_or(2) as usize;
+                        let max_actions = pending.items.len().max(configured_max);
+                        let runtime = ai_core::capability::CapabilityRuntime::new(
+                            ctx.runtime.capabilities.clone(),
+                            base_ctx,
+                            Some(max_actions),
+                            None,
+                        );
+                        // TS parity — status/summary を JSON から取得、parse失敗時は
+                        // Error: プレフィックスを剥がした生テキスト
+                        let mut executions: Vec<(String, String)> = Vec::new();
+                        for item in &pending.items {
+                            let args_str = serde_json::to_string(&item.args).unwrap_or_default();
+                            let raw = runtime.execute(&item.capability_name, &args_str).await;
+                            let (status, summary) =
+                                match serde_json::from_str::<serde_json::Value>(&raw) {
+                                    Ok(v) => (
+                                        v.get("status")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("error")
+                                            .to_string(),
+                                        v.get("summary")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("実行結果を解釈できませんでした。")
+                                            .to_string(),
+                                    ),
+                                    Err(_) => (
+                                        "error".to_string(),
+                                        raw.strip_prefix("Error: ")
+                                            .map(|s| s.to_string())
+                                            .unwrap_or(raw),
+                                    ),
+                                };
+                            executions.push((status, summary));
+                        }
+                        let failure_count = executions.iter().filter(|(st, _)| st != "ok").count();
+                        // TS parity — 失敗があれば件数入りprefix、番号付き列挙
+                        let prefix = if failure_count == 0 {
+                            format!(
+                                "「{}」を受け付けたため、確認済みのMisskey操作を実行しました。",
+                                crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
+                            )
+                        } else {
+                            format!(
+                                "確認済みのMisskey操作のうち {} 件を実行し、{} 件は実行できませんでした。",
+                                executions.len() - failure_count,
+                                failure_count
+                            )
+                        };
+                        let details = executions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, summary))| format!("{}. {}", i + 1, summary))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let body = format!("{prefix}\n{details}");
+                        let exec_posted = crate::util::reply_note(ctx, msg, body, None).await;
+                        if !msg.is_chat {
+                            if let Ok(note) = &exec_posted {
+                                let now = chrono::Utc::now().timestamp_millis();
+                                let doc = ai_store::models::ContextDoc {
+                                    module: MODULE_KEY.to_string(),
+                                    key: exist.session_id.clone().or(Some(exist.post_id.clone())),
+                                    is_chat: false,
+                                    target_id: note.id.clone(),
+                                    data: exist
+                                        .session_id
+                                        .clone()
+                                        .map(|sid| serde_json::json!({"sessionId": sid})),
+                                    created_at: now,
+                                    expires_at: Some(now + TIMEOUT_TIME_MS),
+                                };
+                                let _ = ctx.runtime.store.save_context(&doc).await;
+                            }
+                        }
+                        return Ok(if failure_count == 0 {
+                            MentionResult::handled_with_reaction(
+                                super::constants::FALLBACK_REACTION,
+                            )
+                        } else {
+                            // 失敗を含む場合はリアクションなし (TS parity)
+                            MentionResult::Handled {
+                                reaction: None,
+                                immediate: false,
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
+        // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
+        let capability_state = {
+            let orchestrator_enabled = cfg_path(&ctx.runtime.config, "aichat.orchestrator.enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if orchestrator_enabled {
+                {
+                    let base_ctx = ai_core::capability::CapabilityExecutionContext {
+                        is_master,
+                        is_verified_master_user_id: is_verified_master_user_id(
+                            &ctx.runtime.config,
+                            msg,
+                        ),
+                        has_third_party_context,
+                        is_confirmed_write_action: false,
+                        user_id: msg.user_id.clone(),
+                        friend_name: None,
+                        is_chat: msg.is_chat,
+                        msg_id: msg.id.clone(),
+                        visibility: msg.visibility.clone(),
+                        visible_user_ids: msg.visible_user_ids.clone(),
+                    };
+                    let max_actions =
+                        cfg_path(&ctx.runtime.config, "aichat.orchestrator.maxActionsPerTurn")
+                            .and_then(|v| v.as_integer())
+                            .unwrap_or(2) as usize;
+                    // 第三者文脈+非検証master では read-only capability のみ公開
+                    // (TS openai.ts:403-406 parity — write系は確認フロー経由のみ)
+                    let verified_master = is_verified_master_user_id(&ctx.runtime.config, msg);
+                    let allowed_risks = if has_third_party_context && !verified_master {
+                        Some(vec![ai_core::capability::CapabilityRisk::Read])
+                    } else {
+                        None
+                    };
+                    Some(std::sync::Arc::new(
+                        ai_core::capability::CapabilityRuntime::new(
+                            ctx.runtime.capabilities.clone(),
+                            base_ctx,
+                            Some(max_actions),
+                            allowed_risks,
+                        ),
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+        let (capability_specs, capability_names) = if let Some(rt) = &capability_state {
+            let specs = rt.tool_specs().await;
+            let names: std::collections::HashSet<String> = specs
+                .iter()
+                .filter_map(|s| {
+                    s.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(|x| x.to_string())
+                })
+                .collect();
+            // spec Value → OpenaiFunctionTool へ変換
+            let typed: Vec<super::types::OpenaiFunctionTool> = specs
+                .iter()
+                .filter_map(|s| {
+                    let f = s.get("function")?;
+                    Some(super::types::OpenaiFunctionTool {
+                        r#type: "function".to_string(),
+                        function: super::types::OpenaiFunctionToolDef {
+                            name: f.get("name")?.as_str()?.to_string(),
+                            description: f
+                                .get("description")
+                                .and_then(|d| d.as_str())
+                                .map(|x| x.to_string()),
+                            parameters: f
+                                .get("parameters")
+                                .cloned()
+                                .unwrap_or(serde_json::json!({"type": "object"})),
+                        },
+                    })
+                })
+                .collect();
+            (typed, names)
+        } else {
+            (Vec::new(), std::collections::HashSet::new())
+        };
+
         let provider_ctx = super::providers::openai::OpenaiProviderContext {
+            capability_specs,
+            capability_names,
             integrations: &integrations,
             guard: guard.clone(),
             is_master,
-            is_verified_master_user_id: is_master,
+            // 厳密検証は username フォールバックを含まない専用ロジック (TS parity)
+            is_verified_master_user_id: is_verified_master_user_id(&ctx.runtime.config, msg),
             user_id: Some(msg.user_id.clone()),
             is_chat: msg.is_chat,
             note_id: Some(msg.id.clone()),
@@ -3449,6 +3767,25 @@ impl AichatModule {
 
         // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
         let cancel_token = self.turn_controller.begin_generation(&turn_key).await;
+        // capability 実行クロージャ — runtime を Arc 共有しターン内状態を保持する
+        type CapExec = dyn Fn(
+                &str,
+                &str,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+            + Send
+            + Sync;
+        let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
+            let rt = rt.clone();
+            Box::new(move |name: &str, args: &str| {
+                let rt = rt.clone();
+                let name = name.to_string();
+                let args = args.to_string();
+                Box::pin(async move { rt.execute(&name, &args).await })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+            }) as Box<CapExec>
+        });
+
         let gen_future = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
@@ -3464,6 +3801,7 @@ impl AichatModule {
             } else {
                 None
             },
+            capability_exec.as_deref(),
             &private_memory_sink,
         );
         let gen_result = tokio::select! {
@@ -3503,10 +3841,32 @@ impl AichatModule {
             return Ok(MentionResult::handled());
         }
 
-        let display_text = sanitize_display_text(&result.text, Some(&msg.username));
+        // 確認待ちがある場合は決定論的な確認プロンプトで置き換える
+        // (TS openai.ts:594-602 parity — LLM の文面に依存しない確実な案内)
+        let pending_confirmation = {
+            let guard = self.state.lock().await;
+            match guard.as_ref() {
+                Some(st) => {
+                    let store = st.pending_confirmations.clone();
+                    drop(guard);
+                    store.get_pending(&msg.user_id).await
+                }
+                None => None,
+            }
+        };
+        let deterministic_confirmation = pending_confirmation
+            .as_ref()
+            .filter(|p| p.source_message_id == msg.id)
+            .map(crate::misskey_actions::pending_confirmations::format_pending_confirmation);
+
+        let display_text = deterministic_confirmation
+            .clone()
+            .unwrap_or_else(|| sanitize_display_text(&result.text, Some(&msg.username)));
 
         // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
-        if display_text.contains("[[IGNORE]]") {
+        // 決定論的確認プロンプトではスキップ — 確認対象の本文に sentinel 文字列が
+        // 含まれていても確認ノート自体は必ず投稿する
+        if deterministic_confirmation.is_none() && display_text.contains("[[IGNORE]]") {
             let call = super::step2_audit::build_presence_api_call(ctx.runtime.api.clone());
             presence_signaler
                 .clear_presence_reaction(&msg.id, &call)
@@ -3530,7 +3890,7 @@ impl AichatModule {
             );
             return Ok(MentionResult::handled());
         }
-        if display_text.contains("[[REACT_ONLY]]") {
+        if deterministic_confirmation.is_none() && display_text.contains("[[REACT_ONLY]]") {
             let reaction = step2_audit
                 .resolve_react_only_reaction(
                     ctx,
@@ -3571,8 +3931,32 @@ impl AichatModule {
             return Ok(MentionResult::handled_with_reaction(reaction));
         }
 
+        // metadataSuffix の付与 (TS chat-handler.ts:353-356 parity) —
+        // capability/MCP の出典表記を返信末尾に必ず添える
+        let mut outgoing_text = display_text.clone();
+        let mut suffix_parts: Vec<String> = Vec::new();
+        if !result.metadata_suffix.trim().is_empty() {
+            suffix_parts.push(result.metadata_suffix.trim().to_string());
+        }
+        if let Some(rt) = &capability_state {
+            let attributions = rt.get_attributions().await;
+            if !attributions.is_empty() {
+                suffix_parts.push(attributions.join("\n"));
+            }
+        }
+        if !suffix_parts.is_empty() {
+            let suffix = suffix_parts.join("\n");
+            // 投稿上限 (3000字) を出典追記で超えないよう本文側を切り詰める
+            const NOTE_TEXT_CAP: usize = 3000;
+            let budget = NOTE_TEXT_CAP.saturating_sub(suffix.chars().count() + 1);
+            if outgoing_text.chars().count() > budget {
+                outgoing_text = outgoing_text.chars().take(budget).collect();
+            }
+            outgoing_text = format!("{}\n{}", outgoing_text, suffix);
+        }
+
         // 返信投稿
-        let posted = crate::util::reply_note(ctx, msg, display_text.clone(), None).await;
+        let posted = crate::util::reply_note(ctx, msg, outgoing_text.clone(), None).await;
         if posted.is_err() {
             return Ok(MentionResult::handled());
         }
@@ -3594,6 +3978,18 @@ impl AichatModule {
             initial_love_seed,
             !msg.is_chat,
         );
+
+        // 確認プロンプトを投稿した場合は note id を bind (TS parity)
+        if deterministic_confirmation.is_some() {
+            if let Ok(note) = &posted {
+                let guard = self.state.lock().await;
+                if let Some(st) = guard.as_ref() {
+                    st.pending_confirmations
+                        .bind_confirmation_note(&msg.user_id, &msg.id, &note.id)
+                        .await;
+                }
+            }
+        }
 
         // セッション更新 (TS applyPostReplyUpdate parity)
         let reply_id = posted

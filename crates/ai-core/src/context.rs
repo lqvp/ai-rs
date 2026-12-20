@@ -17,7 +17,7 @@ pub struct Runtime {
     pub store: Store,
     pub api: ApiClient,
     pub stream: Arc<StreamingClient>,
-    pub capabilities: CapabilityRegistry,
+    pub capabilities: Arc<CapabilityRegistry>,
     pub serifs: crate::serifs::Serifs,
     /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
     /// me() のリトライ成功が起動前提なので常に存在する。
@@ -38,7 +38,7 @@ impl Runtime {
         module: &str,
         delay: std::time::Duration,
         data: Option<serde_json::Value>,
-    ) {
+    ) -> bool {
         let fire_at = chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
         let id = format!("{}-{}", module, random_hex32());
         let doc = ai_store::models::TimerDoc {
@@ -49,7 +49,9 @@ impl Runtime {
         };
         if let Err(e) = self.store.insert_timer(&doc).await {
             tracing::warn!(error = %e, "failed to persist timer");
+            return false;
         }
+        true
     }
 
     pub fn new(
@@ -65,7 +67,7 @@ impl Runtime {
             store,
             api,
             stream,
-            capabilities: CapabilityRegistry::new(),
+            capabilities: Arc::new(CapabilityRegistry::new()),
             serifs,
             module_states: std::sync::Mutex::new(Vec::new()),
             self_user_id: None,

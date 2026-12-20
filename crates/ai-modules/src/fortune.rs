@@ -1,13 +1,9 @@
 //! fortune モジュール。TS 版 `src/modules/fortune/index.ts` の移植。
 //! 日付+ユーザーIDでシードした決定論的なおみくじ。
 
-use ai_core::capability::{
-    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk,
-};
 use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use rand::Rng;
-use serde_json::json;
 use std::sync::Arc;
 
 use crate::util::{today_key, SeededRng};
@@ -90,44 +86,6 @@ pub fn draw_fortune(user_id: &str, friend_name: Option<&str>) -> FortuneResult {
     }
 }
 
-pub struct FortuneDrawCapability;
-
-#[async_trait]
-impl Capability for FortuneDrawCapability {
-    fn name(&self) -> &'static str {
-        "fortune_draw"
-    }
-
-    fn risk(&self) -> CapabilityRisk {
-        CapabilityRisk::Read
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {},
-            "required": [],
-        })
-    }
-
-    async fn execute(
-        &self,
-        ctx: &CapabilityExecutionContext,
-        _args: serde_json::Value,
-    ) -> anyhow::Result<CapabilityResult> {
-        let result = draw_fortune(&ctx.user_id, ctx.friend_name.as_deref());
-        let mut res = CapabilityResult::ok(format!(
-            "今日の運勢は{}、ラッキーアイテムは{}です。",
-            result.omikuji, result.lucky_item
-        ));
-        res.data = Some(json!({
-            "omikuji": result.omikuji,
-            "luckyItem": result.lucky_item,
-        }));
-        Ok(res)
-    }
-}
-
 pub struct FortuneModule;
 
 impl FortuneModule {
@@ -142,11 +100,7 @@ impl Module for FortuneModule {
         "fortune"
     }
 
-    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        ctx.runtime
-            .capabilities
-            .register(Arc::new(FortuneDrawCapability))
-            .await;
+    async fn install(&self, _ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
         Ok(InstallOutcome::Active)
     }
 

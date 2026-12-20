@@ -1,6 +1,6 @@
 # ai-rs Configuration File
 # 不明なトップレベルセクションやキーは起動時にエラーになります。
-# 未移植モジュールのセクション (aichat 等) は中身を検証せず通します (段階的厳格化)。
+# aichat/llm セクションは中身を検証せず通します (キーは下記例を参照)。
 
 # 接続先のMisskeyサーバー
 [server]
@@ -48,3 +48,50 @@ poll = true
 # enabled = true
 # repository = "lqvp/ai-rs"
 # intervalMinutes = 60
+
+# ---- aichat / llm (藍チャット) ----
+# キーはすべて省略可。省略時は TS 版と同じデフォルト。
+
+[llm.openai]
+# apiKey = "sk-..."
+# baseUrl = "https://api.openai.com/v1"  # OpenAI互換エンドポイント
+# model = "gpt-4o-mini"
+
+[aichat]
+# enabled = true
+# followingOnly = false        # フォロー済みユーザーとのみ会話
+# playbookPath = "playbook.md" # 人格プロンプト
+
+[aichat.orchestrator]
+# enabled = false              # capability オーケストレーター (dice/weather/timer/misskey操作等をLLMツール化)
+# mode = "assist"              # "full" にすると対象モジュールのmention応答を完全にLLMへ集約
+# maxActionsPerTurn = 2
+
+[aichat.wander]
+# enabled = false              # タイムライン自律反応
+# enablePosts = false          # 自律投稿
+# timeline = "home"            # home / local / hybrid / global
+# minAffinity = 0.0
+# maxReactionsPerRun = 2
+# minRunsPerHour = 0
+# maxRunsPerHour = 2
+# activeHoursStart = 8
+# activeHoursEnd = 23
+
+[aichat.memory]
+# enabled = true               # 長期記憶の抽出
+# readEnabled = true
+# writeEnabled = true
+
+[aichat.affinity]
+# enabled = true               # 親愛度の上下
+
+[aichat.presenceReaction]
+# enabled = true               # 思考中👀などのpresenceリアクション
+# thinkingEmoji = "👀"
+# delayMs = 0
+
+[aichat.llmGuard]
+# maxCallsPerDay = 500
+# maxConsecutiveErrors = 5
+# errorBackoffMinutes = 30

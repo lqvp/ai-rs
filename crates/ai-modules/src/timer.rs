@@ -1,9 +1,6 @@
 //! timer モジュール。TS 版 `src/modules/timer/index.ts` の移植。
 //! 単発タイマー (最大24時間)。SQLite 永続化タイマーで再起動に耐える。
 
-use ai_core::capability::{
-    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk,
-};
 use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use serde_json::json;
@@ -153,68 +150,13 @@ impl TimerModule {
     }
 }
 
-pub struct TimerSetCapability;
-
-#[async_trait]
-impl Capability for TimerSetCapability {
-    fn name(&self) -> &'static str {
-        "timer_set"
-    }
-
-    fn risk(&self) -> CapabilityRisk {
-        CapabilityRisk::PrivateWrite
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "hours": {"type": "integer", "minimum": 0, "maximum": 24, "description": "時間。省略時0"},
-                "minutes": {"type": "integer", "minimum": 0, "maximum": 1440, "description": "分。省略時0"},
-                "seconds": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "秒。省略時0"},
-            },
-            "required": [],
-        })
-    }
-
-    async fn execute(
-        &self,
-        ctx: &CapabilityExecutionContext,
-        args: serde_json::Value,
-    ) -> anyhow::Result<CapabilityResult> {
-        let num = |k: &str| args.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
-        let Some(spec) = create_timer_spec(num("seconds"), num("minutes"), num("hours")) else {
-            return Ok(CapabilityResult::error(
-                "タイマー時間が不正です。1秒以上24時間以内で指定する必要があります。",
-            ));
-        };
-        // NOTE: capability 経由のスケジュールには Runtime への参照が必要。
-        // aichat 実装時に CapabilityExecutionContext 経由で runtime を渡す設計にする。
-        // ここではスキーマとバリデーションのみ提供し、実行は mention 経路を使う。
-        let mut result = CapabilityResult::ok(format!(
-            "{}後に通知するタイマーを設定しました。",
-            spec.label
-        ));
-        result.data = Some(json!({
-            "durationMs": spec.ms,
-            "durationLabel": spec.label,
-            "target": if ctx.is_chat { "chat" } else { "note_reply" },
-        }));
-        Ok(result)
-    }
-}
-
 #[async_trait]
 impl Module for TimerModule {
     fn name(&self) -> &'static str {
         "timer"
     }
 
-    async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
-        ctx.runtime
-            .capabilities
-            .register(Arc::new(TimerSetCapability))
-            .await;
+    async fn install(&self, _ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
         Ok(InstallOutcome::Active)
     }
 

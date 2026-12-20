@@ -1,0 +1,745 @@
+//! misskey-actions/index.ts の write capability 群の移植。
+//! 全て masterOnly + requiresMasterUserId の高権限操作で、
+//! 第三者コンテキスト時は確認フロー (needs_confirmation) 経由のみ実行できる。
+
+use ai_core::capability::{
+    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk, CapabilityStatus,
+};
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::Arc;
+
+use crate::misskey_actions::pending_confirmations::{
+    PendingConfirmations, MISSKEY_ACTION_CANCEL_TEXT, MISSKEY_ACTION_CONFIRM_TEXT,
+};
+
+const MAX_NOTE_TEXT_CHARS: usize = 3000;
+const MAX_CW_CHARS: usize = 100;
+const MAX_ID_CHARS: usize = 64;
+const MAX_NOTE_INPUT_CHARS: usize = 2048;
+const MAX_EMOJI_CHARS: usize = 100;
+
+fn optional_string(args: &serde_json::Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// ノートIDの正規化 (TS optionalNoteId parity) — /notes/... URL も受理
+fn optional_note_id(args: &serde_json::Value, key: &str, server_host: &str) -> Option<String> {
+    let raw = optional_string(args, key)?;
+    if raw.len() <= 64 && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Some(raw);
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        if let Ok(url) = url::Url::parse(&raw) {
+            if url.host_str() != Some(server_host) {
+                return None;
+            }
+            let path = url.path().trim_end_matches('/');
+            if let Some(id) = path.strip_prefix("/notes/") {
+                if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+enum UserTarget {
+    Id(String),
+    Acct {
+        username: String,
+        host: Option<String>,
+    },
+}
+
+/// ユーザー指定の正規化 (TS normalizeUserTarget parity)
+fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String> {
+    if let Some(user_id) = optional_string(args, "userId") {
+        return Ok(UserTarget::Id(user_id));
+    }
+    let mut username = match optional_string(args, "username") {
+        Some(u) => u,
+        None => return Err("userId または username を指定してください。".to_string()),
+    };
+    if let Some(stripped) = username.strip_prefix('@') {
+        username = stripped.to_string();
+    }
+    let mut host = optional_string(args, "host");
+    let parts: Vec<String> = username.split('@').map(|p| p.to_string()).collect();
+    if parts.len() > 2 {
+        return Err("username は @user@host 形式で指定してください。".to_string());
+    }
+    if parts.len() == 2 {
+        username = parts[0].clone();
+        let embedded = parts[1].clone();
+        if let Some(h) = &host {
+            if *h != embedded {
+                return Err("username に含まれる host と host 引数が一致しません。".to_string());
+            }
+        }
+        host = Some(embedded);
+    }
+    if username.is_empty()
+        || username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("username が不正です。".to_string());
+    }
+    if let Some(h) = &host {
+        if h.is_empty()
+            || h.len() > 253
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return Err("host が不正です。".to_string());
+        }
+    }
+    Ok(UserTarget::Acct { username, host })
+}
+
+fn target_dedupe_key(args: &serde_json::Value) -> serde_json::Value {
+    match normalize_user_target(args) {
+        Ok(UserTarget::Id(id)) => json!({"kind": "id", "userId": id}),
+        Ok(UserTarget::Acct { username, host }) => {
+            json!({"kind": "acct", "username": username, "host": host})
+        }
+        Err(_) => args.clone(),
+    }
+}
+
+fn error_result(summary: impl Into<String>) -> CapabilityResult {
+    CapabilityResult::error(summary)
+}
+
+/// 厳密 master 検証 (TS unverifiedMasterResult parity)
+fn unverified_master_result(ctx: &CapabilityExecutionContext) -> Option<CapabilityResult> {
+    if ctx.is_verified_master_user_id {
+        return None;
+    }
+    let mut r = CapabilityResult::error(
+        "この操作は bot.masterUserId に厳密一致するローカルmasterだけが実行できます。",
+    );
+    r.status = CapabilityStatus::Denied;
+    Some(r)
+}
+
+/// 共有依存。API・サーバーホスト・確認待ちストア
+#[derive(Clone)]
+pub struct MisskeyActionDeps {
+    pub api: ai_misskey::ApiClient,
+    pub server_host: String,
+    pub pending: Arc<PendingConfirmations>,
+    pub bot_user_id: String,
+}
+
+impl MisskeyActionDeps {
+    async fn api_post(
+        &self,
+        endpoint: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.api
+            .api::<serde_json::Value>(endpoint, params, true)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// 第三者コンテキスト時の確認待ちラッパー (TS withWriteConfirmation parity)。
+    /// true を返した場合は execute を呼ばず needs_confirmation を返すべき
+    async fn gate_write(
+        &self,
+        ctx: &CapabilityExecutionContext,
+        capability_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<CapabilityResult> {
+        if !ctx.has_third_party_context || ctx.is_confirmed_write_action {
+            return None;
+        }
+        let args_map = args.as_object().cloned().unwrap_or_default();
+        self.pending
+            .set(&ctx.user_id, &ctx.msg_id, capability_name, args_map)
+            .await;
+        let mut r = CapabilityResult::ok(format!(
+            "確認待ちです。{capability_name} はまだ実行されていません。masterに操作内容を示し、実行する場合は「{MISSKEY_ACTION_CONFIRM_TEXT}」、止める場合は「{MISSKEY_ACTION_CANCEL_TEXT}」とだけ返信するよう案内してください。"
+        ));
+        r.status = CapabilityStatus::NeedsConfirmation;
+        r.data = Some(json!({
+            "capabilityName": capability_name,
+            "args": args,
+            "confirmText": MISSKEY_ACTION_CONFIRM_TEXT,
+            "cancelText": MISSKEY_ACTION_CANCEL_TEXT,
+        }));
+        Some(r)
+    }
+
+    async fn resolve_target_user(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let target = normalize_user_target(args)?;
+        let params = match &target {
+            UserTarget::Id(id) => json!({"userId": id}),
+            UserTarget::Acct { username, host } => {
+                let mut p = json!({"username": username});
+                if let Some(h) = host {
+                    p["host"] = json!(h);
+                }
+                p
+            }
+        };
+        let user = self
+            .api_post("users/show", &params)
+            .await
+            .map_err(|e| format!("対象ユーザーの取得に失敗しました: {e}"))?;
+        if user.get("id").and_then(|v| v.as_str()).is_none() {
+            return Err("対象ユーザーが見つかりませんでした。".to_string());
+        }
+        Ok(user)
+    }
+}
+
+fn format_user_for_log(user: &serde_json::Value) -> String {
+    let username = user.get("username").and_then(|v| v.as_str()).unwrap_or("?");
+    match user.get("host").and_then(|v| v.as_str()) {
+        Some(host) => format!("@{username}@{host}"),
+        None => format!("@{username}"),
+    }
+}
+
+macro_rules! define_write_capability {
+    ($name:ident, $tool:literal, $desc:literal, $examples:expr, $params:expr, $risk:expr, $exec:ident) => {
+        pub struct $name {
+            pub deps: MisskeyActionDeps,
+        }
+
+        #[async_trait]
+        impl Capability for $name {
+            fn name(&self) -> &'static str {
+                $tool
+            }
+            fn module_name(&self) -> &'static str {
+                "misskey-actions"
+            }
+            fn risk(&self) -> CapabilityRisk {
+                $risk
+            }
+            fn master_only(&self) -> bool {
+                true
+            }
+            fn requires_master_user_id(&self) -> bool {
+                true
+            }
+            fn description(&self) -> &str {
+                $desc
+            }
+            fn examples(&self) -> Vec<String> {
+                $examples.iter().map(|s| s.to_string()).collect()
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                $params
+            }
+            fn dedupe_key(&self, args: &serde_json::Value) -> serde_json::Value {
+                target_dedupe_key(args)
+            }
+            async fn execute(
+                &self,
+                ctx: &CapabilityExecutionContext,
+                args: serde_json::Value,
+            ) -> anyhow::Result<CapabilityResult> {
+                if let Some(denied) = unverified_master_result(ctx) {
+                    return Ok(denied);
+                }
+                if let Some(confirmation) = self.deps.gate_write(ctx, $tool, &args).await {
+                    return Ok(confirmation);
+                }
+                self.$exec(ctx, args).await
+            }
+        }
+    };
+}
+
+fn user_target_args() -> serde_json::Value {
+    json!({
+        "userId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_ID_CHARS,
+            "description": "対象ユーザーID。分かっている場合はこれを使い、username/hostより優先されます。",
+        },
+        "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 320,
+            "description": "対象ユーザー名。@user または @user@example.com 形式でも指定できます。",
+        },
+        "host": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "description": "リモートユーザーのホスト。usernameにhostが含まれる場合は省略できます。",
+        },
+    })
+}
+
+fn note_id_args(desc: &str) -> serde_json::Value {
+    json!({
+        "noteId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_NOTE_INPUT_CHARS,
+            "description": format!("{desc}。Misskeyの /notes/... URLも指定できます。"),
+        },
+    })
+}
+
+// ---- follow / unfollow ----
+
+pub struct FollowUserCapability {
+    pub deps: MisskeyActionDeps,
+    pub follow: bool,
+}
+
+impl FollowUserCapability {
+    async fn exec_follow(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let user = match self.deps.resolve_target_user(&args).await {
+            Ok(u) => u,
+            Err(e) => return Ok(error_result(e)),
+        };
+        let user_id = user
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let endpoint = if self.follow {
+            "following/create"
+        } else {
+            "following/delete"
+        };
+        let action = if self.follow {
+            "フォロー"
+        } else {
+            "フォロー解除"
+        };
+        match self
+            .deps
+            .api_post(endpoint, &json!({"userId": user_id}))
+            .await
+        {
+            Ok(_) => {
+                let mut r = CapabilityResult::ok(format!(
+                    "{}を{}しました。",
+                    format_user_for_log(&user),
+                    action
+                ));
+                r.data = Some(json!({"userId": user_id, "follow": self.follow}));
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "{}の{}に失敗しました: {}",
+                format_user_for_log(&user),
+                action,
+                e
+            ))),
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for FollowUserCapability {
+    fn name(&self) -> &'static str {
+        if self.follow {
+            "misskey_follow_user"
+        } else {
+            "misskey_unfollow_user"
+        }
+    }
+    fn module_name(&self) -> &'static str {
+        "misskey-actions"
+    }
+    fn risk(&self) -> CapabilityRisk {
+        CapabilityRisk::UserState
+    }
+    fn master_only(&self) -> bool {
+        true
+    }
+    fn requires_master_user_id(&self) -> bool {
+        true
+    }
+    fn description(&self) -> &str {
+        if self.follow {
+            "botアカウントで指定ユーザーをフォローします。master本人が明示的に他者のフォローを頼んだときだけ使ってください。userIdが不明な場合は先に misskey_search_users で確認できます。"
+        } else {
+            "botアカウントで指定ユーザーのフォローを解除します。master本人が明示的に解除を頼んだときだけ使ってください。"
+        }
+    }
+    fn examples(&self) -> Vec<String> {
+        if self.follow {
+            vec![
+                "@_kokt@simkey.net をフォローして".to_string(),
+                "このユーザーをフォローして".to_string(),
+            ]
+        } else {
+            vec!["@_kokt@simkey.net のフォローを解除して".to_string()]
+        }
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": user_target_args(), "required": []})
+    }
+    fn dedupe_key(&self, args: &serde_json::Value) -> serde_json::Value {
+        target_dedupe_key(args)
+    }
+    async fn execute(
+        &self,
+        ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        if let Some(denied) = unverified_master_result(ctx) {
+            return Ok(denied);
+        }
+        if let Some(confirmation) = self.deps.gate_write(ctx, self.name(), &args).await {
+            return Ok(confirmation);
+        }
+        self.exec_follow(ctx, args).await
+    }
+}
+
+// ---- create note ----
+
+define_write_capability!(
+    CreateNoteCapability,
+    "misskey_create_note",
+    "botアカウントで新規ノートまたは返信ノートを作成します。master本人が投稿内容を明示したときだけ使ってください。内容が曖昧な場合は実行せず確認してください。",
+    ["この内容でノートして", "このノートに返信して"],
+    json!({
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "minLength": 1, "maxLength": MAX_NOTE_TEXT_CHARS, "description": "投稿本文。MFMを含められます。"},
+            "visibility": {"type": "string", "enum": ["public", "home", "followers"], "description": "公開範囲。省略時はbot設定の既定値。返信では通常省略してください。"},
+            "cw": {"type": "string", "minLength": 1, "maxLength": MAX_CW_CHARS, "description": "Content Warningの注記。必要な場合だけ指定します。"},
+            "localOnly": {"type": "boolean", "description": "連合しないローカル投稿にするか。省略時false。"},
+            "replyId": {"type": "string", "minLength": 1, "maxLength": MAX_NOTE_INPUT_CHARS, "description": "返信先ノートID。新規ノートでは省略します。"},
+            "renoteId": {"type": "string", "minLength": 1, "maxLength": MAX_NOTE_INPUT_CHARS, "description": "引用対象ノートID。text必須の引用RNに使います。通常RNは misskey_renote_note を使ってください。"},
+        },
+        "required": ["text"],
+    }),
+    CapabilityRisk::PublicWrite,
+    exec_create_note
+);
+
+impl CreateNoteCapability {
+    async fn exec_create_note(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let Some(text) = optional_string(&args, "text") else {
+            return Ok(error_result("text を指定してください。"));
+        };
+        let visibility = optional_string(&args, "visibility");
+        let cw = optional_string(&args, "cw");
+        let raw_reply = optional_string(&args, "replyId");
+        let raw_renote = optional_string(&args, "renoteId");
+        let reply_id = optional_note_id(&args, "replyId", &self.deps.server_host);
+        let renote_id = optional_note_id(&args, "renoteId", &self.deps.server_host);
+        if raw_reply.is_some() && reply_id.is_none() {
+            return Ok(error_result(
+                "replyId が不正です。ノートIDまたは /notes/... URLを指定してください。",
+            ));
+        }
+        if raw_renote.is_some() && renote_id.is_none() {
+            return Ok(error_result(
+                "renoteId が不正です。ノートIDまたは /notes/... URLを指定してください。",
+            ));
+        }
+        let local_only = args
+            .get("localOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut params = json!({"text": text});
+        if let Some(v) = &visibility {
+            params["visibility"] = json!(v);
+        }
+        if let Some(c) = &cw {
+            params["cw"] = json!(c);
+        }
+        if let Some(r) = &reply_id {
+            params["replyId"] = json!(r);
+        }
+        if let Some(r) = &renote_id {
+            params["renoteId"] = json!(r);
+        }
+        if local_only {
+            params["localOnly"] = json!(true);
+        }
+
+        // create_note 経由で投稿 (force_non_public/default visibility の制御を通す — TS ctx.ai.post parity)
+        let create = ai_misskey::types::CreateNote {
+            text: Some(text),
+            cw,
+            visibility,
+            local_only: if local_only { Some(true) } else { None },
+            reply_id: reply_id.clone(),
+            renote_id: renote_id.clone(),
+            ..Default::default()
+        };
+        let _ = params;
+        match self.deps.api.create_note(create).await {
+            Ok(created) => {
+                let created_id = created.id.clone();
+                let mut r = CapabilityResult::ok(format!("ノート {created_id} を作成しました。"));
+                r.data = Some(json!({
+                    "noteId": created_id,
+                    "replyId": reply_id,
+                    "renoteId": renote_id,
+                    "localOnly": local_only,
+                }));
+                if !created_id.is_empty() {
+                    r.created_note_ids.push(created_id);
+                }
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!("ノート作成に失敗しました: {e}"))),
+        }
+    }
+}
+
+// ---- delete note ----
+
+define_write_capability!(
+    DeleteNoteCapability,
+    "misskey_delete_note",
+    "botアカウント自身が作成したノートを削除します。master本人が削除対象を明示したときだけ使ってください。",
+    ["さっきのbotのノートを消して"],
+    json!({"type": "object", "properties": note_id_args("削除するノートID"), "required": ["noteId"]}),
+    CapabilityRisk::PublicWrite,
+    exec_delete_note
+);
+
+impl DeleteNoteCapability {
+    async fn exec_delete_note(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
+            return Ok(error_result("noteId を指定してください。"));
+        };
+        // 所有確認 (TS ensureOwnedNote parity)
+        let note = match self
+            .deps
+            .api_post("notes/show", &json!({"noteId": note_id}))
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                return Ok(error_result(format!(
+                    "ノート {note_id} の取得に失敗しました: {e}"
+                )))
+            }
+        };
+        if note.get("id").and_then(|v| v.as_str()).is_none() {
+            return Ok(error_result(format!("ノート {note_id} が見つかりません。")));
+        }
+        let owner = note.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+        if owner != self.deps.bot_user_id {
+            return Ok(error_result("bot自身が作成したノートだけを削除できます。"));
+        }
+        match self
+            .deps
+            .api_post("notes/delete", &json!({"noteId": note_id}))
+            .await
+        {
+            Ok(_) => {
+                let mut r = CapabilityResult::ok(format!("ノート {note_id} を削除しました。"));
+                r.data = Some(json!({"noteId": note_id}));
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} の削除に失敗しました: {e}"
+            ))),
+        }
+    }
+}
+
+// ---- renote / unrenote ----
+
+define_write_capability!(
+    RenoteCapability,
+    "misskey_renote_note",
+    "botアカウントで指定ノートをリノートします。master本人が明示したときだけ使ってください。引用ではなく通常リノートです。",
+    ["このノートをRNして"],
+    json!({"type": "object", "properties": note_id_args("リノートするノートID"), "required": ["noteId"]}),
+    CapabilityRisk::PublicWrite,
+    exec_renote
+);
+
+impl RenoteCapability {
+    async fn exec_renote(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
+            return Ok(error_result("noteId を指定してください。"));
+        };
+        let create = ai_misskey::types::CreateNote {
+            renote_id: Some(note_id.clone()),
+            ..Default::default()
+        };
+        match self.deps.api.create_note(create).await {
+            Ok(created) => {
+                let created_id = created.id.clone();
+                let mut r = CapabilityResult::ok(format!("ノート {note_id} をリノートしました。"));
+                r.data = Some(json!({"noteId": note_id, "createdNoteId": created_id}));
+                if !created_id.is_empty() {
+                    r.created_note_ids.push(created_id);
+                }
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} のリノートに失敗しました: {e}"
+            ))),
+        }
+    }
+}
+
+define_write_capability!(
+    UnrenoteCapability,
+    "misskey_unrenote_note",
+    "botアカウントによる指定ノートのリノートを取り消します。master本人が明示したときだけ使ってください。",
+    ["このノートのRNを取り消して"],
+    json!({"type": "object", "properties": note_id_args("リノート解除する対象ノートID"), "required": ["noteId"]}),
+    CapabilityRisk::PublicWrite,
+    exec_unrenote
+);
+
+impl UnrenoteCapability {
+    async fn exec_unrenote(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
+            return Ok(error_result("noteId を指定してください。"));
+        };
+        match self
+            .deps
+            .api_post("notes/unrenote", &json!({"noteId": note_id}))
+            .await
+        {
+            Ok(_) => {
+                let mut r =
+                    CapabilityResult::ok(format!("ノート {note_id} のリノートを取り消しました。"));
+                r.data = Some(json!({"noteId": note_id}));
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} のリノート取り消しに失敗しました: {e}"
+            ))),
+        }
+    }
+}
+
+// ---- react / unreact ----
+
+define_write_capability!(
+    ReactCapability,
+    "misskey_react_note",
+    "botアカウントで指定ノートにリアクションを付けます。master本人が絵文字と対象を明示したときだけ使ってください。",
+    ["このノートに👍を付けて", "このノートに :love: を付けて"],
+    json!({
+        "type": "object",
+        "properties": {
+            "noteId": note_id_args("リアクションするノートID")["noteId"],
+            "reaction": {"type": "string", "minLength": 1, "maxLength": MAX_EMOJI_CHARS, "description": "Unicode絵文字、または :custom_emoji: 形式。"},
+        },
+        "required": ["noteId", "reaction"],
+    }),
+    CapabilityRisk::PublicWrite,
+    exec_react
+);
+
+impl ReactCapability {
+    async fn exec_react(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
+            return Ok(error_result("noteId を指定してください。"));
+        };
+        let Some(reaction) = optional_string(&args, "reaction") else {
+            return Ok(error_result("reaction を指定してください。"));
+        };
+        match self
+            .deps
+            .api_post(
+                "notes/reactions/create",
+                &json!({"noteId": note_id, "reaction": reaction}),
+            )
+            .await
+        {
+            Ok(_) => {
+                let mut r = CapabilityResult::ok(format!(
+                    "ノート {note_id} にリアクション {reaction} しました。"
+                ));
+                r.data = Some(json!({"noteId": note_id, "reaction": reaction}));
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} へのリアクションに失敗しました: {e}"
+            ))),
+        }
+    }
+}
+
+define_write_capability!(
+    UnreactCapability,
+    "misskey_unreact_note",
+    "botアカウントが付けたノートのリアクションを解除します。master本人が明示したときだけ使ってください。",
+    ["このノートのリアクションを外して"],
+    json!({"type": "object", "properties": note_id_args("リアクション解除するノートID"), "required": ["noteId"]}),
+    CapabilityRisk::PublicWrite,
+    exec_unreact
+);
+
+impl UnreactCapability {
+    async fn exec_unreact(
+        &self,
+        _ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let Some(note_id) = optional_note_id(&args, "noteId", &self.deps.server_host) else {
+            return Ok(error_result("noteId を指定してください。"));
+        };
+        match self
+            .deps
+            .api_post("notes/reactions/delete", &json!({"noteId": note_id}))
+            .await
+        {
+            Ok(_) => {
+                let mut r = CapabilityResult::ok(format!(
+                    "ノート {note_id} のリアクションを取り消しました。"
+                ));
+                r.data = Some(json!({"noteId": note_id}));
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "ノート {note_id} のリアクション取り消しに失敗しました: {e}"
+            ))),
+        }
+    }
+}
