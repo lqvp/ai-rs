@@ -295,7 +295,13 @@ async fn render_and_upload_quake_map(
             .filter(|c| c.is_ascii_digit())
             .take(12)
             .collect();
-        format!("{digits}|detail")
+        // 同分の別地震と区別するため震源地もキーに含める
+        let hypo = eq
+            .hypocenter
+            .as_ref()
+            .map(|h| h.name.as_str())
+            .unwrap_or("");
+        format!("{digits}|detail|{hypo}")
     });
     if let Some(key) = &cache_key {
         let st = state.lock().await;
@@ -320,7 +326,8 @@ async fn render_and_upload_quake_map(
                         rendered_at: now_ms(),
                     },
                 );
-                persist_state(ctx, &st).await;
+                // ここで persist しない — 投稿成功時の永続化に載せる
+                // (先に保存すると未投稿の報告が処理済みとして残る)
             }
             Some(file.id.clone())
         }
@@ -1505,6 +1512,12 @@ async fn handle_p2p_scaleprompt(
             tracing::info!(id = %data.id, "earthquake: scaleprompt posted");
         }
         Err(e) => {
+            // detail と同じく画像キャッシュを無効化 (添付起因の失敗に備える)
+            let mut st = state.lock().await;
+            st.persisted
+                .quake_rendered_files
+                .retain(|k, _| !k.starts_with(&key));
+            persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: scaleprompt post failed");
         }
     }
@@ -1525,6 +1538,13 @@ async fn render_and_upload_scaleprompt_map(
     if !enabled {
         return None;
     }
+    // 速報は震源不明なので先頭区域を判別子にする (同分の別地震の誤添付防止)
+    let first_area = data
+        .points
+        .as_ref()
+        .and_then(|pts| pts.iter().find(|p| p.is_area))
+        .map(|p| p.addr.clone())
+        .unwrap_or_default();
     let cache_key = data.earthquake.as_ref().map(|eq| {
         let digits: String = eq
             .time
@@ -1532,7 +1552,7 @@ async fn render_and_upload_scaleprompt_map(
             .filter(|c| c.is_ascii_digit())
             .take(12)
             .collect();
-        format!("{digits}|scaleprompt")
+        format!("{digits}|scaleprompt|{first_area}")
     });
     if let Some(key) = &cache_key {
         let st = state.lock().await;
@@ -1557,7 +1577,8 @@ async fn render_and_upload_scaleprompt_map(
                         rendered_at: now_ms(),
                     },
                 );
-                persist_state(ctx, &st).await;
+                // ここで persist しない — 投稿成功時の永続化に載せる
+                // (先に保存すると未投稿の報告が処理済みとして残る)
             }
             Some(file.id.clone())
         }
@@ -1725,6 +1746,17 @@ async fn handle_p2p_quake_earthquake_data(
             let mut st = state.lock().await;
             st.persisted.processed_earthquake_ids.remove(&data.id);
             st.persisted.detailed_earthquake_keys.remove(&detail_key);
+            // 添付ファイル起因の失敗に備えて画像キャッシュも無効化する
+            // (drive で削除済みだと再投稿も同じ ID で失敗し続ける)
+            let cache_prefix: String = eq
+                .time
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(12)
+                .collect();
+            st.persisted
+                .quake_rendered_files
+                .retain(|k, _| !k.starts_with(&cache_prefix));
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: p2p detail post failed");
         }

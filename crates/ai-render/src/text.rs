@@ -50,9 +50,12 @@ fn ensure_cjk_font(db: &mut fontdb::Database) {
         Ok(resp) => {
             let mut bytes = Vec::new();
             if resp.into_reader().read_to_end(&mut bytes).is_ok() && bytes.len() > 1_000_000 {
+                // 登録はキャッシュ成否に関わらず行う (書き込み不可環境でも使える)
+                db.load_font_data(bytes.clone());
                 if std::fs::write("./font.ttf", &bytes).is_ok() {
-                    db.load_font_data(bytes);
-                    tracing::info!("render: font.ttf downloaded and registered");
+                    tracing::info!("render: font.ttf downloaded and cached");
+                } else {
+                    tracing::info!("render: font downloaded (cache write failed, memory only)");
                 }
             } else {
                 tracing::warn!("render: font download incomplete");
