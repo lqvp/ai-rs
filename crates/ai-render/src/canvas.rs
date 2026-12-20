@@ -2,7 +2,7 @@
 //! 操作 (fillRect / 線分 stroke / 背景 fill) の最小抽象。
 //! tiny-skia への薄いラッパで、TS 版の描画コードを構造的に移植しやすくする。
 
-use tiny_skia::{PixmapPaint, Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
 
 pub struct Canvas {
     pixmap: Pixmap,

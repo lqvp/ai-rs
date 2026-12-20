@@ -603,4 +603,3 @@ mod tests {
         std::fs::write("/tmp/quake_scaleprompt.png", &png).unwrap();
     }
 }
-
