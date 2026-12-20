@@ -353,9 +353,15 @@ impl ShakeDetectionEngine {
                 continue;
             }
 
-            // 距離・震度上昇度の重み付きスコア + 無反応ペナルティ
+            // 距離・震度上昇度の重み付きスコア + 無反応ペナルティ。
+            // スコア側は「最新フレームで受信できている点」のみ使う —
+            // 欠測点の古い上昇が現在の揺れの裏付けになったり、逆に欠測点が
+            // 無反応扱いで減点・閾値を押し上げて見逃しになるのを防ぐ
+            // (レビュー指摘2件)。モード判定 (離島) の重みは安定性のため
+            // 履歴窓ベースを維持し、閾値は新鮮な重みで計算する
             let mut score = 0.0;
             let mut penalty = 0.0;
+            let mut fresh_weight = 0.0;
             let mut contributing = 0usize;
             let mut related_events: Vec<usize> = Vec::new();
             if let Some(e) = self.points[i].event {
@@ -364,9 +370,10 @@ impl ShakeDetectionEngine {
             let near: Vec<NearPoint> = self.points[i].near_points.clone();
             for n in &near {
                 let np = &self.points[n.index];
-                if np.is_tmp_disabled || !np.has_recent_data() {
+                if np.is_tmp_disabled || np.latest().is_none() {
                     continue;
                 }
+                fresh_weight += n.weight;
                 if np.intensity_diff >= MIN_DETECTION_DIFF {
                     score += n.weight * (np.intensity_diff - SCORE_INTENSITY_OFFSET);
                     contributing += 1;
@@ -378,7 +385,7 @@ impl ShakeDetectionEngine {
                 }
             }
             let final_score = score - penalty;
-            let threshold = available_total_weight * SCORE_THRESHOLD_RATIO;
+            let threshold = fresh_weight * SCORE_THRESHOLD_RATIO;
 
             // 寄与が1点のみなら単独ノイズの可能性があるのでスキップ
             if contributing <= 1 || final_score < threshold {
