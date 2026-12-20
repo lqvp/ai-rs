@@ -150,6 +150,14 @@ impl PointState {
         self.history[self.position]
     }
 
+    /// 履歴窓 (10フレーム) 内に1つでも受信データがあるか。
+    /// 重み計算にはこれを使う — 直近1フレームだけだと一時欠測で離島扱いに
+    /// 切り替わり単独ノイズが確定しうるが、永続的な欠測は除外したい
+    /// (レビュー指摘の折衷)
+    fn has_recent_data(&self) -> bool {
+        self.history.iter().any(|h| h.is_some())
+    }
+
     /// C# の LatestIntensity setter 相当: リングに格納し、上昇量と平均を更新。
     /// diff は履歴中で隣接する値の差の総和 (= 最新 - 最古のテレスコープ)、
     /// 平均は有効値の合計 / 履歴数 (欠測を 0 扱いにするクセもそのまま移植)
@@ -299,12 +307,13 @@ impl ShakeDetectionEngine {
             }
 
             // 有効な近傍観測点の重み合計
-            // 長期欠測の観測点は重みに含めない — 一度でも受信すると有効扱いが
-            // 残り続け、近傍が実際より多く見えて単独検知を妨げる (レビュー指摘)
+            // 重みは履歴窓内に受信実績がある点だけ数える — 永久に有効扱いだと
+            // 長期欠測点が離島判定を妨げ、逆に直近1フレームだけだと一時欠測で
+            // 離島扱いに切り替わり単独ノイズが確定しうる (レビュー指摘2件の折衷)
             let available_total_weight: f64 = self.points[i]
                 .near_points
                 .iter()
-                .filter(|n| self.points[n.index].latest().is_some())
+                .filter(|n| self.points[n.index].has_recent_data())
                 .map(|n| n.weight)
                 .sum();
 
@@ -355,7 +364,7 @@ impl ShakeDetectionEngine {
             let near: Vec<NearPoint> = self.points[i].near_points.clone();
             for n in &near {
                 let np = &self.points[n.index];
-                if np.is_tmp_disabled || np.latest().is_none() {
+                if np.is_tmp_disabled || !np.has_recent_data() {
                     continue;
                 }
                 if np.intensity_diff >= MIN_DETECTION_DIFF {
