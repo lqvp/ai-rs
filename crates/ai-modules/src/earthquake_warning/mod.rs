@@ -1378,8 +1378,10 @@ async fn handle_p2p_scaleprompt(
         .filter(|c| c.is_ascii_digit())
         .take(12)
         .collect();
-    // 同じ分に発生した別地震を誤って続報にしないよう、区域の重なりを要求する
-    // (両方空なら判別不能なので時刻のみで繋ぐ従来動作にフォールバック)
+    // 同一地震判定: 発生時刻の秒までの完全一致を主判定とする
+    // (訂正報で区域が全置換されても発生時刻は変わらないため繋がる)。
+    // 別地震が同じ秒に発生する確率は無視できる。時刻が秒まで一致しない場合は
+    // 区域の重なりを補助条件とする (同じ分の群発は同一震源域なら繋いでよい)
     let new_areas: std::collections::HashSet<String> = data
         .points
         .as_ref()
@@ -1396,8 +1398,13 @@ async fn handle_p2p_scaleprompt(
             .scaleprompt_posts
             .get(&key)
             .filter(|p| {
+                // 主判定: 発生時刻が秒まで一致 (occurrence_time は "yyyy/MM/dd HH:mm:ss")
+                if p.occurrence_time.trim() == eq.time.trim() && !eq.time.trim().is_empty() {
+                    return true;
+                }
+                // 補助: 区域に重なりがある (群発の同一震源域)
                 if p.areas.is_empty() || new_areas.is_empty() {
-                    true
+                    false
                 } else {
                     p.areas.iter().any(|a| new_areas.contains(a))
                 }
