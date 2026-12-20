@@ -306,10 +306,14 @@ async fn render_and_upload_quake_map(
     if let Some(key) = &cache_key {
         let st = state.lock().await;
         if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
+            tracing::info!("earthquake: image cache hit");
             return Some(cached.file_id.clone());
         }
     }
+    let render_start = std::time::Instant::now();
     let png = render::render_quake_map(data)?;
+    let render_ms = render_start.elapsed().as_millis();
+    let upload_start = std::time::Instant::now();
     match ctx
         .runtime
         .api
@@ -317,6 +321,12 @@ async fn render_and_upload_quake_map(
         .await
     {
         Ok(file) => {
+            tracing::info!(
+                render_ms = render_ms as u64,
+                upload_ms = upload_start.elapsed().as_millis() as u64,
+                kind = "detail",
+                "earthquake: image timing"
+            );
             if let Some(key) = &cache_key {
                 let mut st = state.lock().await;
                 st.persisted.quake_rendered_files.insert(
@@ -1349,6 +1359,7 @@ async fn handle_p2p_scaleprompt(
     state: &Arc<Mutex<EqState>>,
     data: &P2PQuakeEarthquakeData,
 ) {
+    let started = std::time::Instant::now();
     if ctx
         .runtime
         .config
@@ -1509,7 +1520,11 @@ async fn handle_p2p_scaleprompt(
                 .quake_rendered_files
                 .retain(|_, f| f.rendered_at > cutoff);
             persist_state(ctx, &st).await;
-            tracing::info!(id = %data.id, "earthquake: scaleprompt posted");
+            tracing::info!(
+                id = %data.id,
+                total_ms = started.elapsed().as_millis() as u64,
+                "earthquake: scaleprompt posted"
+            );
         }
         Err(e) => {
             // detail と同じく画像キャッシュを無効化 (添付起因の失敗に備える)
@@ -1557,10 +1572,14 @@ async fn render_and_upload_scaleprompt_map(
     if let Some(key) = &cache_key {
         let st = state.lock().await;
         if let Some(cached) = st.persisted.quake_rendered_files.get(key) {
+            tracing::info!("earthquake: image cache hit");
             return Some(cached.file_id.clone());
         }
     }
+    let render_start = std::time::Instant::now();
     let png = render::render_scaleprompt_map(data)?;
+    let render_ms = render_start.elapsed().as_millis();
+    let upload_start = std::time::Instant::now();
     match ctx
         .runtime
         .api
@@ -1568,6 +1587,12 @@ async fn render_and_upload_scaleprompt_map(
         .await
     {
         Ok(file) => {
+            tracing::info!(
+                render_ms = render_ms as u64,
+                upload_ms = upload_start.elapsed().as_millis() as u64,
+                kind = "scaleprompt",
+                "earthquake: image timing"
+            );
             if let Some(key) = &cache_key {
                 let mut st = state.lock().await;
                 st.persisted.quake_rendered_files.insert(
@@ -1638,6 +1663,7 @@ async fn handle_p2p_quake_earthquake_data(
     state: &Arc<Mutex<EqState>>,
     raw: &serde_json::Value,
 ) {
+    let started = std::time::Instant::now();
     if !validate_p2p_quake_earthquake_data(raw) {
         tracing::warn!("earthquake: invalid p2p earthquake data");
         return;
@@ -1740,7 +1766,11 @@ async fn handle_p2p_quake_earthquake_data(
                 .detailed_earthquake_posts
                 .insert(detail_key, post_id);
             persist_state(ctx, &st).await;
-            tracing::info!(hypocenter = %hypocenter.name, "earthquake: p2p detail posted");
+            tracing::info!(
+                hypocenter = %hypocenter.name,
+                total_ms = started.elapsed().as_millis() as u64,
+                "earthquake: p2p detail posted"
+            );
         }
         Err(e) => {
             let mut st = state.lock().await;
