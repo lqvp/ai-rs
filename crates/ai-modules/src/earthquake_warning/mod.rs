@@ -1378,11 +1378,30 @@ async fn handle_p2p_scaleprompt(
         .filter(|c| c.is_ascii_digit())
         .take(12)
         .collect();
+    // 同じ分に発生した別地震を誤って続報にしないよう、区域の重なりを要求する
+    // (両方空なら判別不能なので時刻のみで繋ぐ従来動作にフォールバック)
+    let new_areas: std::collections::HashSet<String> = data
+        .points
+        .as_ref()
+        .map(|pts| {
+            pts.iter()
+                .filter(|p| p.is_area)
+                .map(|p| p.addr.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let reply_to = {
         let st = state.lock().await;
         st.persisted
             .scaleprompt_posts
             .get(&key)
+            .filter(|p| {
+                if p.areas.is_empty() || new_areas.is_empty() {
+                    true
+                } else {
+                    p.areas.iter().any(|a| new_areas.contains(a))
+                }
+            })
             .map(|p| p.post_id.clone())
     };
     let file_id = render_and_upload_scaleprompt_map(ctx, data).await;
