@@ -1370,19 +1370,28 @@ async fn handle_p2p_scaleprompt(
     }
     let text = lines.join("\n");
 
+    // 同一地震の速報続報 (訂正・追加) は初報への返信として繋ぐ。
+    // key は発生時刻の分 — 同一イベントの更新は発生時刻を共有する
+    let key: String = eq
+        .time
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(12)
+        .collect();
+    let reply_to = {
+        let st = state.lock().await;
+        st.persisted
+            .scaleprompt_posts
+            .get(&key)
+            .map(|p| p.post_id.clone())
+    };
     let file_id = render_and_upload_scaleprompt_map(ctx, data).await;
-    match post_note_with_file(ctx, &text, None, file_id).await {
+    match post_note_with_file(ctx, &text, reply_to, file_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             st.persisted
                 .processed_earthquake_ids
                 .insert(data.id.clone(), now_ms());
-            let key: String = eq
-                .time
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .take(12)
-                .collect();
             let area_names: Vec<String> = data
                 .points
                 .as_ref()
