@@ -92,15 +92,9 @@ pub(super) async fn run_wander_tick(
         .runtime
         .config
         .aichat_wander()
-        .and_then(|s| s.timeline.as_deref())
-        .unwrap_or("hybrid")
-        .to_string();
-    let endpoint = match timeline_kind.as_str() {
-        "home" => "notes/timeline",
-        "local" => "notes/local-timeline",
-        "global" => "notes/global-timeline",
-        _ => "notes/hybrid-timeline",
-    };
+        .and_then(|s| s.timeline)
+        .unwrap_or(ai_config::WanderTimeline::Hybrid);
+    let endpoint = timeline_kind.endpoint();
     let notes_limit = ctx
         .runtime
         .config
