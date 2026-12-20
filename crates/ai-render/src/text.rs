@@ -84,10 +84,7 @@ fn biz_font_data() -> Option<Vec<(String, Vec<u8>)>> {
         .collect();
     let mut out = Vec::new();
     for h in handles {
-        match h.join().ok().flatten() {
-            Some(bytes) => out.push(bytes),
-            None => return None,
-        }
+        out.push(h.join().ok().flatten()?);
     }
     // ベストエフォートでキャッシュ — 書けなくてもメモリ上のバイトで描画する
     if std::fs::create_dir_all("./fonts").is_ok() {
