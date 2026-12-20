@@ -385,7 +385,7 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
         "#1B1E28",
     );
     canvas.draw_text(
-        "出典: 気象庁 (P2P地震情報経由) / 地図: 気象庁GISデータ",
+        "出典: 気象庁 (P2P地震情報経由) / 地図: 地球地図日本・気象庁GISデータ",
         16.0,
         IMAGE_HEIGHT as f32 - 9.0,
         12.0,
@@ -555,7 +555,7 @@ pub fn render_scaleprompt_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> 
         "#1B1E28",
     );
     canvas.draw_text(
-        "出典: 気象庁 (P2P地震情報経由) / 地図: 気象庁GISデータ",
+        "出典: 気象庁 (P2P地震情報経由) / 地図: 地球地図日本・気象庁GISデータ",
         16.0,
         IMAGE_HEIGHT as f32 - 9.0,
         12.0,
