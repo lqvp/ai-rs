@@ -68,6 +68,27 @@ fn project_ring(
     }
 }
 
+/// 円領域を半透明で塗りつぶす (S波到達済みゾーン等)。
+/// 投影後の座標でパスを組むため、等距円筒投影による歪みも自然に反映される
+fn fill_ring_alpha(
+    canvas: &mut Canvas,
+    proj: &Projection,
+    lat: f64,
+    lon: f64,
+    radius_km: f64,
+    color: &str,
+    alpha: u8,
+) {
+    if radius_km < 1.0 {
+        return;
+    }
+    let pts: Vec<(f32, f32)> = circle_points(lat, lon, radius_km, 72)
+        .iter()
+        .map(|(plat, plon)| proj.project(*plat, *plon))
+        .collect();
+    canvas.fill_poly_alpha(&pts, color, alpha);
+}
+
 /// EEW 波到達予測マップを描画して PNG を返す。
 /// 震源座標が未確定 (0,0) なら None。`now_ms` は描画時刻 (到達計算の基準)。
 pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option<Vec<u8>> {
@@ -136,6 +157,11 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
     let proj = Projection::new(vp, map_w, map_h);
     let mut map_canvas = Canvas::with_background(map_w as u32, map_h as u32, style.sea);
     draw_base_map_at(&mut map_canvas, &proj, &style, 0.0, 0.0);
+
+    // 波の到達済みゾーンを半透明で塗る (輪郭だけでなく「既に揺れている」
+    // 領域を面で示す)。P波ゾーンを先に敷き、その上に小さい S波ゾーンを重ねる
+    fill_ring_alpha(&mut map_canvas, &proj, lat, lon, p_now, "#40C8FF", 28);
+    fill_ring_alpha(&mut map_canvas, &proj, lat, lon, s_now, "#FF2020", 55);
 
     // S波の未来リング (外側から描いて現在圏を最前面に)
     let ring_colors = ["#FFD040", "#FF9020", "#FF5040"];
