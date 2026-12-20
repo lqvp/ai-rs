@@ -262,14 +262,12 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
     sy += 84.0;
     canvas.draw_text_ex(&data.hypocenter, side_x, sy + 8.0, 20.0, "#FFFFFF", true);
     sy += 36.0;
-    let depth_str = if data.depth <= 0.0 {
-        "ごく浅い".to_string()
-    } else {
-        format!("深さ 約{}km", data.depth as i64)
-    };
-    let mag = data.magnitude.or(data.magunitude).unwrap_or(0.0);
+    // 本文と同じ TS parity ヘルパを使う — 深さ0/M0 を「不明」とする扱いや
+    // 仮定値の明示が本文と画像で食い違わないようにする (レビュー指摘)
+    let depth_str = super::format::format_earthquake_depth(data);
+    let mag_str = super::format::format_earthquake_magnitude(data);
     canvas.draw_text(
-        &format!("M{mag:.1}  {depth_str}"),
+        &format!("M{mag_str}  深さ {depth_str}"),
         side_x,
         sy + 8.0,
         18.0,
@@ -318,8 +316,9 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
     }
     sy += 14.0;
     for line in [
-        "円の内側は既に波が到達している",
-        "概算です。強い揺れに備えてください",
+        "赤い円の内側は既に強い揺れの",
+        "到達した概算範囲です",
+        "黄・橙の円はこれからの予測です",
     ] {
         canvas.draw_text(line, side_x, sy + 4.0, 13.0, "#FFB0A0");
         sy += 22.0;
