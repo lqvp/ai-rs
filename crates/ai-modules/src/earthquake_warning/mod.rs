@@ -284,11 +284,13 @@ async fn post_note_with_file(
 /// 計測値を home+localOnly の独立リプライとして投稿する。
 /// 地震の続報チェインとは無関係の情報ノイズなので公開範囲を絞り、
 /// チェイン対象にもしない (ユーザーの指定仕様)
-async fn post_perf_stats(
+/// 計測リプライは情報ノイズなので投げっぱなしにする — 応答待ち (最悪30s) で
+/// EEW 受信ループの続報・取消処理が遅延するのを防ぐ (レビュー指摘)
+fn spawn_perf_stats(
     ctx: &ModuleContext,
-    reply_to: &str,
-    kind: &str,
-    perf: &RenderPerf,
+    reply_to: String,
+    kind: &'static str,
+    perf: RenderPerf,
     post_ms: u64,
     total_ms: u64,
 ) {
@@ -301,6 +303,20 @@ async fn post_perf_stats(
     if !enabled {
         return;
     }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        post_perf_stats(&ctx, &reply_to, kind, &perf, post_ms, total_ms).await;
+    });
+}
+
+async fn post_perf_stats(
+    ctx: &ModuleContext,
+    reply_to: &str,
+    kind: &str,
+    perf: &RenderPerf,
+    post_ms: u64,
+    total_ms: u64,
+) {
     let render_part = if perf.cache_hit {
         "cache".to_string()
     } else {
@@ -431,7 +447,7 @@ async fn render_and_upload_quake_map(
 async fn render_and_upload_eew_arrival_map(
     ctx: &ModuleContext,
     data: &WolfxEarthquakeData,
-) -> Option<String> {
+) -> (Option<String>, RenderPerf) {
     let enabled = ctx
         .runtime
         .config
@@ -439,7 +455,7 @@ async fn render_and_upload_eew_arrival_map(
         .and_then(|k| k.image_enabled)
         .unwrap_or(true);
     if !enabled {
-        return None;
+        return (None, RenderPerf::default());
     }
     // 強震モニタのオーバーレイは個人利用専用ゲート。
     // 連合を切断した個人 bot でのみ有効化すること (NIED 利用条件)
@@ -463,7 +479,10 @@ async fn render_and_upload_eew_arrival_map(
     };
 
     let render_start = std::time::Instant::now();
-    let png = arrival::render_eew_arrival_map(data, now_ms(), kyoshin_samples.as_deref())?;
+    let Some(png) = arrival::render_eew_arrival_map(data, now_ms(), kyoshin_samples.as_deref())
+    else {
+        return (None, RenderPerf::default());
+    };
     let render_ms = render_start.elapsed().as_millis();
     let upload_start = std::time::Instant::now();
     // EEW は秒を争うので、アップロードが病理的に遅い場合は画像を諦めて
@@ -478,11 +497,11 @@ async fn render_and_upload_eew_arrival_map(
     match upload {
         Err(_) => {
             tracing::warn!("earthquake: eew arrival image upload timed out");
-            None
+            (None, RenderPerf::default())
         }
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "earthquake: eew arrival image upload failed");
-            None
+            (None, RenderPerf::default())
         }
         Ok(Ok(file)) => {
             tracing::info!(
@@ -491,7 +510,14 @@ async fn render_and_upload_eew_arrival_map(
                 kind = "eew_arrival",
                 "earthquake: image timing"
             );
-            Some(file.id)
+            (
+                Some(file.id),
+                RenderPerf {
+                    render_ms: Some(render_ms as u64),
+                    upload_ms: Some(upload_start.elapsed().as_millis() as u64),
+                    cache_hit: false,
+                },
+            )
         }
     }
 }
@@ -592,10 +618,15 @@ async fn process_new_earthquake(
 
     // 波到達予測マップ (画像C): EEW の震源・発生時刻から物理計算で推定する。
     // 初報のみ添付 — 続報で何度も描画・投稿するほどの情報追加はない
-    let file_id = render_and_upload_eew_arrival_map(ctx, data).await;
+    let started = std::time::Instant::now();
+    let (file_id, perf) = render_and_upload_eew_arrival_map(ctx, data).await;
+    let has_image = file_id.is_some();
 
+    let post_start = std::time::Instant::now();
     match post_note_with_file(ctx, &final_message, None, file_id).await {
         Ok(post_id) => {
+            let post_ms = post_start.elapsed().as_millis() as u64;
+            let total_ms = started.elapsed().as_millis() as u64;
             let mut st = state.lock().await;
             st.persisted.last_earthquake_data.insert(
                 data.event_id.clone(),
@@ -606,7 +637,7 @@ async fn process_new_earthquake(
                 EarthquakeEvent {
                     event_id: data.event_id.clone(),
                     initial_post_id: post_id.clone(),
-                    latest_post_id: post_id,
+                    latest_post_id: post_id.clone(),
                     last_update: now_ms(),
                     report_count: 1,
                     last_serial: data.serial,
@@ -616,6 +647,19 @@ async fn process_new_earthquake(
             );
             persist_state(ctx, &st).await;
             tracing::info!(hypocenter = %data.hypocenter, "earthquake: new report posted");
+            drop(st);
+            // 計測リプライ (独立 — チェイン対象にしない)。画像がある場合のみ
+            // (震度速報と同じユーザー仕様)
+            if has_image {
+                spawn_perf_stats(
+                    ctx,
+                    post_id.clone(),
+                    "EEW波到達予測マップ",
+                    perf,
+                    post_ms,
+                    total_ms,
+                );
+            }
         }
         Err(e) => {
             // 初期投稿失敗時はプレースホルダを除去 (TS parity)
@@ -1685,7 +1729,14 @@ async fn handle_p2p_scaleprompt(
             // 計測リプライ (独立 — チェイン対象にしない)
             // ユーザー仕様は「画像を載せた投稿に」なので画像がない投稿には付けない
             if has_image {
-                post_perf_stats(ctx, &post_id, "震度速報マップ", &perf, post_ms, total_ms).await;
+                spawn_perf_stats(
+                    ctx,
+                    post_id.clone(),
+                    "震度速報マップ",
+                    perf,
+                    post_ms,
+                    total_ms,
+                );
             }
         }
         Err(e) => {
@@ -1955,15 +2006,14 @@ async fn handle_p2p_quake_earthquake_data(
             );
             // 計測リプライ (独立 — チェイン対象にしない)。画像がある場合のみ
             if has_image {
-                post_perf_stats(
+                spawn_perf_stats(
                     ctx,
-                    &post_id,
+                    post_id.clone(),
                     "震源・震度情報マップ",
-                    &perf,
+                    perf,
                     post_ms,
                     total_ms,
-                )
-                .await;
+                );
             }
         }
         Err(e) => {
