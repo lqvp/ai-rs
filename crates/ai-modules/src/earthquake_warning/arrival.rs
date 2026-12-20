@@ -6,7 +6,9 @@
 //! 公開出力に関する規約上の問題は生じない。あくまで概算であり、
 //! 実際の地動の到達・揺れの強さを保証するものではない。
 
-use ai_render::japan_map::{draw_base_map_at, MapStyle, Projection, Viewport};
+use ai_render::japan_map::{
+    draw_base_map_at, fill_region_at, find_area_by_name, MapStyle, Projection, Viewport,
+};
 use ai_render::Canvas;
 
 use super::types::WolfxEarthquakeData;
@@ -138,25 +140,52 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
         true,
     );
 
-    // ---- 地図: 最外リングが収まるビューポート
+    // 警報対象地域の解決 — wolfx EEW の WarnArea は細分区域名 (Chiiki) を
+    // 持つので区域ポリゴンに引ける。これも EEW 由来の情報なので公開出力してよい
+    let mut warned_regions: Vec<&ai_render::japan_map::PolygonRegion> = Vec::new();
+    let mut warned_total = 0usize;
+    if let Some(warn_areas) = &data.warn_area {
+        for wa in warn_areas {
+            if wa.chiiki.is_empty() {
+                continue;
+            }
+            warned_total += 1;
+            if let Some(region) = find_area_by_name(&wa.chiiki) {
+                warned_regions.push(region);
+            } else {
+                tracing::warn!(chiiki = %wa.chiiki, "eew-arrival: unknown warn area");
+            }
+        }
+    }
+
+    // ---- 地図: 最外リングと警報地域が収まるビューポート
     let cos_lat = lat.to_radians().cos().max(0.05);
     let pad_deg = outermost / KM_PER_DEG_LAT * 1.15;
     let dlon = outermost / (KM_PER_DEG_LAT * cos_lat) * 1.15;
-    let interest = [
-        (lat + pad_deg, lon - dlon),
-        (lat - pad_deg, lon + dlon),
-        (lat + pad_deg, lon + dlon),
-        (lat - pad_deg, lon - dlon),
+    let mut interest: Vec<(f32, f32)> = vec![
+        ((lat + pad_deg) as f32, (lon - dlon) as f32),
+        ((lat - pad_deg) as f32, (lon + dlon) as f32),
+        ((lat + pad_deg) as f32, (lon + dlon) as f32),
+        ((lat - pad_deg) as f32, (lon - dlon) as f32),
     ];
-    let vp = Viewport::auto_zoom(
-        &interest
-            .iter()
-            .map(|(a, b)| (*a as f32, *b as f32))
-            .collect::<Vec<_>>(),
-    );
+    // 警報地域の範囲もフレームに含める (auto_zoom は min/max のみ見る)
+    for region in &warned_regions {
+        for part in &region.parts {
+            for (plat, plon) in part.iter().step_by(8) {
+                interest.push((*plat, *plon));
+            }
+        }
+    }
+    let vp = Viewport::auto_zoom(&interest);
     let proj = Projection::new(vp, map_w, map_h);
     let mut map_canvas = Canvas::with_background(map_w as u32, map_h as u32, style.sea);
     draw_base_map_at(&mut map_canvas, &proj, &style, 0.0, 0.0);
+
+    // 警報地域を橙の半透明で塗る — 波の円より先に敷いて背景レイヤにする
+    let warned_resolved = warned_regions.len();
+    for region in &warned_regions {
+        fill_region_at(&mut map_canvas, &proj, region, "#FF6800", 44, 0.0, 0.0);
+    }
 
     // 波の到達済みゾーンを半透明で塗る (輪郭だけでなく「既に揺れている」
     // 領域を面で示す)。P波ゾーンを先に敷き、その上に小さい S波ゾーンを重ねる
@@ -277,6 +306,16 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
         );
         sy += 24.0;
     }
+    if warned_total > 0 {
+        canvas.fill_rect(side_x, sy - 12.0, 20.0, 14.0, "#FF6800");
+        let label = if warned_resolved == warned_total {
+            format!("警報対象地域 ({warned_total}区域)")
+        } else {
+            format!("警報対象地域 ({warned_total}区域・うち{warned_resolved}描画)")
+        };
+        canvas.draw_text(&label, side_x + 30.0, sy, 14.0, "#E8EAF0");
+        sy += 24.0;
+    }
     sy += 14.0;
     for line in [
         "円の内側は既に波が到達している",
@@ -377,5 +416,42 @@ mod tests {
         // now が発生時刻より前 (クロックスキュー) でも panic せず描ける
         let png = render_eew_arrival_map(&data, 0).expect("renders");
         assert_eq!(&png[1..4], b"PNG");
+    }
+}
+
+#[cfg(test)]
+mod warn_area_tests {
+    use super::*;
+
+    #[test]
+    fn renders_with_warn_areas() {
+        let mut data: WolfxEarthquakeData = serde_json::from_value(serde_json::json!({
+            "EventID": "20240101161000",
+            "Serial": 3,
+            "OriginTime": "2024/01/01 16:09:45",
+            "AnnouncedTime": "2024/01/01 16:10:00",
+            "Hypocenter": "能登半島沖",
+            "Latitude": 37.5,
+            "Longitude": 137.2,
+            "Depth": 10,
+            "Magnitude": 7.6,
+            "MaxIntensity": "7",
+            "isWarn": true,
+            "WarnArea": [
+                {"Chiiki": "石川県能登", "Shindo1": "6強", "Shindo2": "7"},
+                {"Chiiki": "石川県加賀", "Shindo1": "5強", "Shindo2": "6弱"},
+                {"Chiiki": "富山県西部", "Shindo1": "5弱", "Shindo2": "5強"}
+            ]
+        }))
+        .unwrap();
+        data.serial = 3.0;
+        let origin = super::super::format::parse_jst_date_time(&data.origin_time).unwrap();
+        let now = origin.timestamp_millis() + 15_000;
+        let png = render_eew_arrival_map(&data, now).expect("renders");
+        assert_eq!(&png[1..4], b"PNG");
+        std::fs::write("/tmp/eew_arrival_warn.png", &png).unwrap();
+        // 警報区域名が区域マスタに存在すること (名前空間の互換確認)
+        assert!(ai_render::japan_map::find_area_by_name("石川県能登").is_some());
+        assert!(ai_render::japan_map::find_area_by_name("富山県西部").is_some());
     }
 }
