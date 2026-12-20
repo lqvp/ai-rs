@@ -2430,3 +2430,82 @@ impl Module for EarthquakeWarningModule {
         Ok(MentionResult::Pass)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_p2p_time_works() {
+        let ms = parse_p2p_time_ms("2026/12/18 21:55:00").unwrap();
+        // JST 21:55 = UTC 12:55 — 1分後との差がちょうど 60秒であること
+        let ms2 = parse_p2p_time_ms("2026/12/18 21:56:00").unwrap();
+        assert_eq!(ms2 - ms, 60_000);
+        assert!(ms > 0);
+        assert!(parse_p2p_time_ms("invalid").is_none());
+    }
+
+    fn make_scaleprompt_state(entries: Vec<(&str, ScalepromptPost)>) -> EqState {
+        let mut st = EqState::default();
+        for (k, v) in entries {
+            st.persisted.scaleprompt_posts.insert(k.to_string(), v);
+        }
+        st
+    }
+
+    fn detail_with_time(time: &str) -> P2PQuakeEarthquakeData {
+        serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "code": 551,
+            "earthquake": {
+                "time": time,
+                "maxScale": 30,
+                "hypocenter": {"name": "テスト震源", "depth": 10, "latitude": 35.0, "longitude": 139.0, "magnitude": 4.0}
+            },
+            "issue": {"type": "DetailScale", "time": time, "source": "気象庁"},
+            "points": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn scaleprompt_matching_within_window() {
+        let st = make_scaleprompt_state(vec![(
+            "202612182155",
+            ScalepromptPost {
+                post_id: "note1".into(),
+                posted_at: 0,
+                occurrence_time: "2026/12/18 21:55:00".into(),
+                areas: vec![],
+            },
+        )]);
+        // 5分後の DetailScale はマッチする
+        let data = detail_with_time("2026/12/18 22:00:00");
+        assert_eq!(
+            find_matching_scaleprompt_post(&st, &data),
+            Some("note1".to_string())
+        );
+        // 30分後はマッチしない
+        let data = detail_with_time("2026/12/18 22:25:01");
+        assert_eq!(find_matching_scaleprompt_post(&st, &data), None);
+    }
+
+    #[test]
+    fn scaleprompt_matching_across_hour_boundary() {
+        let st = make_scaleprompt_state(vec![(
+            "202612182359",
+            ScalepromptPost {
+                post_id: "note2".into(),
+                posted_at: 0,
+                occurrence_time: "2026/12/18 23:59:30".into(),
+                areas: vec![],
+            },
+        )]);
+        // 時またぎでも ±10分以内ならマッチする (chrono 実時間比較の効果)
+        let data = detail_with_time("2026/12/19 00:05:00");
+        assert_eq!(
+            find_matching_scaleprompt_post(&st, &data),
+            Some("note2".to_string())
+        );
+    }
+}
