@@ -148,6 +148,32 @@ impl Canvas {
         );
     }
 
+    /// 多角形の半透明塗りつぶし (波到達ゾーンなど)
+    pub fn fill_poly_alpha(&mut self, points: &[(f32, f32)], hex: &str, alpha: u8) {
+        if points.len() < 3 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].0, points[0].1);
+        for (x, y) in &points[1..] {
+            pb.line_to(*x, *y);
+        }
+        pb.close();
+        let Some(path) = pb.finish() else { return };
+        let mut color = parse_hex(hex);
+        color.set_alpha(alpha as f32 / 255.0);
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
     /// 矩形の枠線 (strokeRect 相当)
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, width: f32, hex: &str) {
         let Some(rect) = Rect::from_xywh(x, y, w, h) else {
