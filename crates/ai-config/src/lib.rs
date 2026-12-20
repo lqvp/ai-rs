@@ -908,6 +908,9 @@ pub struct EarthquakeWarningSection {
     pub min_intensity_threshold: Option<i64>,
     /// 震源・震度情報マップ画像の生成・添付 (既定 true)
     pub image_enabled: Option<bool>,
+    /// 計測値を home+localOnly の独立リプライとして投稿する (default true)
+    #[serde(rename = "perfStatsEnabled", default)]
+    pub perf_stats_enabled: Option<bool>,
     /// 震度速報 (ScalePrompt) の投稿 (既定 true — renderer 拡張)
     pub scaleprompt_enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
