@@ -177,7 +177,6 @@ impl PointState {
             self.has_valid_history = true;
         }
     }
-
 }
 
 /// 検出イベント (KyoshinEvent の移植)
