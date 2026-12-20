@@ -67,10 +67,13 @@ jobs:
 
       - name: Compute tags
         id: tags
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          TAGS="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAGS="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ inputs.tag }},${TAGS}"
+          # inputs は run: へ直接展開するとコマンド注入になるため env 経由で受ける
+          TAGS="${REGISTRY}/${IMAGE_NAME}:latest"
+          if [ -n "${TAG_INPUT}" ]; then
+            TAGS="${REGISTRY}/${IMAGE_NAME}:${TAG_INPUT},${TAGS}"
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
