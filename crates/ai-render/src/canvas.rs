@@ -2,7 +2,7 @@
 //! 操作 (fillRect / 線分 stroke / 背景 fill) の最小抽象。
 //! tiny-skia への薄いラッパで、TS 版の描画コードを構造的に移植しやすくする。
 
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{PixmapPaint, Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 pub struct Canvas {
     pixmap: Pixmap,
@@ -196,6 +196,29 @@ impl Canvas {
         };
         self.pixmap
             .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// 別キャンバスの内容を (x, y) に転写する (地図等のオフスクリーン描画用)
+    pub fn blit(&mut self, src: &Canvas, x: i32, y: i32) {
+        let paint = PixmapPaint::default();
+        self.pixmap.draw_pixmap(
+            x,
+            y,
+            src.pixmap.as_ref(),
+            &paint,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// 幅 (blit レイアウト用)
+    pub fn width(&self) -> u32 {
+        self.pixmap.width()
+    }
+
+    /// 高さ
+    pub fn height(&self) -> u32 {
+        self.pixmap.height()
     }
 
     /// 高度な描画 (ポリゴン結合 fill 等) のための生アクセス

@@ -148,7 +148,8 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
     let map_x = 0.0f32;
     let map_y = header_h;
     let map_w = IMAGE_WIDTH as f32 * 0.65;
-    let map_h = IMAGE_HEIGHT as f32 - header_h - footer_h;
+    // マップはキャンバス下端まで使う (フッタは帯を敷いて重ねる)
+    let map_h = IMAGE_HEIGHT as f32 - header_h;
     let side_x = map_w + 16.0;
     let side_w = IMAGE_WIDTH as f32 - side_x - 16.0;
 
@@ -186,13 +187,12 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
         }
     }
 
-    // ---- 地図
+    // ---- 地図 (オフスクリーンに描いてから転写 — 投影範囲外の陸地が
+    // ヘッダ等に はみ出さないよう、マップ矩形で自然にクリップされる)
     let vp = compute_viewport(data, &points);
     let proj = Projection::new(vp, map_w, map_h);
-    // 海はキャンバス下端まで延長し、フッタをその上に重ねる
-    // (map_h 止まりだと下端に地図と背景のシームが見える)
-    canvas.fill_rect(map_x, map_y, map_w, IMAGE_HEIGHT as f32 - map_y, style.sea);
-    draw_base_map_at(&mut canvas, &proj, &style, map_x, map_y);
+    let mut map_canvas = Canvas::with_background(map_w as u32, map_h as u32, style.sea);
+    draw_base_map_at(&mut map_canvas, &proj, &style, 0.0, 0.0);
 
     // 震度ドット (昇順ソート — 強い震度ほど後から描いて上に乗せる)
     let mut sorted: Vec<&ResolvedPoint> = points.iter().collect();
@@ -210,31 +210,31 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
             continue;
         };
         let (x, y) = proj.project(lat, lon);
-        let (x, y) = (x + map_x, y + map_y);
-        if x < map_x || x > map_x + map_w || y < map_y || y > map_y + map_h {
+        if x < 0.0 || x > map_w || y < 0.0 || y > map_h {
             continue;
         }
         if p.intensity == Intensity::Estimated5LowerOrMore {
-            canvas.fill_circle(x, y, dot_r, "#FFFFFF");
-            canvas.fill_circle(x, y, dot_r - 1.5, p.intensity.color());
+            map_canvas.fill_circle(x, y, dot_r, "#FFFFFF");
+            map_canvas.fill_circle(x, y, dot_r - 1.5, p.intensity.color());
         } else {
-            canvas.fill_circle(x, y, dot_r, p.intensity.color());
+            map_canvas.fill_circle(x, y, dot_r, p.intensity.color());
         }
         if p.intensity.rank() >= 5 {
-            canvas.stroke_circle(x, y, dot_r, 1.2, "#FFFFFF");
+            map_canvas.stroke_circle(x, y, dot_r, 1.2, "#FFFFFF");
         }
     }
 
     // 震央 × マーク (最前面)
     if let Some(hypo) = &eq.hypocenter {
         let (hx, hy) = proj.project(hypo.latitude as f32, hypo.longitude as f32);
-        let (hx, hy) = (hx + map_x, hy + map_y);
         let s = 9.0f32;
-        canvas.stroke_line(hx - s, hy - s, hx + s, hy + s, 5.0, "#FFFFFF");
-        canvas.stroke_line(hx - s, hy + s, hx + s, hy - s, 5.0, "#FFFFFF");
-        canvas.stroke_line(hx - s, hy - s, hx + s, hy + s, 2.5, "#FF2020");
-        canvas.stroke_line(hx - s, hy + s, hx + s, hy - s, 2.5, "#FF2020");
+        map_canvas.stroke_line(hx - s, hy - s, hx + s, hy + s, 5.0, "#FFFFFF");
+        map_canvas.stroke_line(hx - s, hy + s, hx + s, hy - s, 5.0, "#FFFFFF");
+        map_canvas.stroke_line(hx - s, hy - s, hx + s, hy + s, 2.5, "#FF2020");
+        map_canvas.stroke_line(hx - s, hy + s, hx + s, hy - s, 2.5, "#FF2020");
     }
+    // オフスクリーンの地図を本キャンバスへ転写 (クリップ済み)
+    canvas.blit(&map_canvas, map_x as i32, map_y as i32);
 
     // ---- サイドパネル
     let mut sy = header_h + 16.0;
@@ -423,7 +423,7 @@ pub fn render_scaleprompt_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> 
     let map_x = 0.0f32;
     let map_y = header_h;
     let map_w = IMAGE_WIDTH as f32 * 0.65;
-    let map_h = IMAGE_HEIGHT as f32 - header_h - footer_h;
+    let map_h = IMAGE_HEIGHT as f32 - header_h;
     let side_x = map_w + 16.0;
     let side_w = IMAGE_WIDTH as f32 - side_x - 16.0;
 
@@ -466,14 +466,15 @@ pub fn render_scaleprompt_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> 
     // (点数が多いが auto_zoom は min/max のみ見るので問題ない)
     let vp = Viewport::auto_zoom(&interest);
     let proj = Projection::new(vp, map_w, map_h);
-    canvas.fill_rect(map_x, map_y, map_w, IMAGE_HEIGHT as f32 - map_y, style.sea);
-    draw_base_map_at(&mut canvas, &proj, &style, map_x, map_y);
+    let mut map_canvas = Canvas::with_background(map_w as u32, map_h as u32, style.sea);
+    draw_base_map_at(&mut map_canvas, &proj, &style, 0.0, 0.0);
 
     // 区域の塗り分け (震度昇順 — 強い震度を上に)
     colored.sort_by_key(|(_, i)| i.rank());
     for (region, inten) in &colored {
-        fill_region_at(&mut canvas, &proj, region, inten.color(), 200, map_x, map_y);
+        fill_region_at(&mut map_canvas, &proj, region, inten.color(), 200, 0.0, 0.0);
     }
+    canvas.blit(&map_canvas, map_x as i32, map_y as i32);
 
     // ---- サイドパネル
     let mut sy = header_h + 16.0;
