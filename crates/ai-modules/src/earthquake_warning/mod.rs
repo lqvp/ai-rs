@@ -284,11 +284,13 @@ async fn post_note_with_file(
 /// 計測値を home+localOnly の独立リプライとして投稿する。
 /// 地震の続報チェインとは無関係の情報ノイズなので公開範囲を絞り、
 /// チェイン対象にもしない (ユーザーの指定仕様)
-async fn post_perf_stats(
+/// 計測リプライは情報ノイズなので投げっぱなしにする — 応答待ち (最悪30s) で
+/// EEW 受信ループの続報・取消処理が遅延するのを防ぐ (レビュー指摘)
+fn spawn_perf_stats(
     ctx: &ModuleContext,
-    reply_to: &str,
-    kind: &str,
-    perf: &RenderPerf,
+    reply_to: String,
+    kind: &'static str,
+    perf: RenderPerf,
     post_ms: u64,
     total_ms: u64,
 ) {
@@ -301,6 +303,20 @@ async fn post_perf_stats(
     if !enabled {
         return;
     }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        post_perf_stats(&ctx, &reply_to, kind, &perf, post_ms, total_ms).await;
+    });
+}
+
+async fn post_perf_stats(
+    ctx: &ModuleContext,
+    reply_to: &str,
+    kind: &str,
+    perf: &RenderPerf,
+    post_ms: u64,
+    total_ms: u64,
+) {
     let render_part = if perf.cache_hit {
         "cache".to_string()
     } else {
@@ -635,15 +651,14 @@ async fn process_new_earthquake(
             // 計測リプライ (独立 — チェイン対象にしない)。画像がある場合のみ
             // (震度速報と同じユーザー仕様)
             if has_image {
-                post_perf_stats(
+                spawn_perf_stats(
                     ctx,
-                    &post_id,
+                    post_id.clone(),
                     "EEW波到達予測マップ",
-                    &perf,
+                    perf,
                     post_ms,
                     total_ms,
-                )
-                .await;
+                );
             }
         }
         Err(e) => {
@@ -1714,7 +1729,14 @@ async fn handle_p2p_scaleprompt(
             // 計測リプライ (独立 — チェイン対象にしない)
             // ユーザー仕様は「画像を載せた投稿に」なので画像がない投稿には付けない
             if has_image {
-                post_perf_stats(ctx, &post_id, "震度速報マップ", &perf, post_ms, total_ms).await;
+                spawn_perf_stats(
+                    ctx,
+                    post_id.clone(),
+                    "震度速報マップ",
+                    perf,
+                    post_ms,
+                    total_ms,
+                );
             }
         }
         Err(e) => {
@@ -1984,15 +2006,14 @@ async fn handle_p2p_quake_earthquake_data(
             );
             // 計測リプライ (独立 — チェイン対象にしない)。画像がある場合のみ
             if has_image {
-                post_perf_stats(
+                spawn_perf_stats(
                     ctx,
-                    &post_id,
+                    post_id.clone(),
                     "震源・震度情報マップ",
-                    &perf,
+                    perf,
                     post_ms,
                     total_ms,
-                )
-                .await;
+                );
             }
         }
         Err(e) => {
