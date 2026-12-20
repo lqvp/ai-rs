@@ -12,6 +12,27 @@ pub struct PresenceReactionConfig {
     pub searching_emoji: Option<String>,
 }
 
+impl PresenceReactionConfig {
+    /// config の aichat.presenceReaction セクションから構築
+    pub fn from_config(config: &ai_config::Config) -> Self {
+        Self {
+            enabled: config.aichat_presence_reaction().and_then(|s| s.enabled),
+            delay_ms: config
+                .aichat_presence_reaction()
+                .and_then(|s| s.delay_ms)
+                .map(|v| v as u64),
+            thinking_emoji: config
+                .aichat_presence_reaction()
+                .and_then(|s| s.thinking_emoji.as_deref())
+                .map(|s| s.to_string()),
+            searching_emoji: config
+                .aichat_presence_reaction()
+                .and_then(|s| s.searching_emoji.as_deref())
+                .map(|s| s.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalReactionReplacement {
     AlreadyPresent,

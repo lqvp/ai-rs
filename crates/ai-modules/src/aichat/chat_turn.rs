@@ -200,6 +200,16 @@ pub(super) fn spawn_memory_extraction(
     });
 }
 
+/// ターン内のツール executor 群 (TS index.ts parity)。
+/// LLM 生成に渡す misskey/memory/capability の各実行クロージャと
+/// private memory 漏えい検査シンクを束ねる。
+pub(super) struct TurnExecutors {
+    pub misskey: ToolExecBox,
+    pub memory: Option<ToolExecBox>,
+    pub capability: Option<ToolExecBox>,
+    pub private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
 /// オーケストレーター capability runtime + ツールspec の構築
 /// (TS getModuleCapabilityRuntime parity)。orchestrator.enabled 時だけ
 /// モジュール capability を LLM ツールとして公開する。
@@ -503,6 +513,297 @@ impl AichatModule {
             }
         }
         result
+    }
+
+    /// affinity/memory のプロンプトコンテキスト構築 (TS ChatHandler parity)
+    async fn build_affinity_memory_context(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        raw_text: &str,
+        is_master: bool,
+        now_ms: i64,
+    ) -> (String, String) {
+        let query_hint: String = raw_text.chars().take(200).collect();
+        {
+            let guard = self.state.lock().await;
+            let mut affinity_text = String::new();
+            let mut memory_text = String::new();
+            if let Some(state) = guard.as_ref() {
+                let user_ref = super::affinity_store::AffinityUserRef {
+                    id: Some(msg.user_id.clone()),
+                    username: msg.username.clone(),
+                    host: msg.host.clone(),
+                    is_bot: false,
+                };
+                let entry = state
+                    .affinity_store
+                    .get_entry(&user_ref, is_master, None)
+                    .await;
+                let ignore_threshold = ctx
+                    .runtime
+                    .config
+                    .aichat_affinity()
+                    .and_then(|s| s.ignore_threshold)
+                    .unwrap_or(-30);
+                affinity_text = super::affinity_store::format_affinity_prompt_context(
+                    &entry,
+                    is_master,
+                    ignore_threshold,
+                );
+                if let Some(store) = &state.memory_store {
+                    memory_text = super::memory::memory_context::build_memory_prompt_context(
+                        store,
+                        &super::memory::memory_context::BuildMemoryContextOptions {
+                            user_id: msg.user_id.clone(),
+                            query_text: query_hint.clone(),
+                            max_user_entries: ctx
+                                .runtime
+                                .config
+                                .aichat_memory()
+                                .and_then(|s| s.max_injected_user_entries)
+                                .unwrap_or(4)
+                                as usize,
+                            max_observations: ctx
+                                .runtime
+                                .config
+                                .aichat_memory()
+                                .and_then(|s| s.max_injected_observations)
+                                .unwrap_or(2)
+                                as usize,
+                            include_private: msg.is_chat,
+                            now: now_ms,
+                        },
+                    )
+                    .await;
+                }
+            }
+            (affinity_text, memory_text)
+        }
+    }
+
+    /// TurnExecutors の構築 — 各 executor クロージャは入力を即座にクローンするため
+    /// future は 'static (TS parity)。
+    #[allow(clippy::too_many_arguments)]
+    async fn build_turn_executors(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        presence_signaler: &Arc<super::presence_signaler::PresenceSignaler>,
+        step2_audit: &Arc<super::step2_audit::Step2AuditCoordinator>,
+        presence_cfg: &super::presence_signaler::PresenceReactionConfig,
+        allow_reaction: bool,
+        capability_state: &Option<Arc<ai_core::capability::CapabilityRuntime>>,
+    ) -> TurnExecutors {
+        let allow_reaction_exec = allow_reaction;
+        // misskey ツール executor — api クライアントを包む (TS parity)。
+        // 入力を即座にクローンするため future は 'static
+        let api_for_exec = ctx.runtime.api.clone();
+        let presence_for_exec = presence_signaler.clone();
+        let step2_for_exec = step2_audit.clone();
+        let presence_cfg_for_exec = super::presence_signaler::PresenceReactionConfig {
+            enabled: presence_cfg.enabled,
+            delay_ms: presence_cfg.delay_ms,
+            thinking_emoji: presence_cfg.thinking_emoji.clone(),
+            searching_emoji: presence_cfg.searching_emoji.clone(),
+        };
+        let note_id_for_exec = msg.id.clone();
+        let is_chat_for_exec = msg.is_chat;
+        let api_for_presence = ctx.runtime.api.clone();
+        let misskey_exec = move |name: &str, arguments: &str| {
+            let api = api_for_exec.clone();
+            let name = name.to_string();
+            let arguments = arguments.to_string();
+            let presence = presence_for_exec.clone();
+            let step2 = step2_for_exec.clone();
+            let presence_cfg = super::presence_signaler::PresenceReactionConfig {
+                enabled: presence_cfg_for_exec.enabled,
+                delay_ms: presence_cfg_for_exec.delay_ms,
+                thinking_emoji: presence_cfg_for_exec.thinking_emoji.clone(),
+                searching_emoji: presence_cfg_for_exec.searching_emoji.clone(),
+            };
+            let note_id2 = note_id_for_exec.clone();
+            let api2 = api_for_presence.clone();
+            let fut = async move {
+                // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
+                presence.on_tool_call_start(
+                    &note_id2,
+                    is_chat_for_exec,
+                    &name,
+                    &presence_cfg,
+                    super::step2_audit::build_presence_api_call(api2.clone()),
+                );
+                let result = super::misskey_tools::execute_misskey_tool_call(
+                    &name,
+                    &arguments,
+                    allow_reaction_exec,
+                    move |endpoint: String, params: serde_json::Value| {
+                        let api = api.clone();
+                        async move {
+                            api.api::<serde_json::Value>(&endpoint, &params, false)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await;
+                // ツール経由のリアクション成功を記録し Step2 の二重リアクションを防ぐ
+                // (TS markToolReacted parity)
+                if name == super::misskey_tools::MISSKEY_TOOL_CREATE_REACTION
+                    && !result.starts_with("Error")
+                {
+                    if let Some(target_note) = serde_json::from_str::<serde_json::Value>(&arguments)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("noteId")
+                                .or_else(|| v.get("note_id"))
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.to_string())
+                        })
+                    {
+                        step2
+                            .mark_tool_reacted(&target_note, chrono::Utc::now().timestamp_millis())
+                            .await;
+                    }
+                }
+                result
+            };
+            Box::pin(fut)
+                as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+        };
+
+        // memory ツール executor (TS index.ts parity — affinity/memory 両方のopt-outを確認)
+        let memory_exec_opt: Option<(
+            super::memory::memory_store::AichatMemoryStore,
+            Arc<super::affinity_store::AffinityStore>,
+        )> = {
+            let guard = self.state.lock().await;
+            guard.as_ref().and_then(|state| {
+                state
+                    .memory_store
+                    .clone()
+                    .map(|ms| (ms, state.affinity_store.clone()))
+            })
+        };
+        // private memory 漏えい検査の共有シンク (TS onPrivateMemoriesRead parity)
+        let private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let memory_exec = memory_exec_opt
+            .as_ref()
+            .map(|(store, affinity)| -> ToolExecBox {
+                let store = store.clone();
+                let affinity = affinity.clone();
+                let sink = private_memory_sink.clone();
+                let closure_inner = move |name: &str, arguments: &str| {
+                    let store = store.clone();
+                    let affinity = affinity.clone();
+                    let sink = sink.clone();
+                    let name = name.to_string();
+                    let arguments = arguments.to_string();
+                    let fut = async move {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        // OpenaiToolCall を再構築して executor に渡す
+                        let call = super::types::OpenaiToolCall {
+                            id: format!("memory-{now}"),
+                            r#type: "function".to_string(),
+                            function: super::types::OpenaiToolCallFunction {
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                            },
+                        };
+                        // user参照解決 — 引数JSONから user を読み取り affinity で解決
+                        let user_ref_str = serde_json::from_str::<serde_json::Value>(&arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("user")
+                                    .and_then(|u| u.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .unwrap_or_default();
+                        let affinity2 = affinity.clone();
+                        let resolve_fut = async move {
+                            affinity2.resolve_user_reference(&user_ref_str).await.map(
+                                |(user_id, acct)| {
+                                    super::memory::memory_tools::MemoryToolUserResolution {
+                                        user_id,
+                                        acct: Some(acct),
+                                    }
+                                },
+                            )
+                        };
+                        let store2 = store.clone();
+                        let user_id_for_optout =
+                            serde_json::from_str::<serde_json::Value>(&arguments)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("user")
+                                        .and_then(|u| u.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_default();
+                        let affinity3 = affinity.clone();
+                        let optout_fut = async move {
+                            // userId 解決が必要 — 解決できなければ opted-out 扱いしない
+                            if let Some((uid, _)) =
+                                affinity3.resolve_user_reference(&user_id_for_optout).await
+                            {
+                                store2.is_memory_opted_out(&uid).await
+                                    || affinity3.is_user_opted_out(&uid).await
+                            } else {
+                                false
+                            }
+                        };
+                        super::memory::memory_tools::execute_memory_tool_call(
+                            &call,
+                            &store,
+                            resolve_fut,
+                            optout_fut,
+                            move |private_contents: Vec<String>| {
+                                // 同期コールバック — try_lock で即時記録する
+                                // (読み手は生成完了後のみロックするため実質競合しない。
+                                //  spawn だと漏えい検査との間にレースが生じる)
+                                if let Ok(mut guard) = sink.try_lock() {
+                                    guard.extend(private_contents);
+                                }
+                            },
+                            now,
+                        )
+                        .await
+                    };
+                    Box::pin(fut)
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = String> + Send + 'static>,
+                        >
+                };
+                Box::new(closure_inner)
+            });
+
+        // capability 実行クロージャ — runtime を Arc 共有しターン内状態を保持する
+        type CapExec = dyn Fn(
+                &str,
+                &str,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+            + Send
+            + Sync;
+        let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
+            let rt = rt.clone();
+            Box::new(move |name: &str, args: &str| {
+                let rt = rt.clone();
+                let name = name.to_string();
+                let args = args.to_string();
+                Box::pin(async move { rt.execute(&name, &args).await })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
+            }) as Box<CapExec>
+        });
+
+        TurnExecutors {
+            misskey: Box::new(misskey_exec),
+            memory: memory_exec,
+            capability: capability_exec,
+            private_memory_sink,
+        }
     }
 
     /// 確認待ち Misskey 操作の消費 (TS handleConfirmedMisskeyAction parity)。
@@ -967,31 +1268,9 @@ impl AichatModule {
             .map(|f| f.love() as f64);
 
         // presence 思考中リアクション (TS P-03 parity — 非チャットのみ)
-        let presence_cfg = super::presence_signaler::PresenceReactionConfig {
-            enabled: ctx
-                .runtime
-                .config
-                .aichat_presence_reaction()
-                .and_then(|s| s.enabled),
-            delay_ms: ctx
-                .runtime
-                .config
-                .aichat_presence_reaction()
-                .and_then(|s| s.delay_ms)
-                .map(|v| v as u64),
-            thinking_emoji: ctx
-                .runtime
-                .config
-                .aichat_presence_reaction()
-                .and_then(|s| s.thinking_emoji.as_deref())
-                .map(|s| s.to_string()),
-            searching_emoji: ctx
-                .runtime
-                .config
-                .aichat_presence_reaction()
-                .and_then(|s| s.searching_emoji.as_deref())
-                .map(|s| s.to_string()),
-        };
+        let presence_cfg =
+            super::presence_signaler::PresenceReactionConfig::from_config(&ctx.runtime.config);
+
         if !msg.is_chat {
             presence_signaler.start_thinking(
                 &msg.id,
@@ -1003,62 +1282,9 @@ impl AichatModule {
 
         // affinity/memory コンテキストの構築 (TS ChatHandler parity)
         let raw_text = msg.text.clone().unwrap_or_default();
-        let query_hint: String = raw_text.chars().take(200).collect();
-        let (affinity_context, memory_context) = {
-            let guard = self.state.lock().await;
-            let mut affinity_text = String::new();
-            let mut memory_text = String::new();
-            if let Some(state) = guard.as_ref() {
-                let user_ref = super::affinity_store::AffinityUserRef {
-                    id: Some(msg.user_id.clone()),
-                    username: msg.username.clone(),
-                    host: msg.host.clone(),
-                    is_bot: false,
-                };
-                let entry = state
-                    .affinity_store
-                    .get_entry(&user_ref, is_master, None)
-                    .await;
-                let ignore_threshold = ctx
-                    .runtime
-                    .config
-                    .aichat_affinity()
-                    .and_then(|s| s.ignore_threshold)
-                    .unwrap_or(-30);
-                affinity_text = super::affinity_store::format_affinity_prompt_context(
-                    &entry,
-                    is_master,
-                    ignore_threshold,
-                );
-                if let Some(store) = &state.memory_store {
-                    memory_text = super::memory::memory_context::build_memory_prompt_context(
-                        store,
-                        &super::memory::memory_context::BuildMemoryContextOptions {
-                            user_id: msg.user_id.clone(),
-                            query_text: query_hint.clone(),
-                            max_user_entries: ctx
-                                .runtime
-                                .config
-                                .aichat_memory()
-                                .and_then(|s| s.max_injected_user_entries)
-                                .unwrap_or(4)
-                                as usize,
-                            max_observations: ctx
-                                .runtime
-                                .config
-                                .aichat_memory()
-                                .and_then(|s| s.max_injected_observations)
-                                .unwrap_or(2)
-                                as usize,
-                            include_private: msg.is_chat,
-                            now: now_ms,
-                        },
-                    )
-                    .await;
-                }
-            }
-            (affinity_text, memory_text)
-        };
+        let (affinity_context, memory_context) = self
+            .build_affinity_memory_context(ctx, msg, &raw_text, is_master, now_ms)
+            .await;
 
         // turn notice の合成 (TS parity — 割り込み/スレッド返信のシステム補足)
         let mut notices: Vec<&str> = Vec::new();
@@ -1265,189 +1491,17 @@ impl AichatModule {
             }
         }
 
-        // misskey ツール executor — api クライアントを包む (TS parity)。
-        // 入力を即座にクローンするため future は 'static
-        let api_for_exec = ctx.runtime.api.clone();
-        let allow_reaction_exec = provider_ctx.misskey_allow_reaction;
-        let presence_for_exec = presence_signaler.clone();
-        let step2_for_exec = step2_audit.clone();
-        let presence_cfg_for_exec = super::presence_signaler::PresenceReactionConfig {
-            enabled: presence_cfg.enabled,
-            delay_ms: presence_cfg.delay_ms,
-            thinking_emoji: presence_cfg.thinking_emoji.clone(),
-            searching_emoji: presence_cfg.searching_emoji.clone(),
-        };
-        let note_id_for_exec = msg.id.clone();
-        let is_chat_for_exec = msg.is_chat;
-        let api_for_presence = ctx.runtime.api.clone();
-        let misskey_exec = move |name: &str, arguments: &str| {
-            let api = api_for_exec.clone();
-            let name = name.to_string();
-            let arguments = arguments.to_string();
-            let presence = presence_for_exec.clone();
-            let step2 = step2_for_exec.clone();
-            let presence_cfg = super::presence_signaler::PresenceReactionConfig {
-                enabled: presence_cfg_for_exec.enabled,
-                delay_ms: presence_cfg_for_exec.delay_ms,
-                thinking_emoji: presence_cfg_for_exec.thinking_emoji.clone(),
-                searching_emoji: presence_cfg_for_exec.searching_emoji.clone(),
-            };
-            let note_id2 = note_id_for_exec.clone();
-            let api2 = api_for_presence.clone();
-            let fut = async move {
-                // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
-                presence.on_tool_call_start(
-                    &note_id2,
-                    is_chat_for_exec,
-                    &name,
-                    &presence_cfg,
-                    super::step2_audit::build_presence_api_call(api2.clone()),
-                );
-                let result = super::misskey_tools::execute_misskey_tool_call(
-                    &name,
-                    &arguments,
-                    allow_reaction_exec,
-                    move |endpoint: String, params: serde_json::Value| {
-                        let api = api.clone();
-                        async move {
-                            api.api::<serde_json::Value>(&endpoint, &params, false)
-                                .await
-                                .map_err(|e| e.to_string())
-                        }
-                    },
-                )
-                .await;
-                // ツール経由のリアクション成功を記録し Step2 の二重リアクションを防ぐ
-                // (TS markToolReacted parity)
-                if name == super::misskey_tools::MISSKEY_TOOL_CREATE_REACTION
-                    && !result.starts_with("Error")
-                {
-                    if let Some(target_note) = serde_json::from_str::<serde_json::Value>(&arguments)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("noteId")
-                                .or_else(|| v.get("note_id"))
-                                .and_then(|x| x.as_str())
-                                .map(|s| s.to_string())
-                        })
-                    {
-                        step2
-                            .mark_tool_reacted(&target_note, chrono::Utc::now().timestamp_millis())
-                            .await;
-                    }
-                }
-                result
-            };
-            Box::pin(fut)
-                as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
-        };
-
-        // memory ツール executor (TS index.ts parity — affinity/memory 両方のopt-outを確認)
-        let memory_exec_opt: Option<(
-            super::memory::memory_store::AichatMemoryStore,
-            Arc<super::affinity_store::AffinityStore>,
-        )> = {
-            let guard = self.state.lock().await;
-            guard.as_ref().and_then(|state| {
-                state
-                    .memory_store
-                    .clone()
-                    .map(|ms| (ms, state.affinity_store.clone()))
-            })
-        };
-        // private memory 漏えい検査の共有シンク (TS onPrivateMemoriesRead parity)
-        let private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        let memory_exec = memory_exec_opt
-            .as_ref()
-            .map(|(store, affinity)| -> ToolExecBox {
-                let store = store.clone();
-                let affinity = affinity.clone();
-                let sink = private_memory_sink.clone();
-                let closure_inner = move |name: &str, arguments: &str| {
-                    let store = store.clone();
-                    let affinity = affinity.clone();
-                    let sink = sink.clone();
-                    let name = name.to_string();
-                    let arguments = arguments.to_string();
-                    let fut = async move {
-                        let now = chrono::Utc::now().timestamp_millis();
-                        // OpenaiToolCall を再構築して executor に渡す
-                        let call = super::types::OpenaiToolCall {
-                            id: format!("memory-{now}"),
-                            r#type: "function".to_string(),
-                            function: super::types::OpenaiToolCallFunction {
-                                name: name.clone(),
-                                arguments: arguments.clone(),
-                            },
-                        };
-                        // user参照解決 — 引数JSONから user を読み取り affinity で解決
-                        let user_ref_str = serde_json::from_str::<serde_json::Value>(&arguments)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("user")
-                                    .and_then(|u| u.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .unwrap_or_default();
-                        let affinity2 = affinity.clone();
-                        let resolve_fut = async move {
-                            affinity2.resolve_user_reference(&user_ref_str).await.map(
-                                |(user_id, acct)| {
-                                    super::memory::memory_tools::MemoryToolUserResolution {
-                                        user_id,
-                                        acct: Some(acct),
-                                    }
-                                },
-                            )
-                        };
-                        let store2 = store.clone();
-                        let user_id_for_optout =
-                            serde_json::from_str::<serde_json::Value>(&arguments)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("user")
-                                        .and_then(|u| u.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                                .unwrap_or_default();
-                        let affinity3 = affinity.clone();
-                        let optout_fut = async move {
-                            // userId 解決が必要 — 解決できなければ opted-out 扱いしない
-                            if let Some((uid, _)) =
-                                affinity3.resolve_user_reference(&user_id_for_optout).await
-                            {
-                                store2.is_memory_opted_out(&uid).await
-                                    || affinity3.is_user_opted_out(&uid).await
-                            } else {
-                                false
-                            }
-                        };
-                        super::memory::memory_tools::execute_memory_tool_call(
-                            &call,
-                            &store,
-                            resolve_fut,
-                            optout_fut,
-                            move |private_contents: Vec<String>| {
-                                // 同期コールバック — try_lock で即時記録する
-                                // (読み手は生成完了後のみロックするため実質競合しない。
-                                //  spawn だと漏えい検査との間にレースが生じる)
-                                if let Ok(mut guard) = sink.try_lock() {
-                                    guard.extend(private_contents);
-                                }
-                            },
-                            now,
-                        )
-                        .await
-                    };
-                    Box::pin(fut)
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = String> + Send + 'static>,
-                        >
-                };
-                Box::new(closure_inner)
-            });
+        let executors = self
+            .build_turn_executors(
+                ctx,
+                msg,
+                &presence_signaler,
+                &step2_audit,
+                &presence_cfg,
+                provider_ctx.misskey_allow_reaction,
+                &capability_state,
+            )
+            .await;
 
         // 生成前にセッションを永続化 (TS parity — 初回生成中の割り込みも
         // 同じセッションへ乗せるため、応答完了を待たずに保存する。
@@ -1460,42 +1514,23 @@ impl AichatModule {
 
         // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
         let cancel_token = self.turn_controller.begin_generation(&turn_key).await;
-        // capability 実行クロージャ — runtime を Arc 共有しターン内状態を保持する
-        type CapExec = dyn Fn(
-                &str,
-                &str,
-            )
-                -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
-            + Send
-            + Sync;
-        let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
-            let rt = rt.clone();
-            Box::new(move |name: &str, args: &str| {
-                let rt = rt.clone();
-                let name = name.to_string();
-                let args = args.to_string();
-                Box::pin(async move { rt.execute(&name, &args).await })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
-            }) as Box<CapExec>
-        });
-
         let gen_future = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
             &files,
             &provider_ctx,
             if memory_tools_enabled {
-                memory_exec.as_deref()
+                executors.memory.as_deref()
             } else {
                 None
             },
             if misskey_tools_enabled {
-                Some(&misskey_exec)
+                Some(executors.misskey.as_ref())
             } else {
                 None
             },
-            capability_exec.as_deref(),
-            &private_memory_sink,
+            executors.capability.as_deref(),
+            &executors.private_memory_sink,
         );
         let gen_result = tokio::select! {
             biased;
