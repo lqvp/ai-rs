@@ -140,7 +140,15 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
     // S波の未来リング (外側から描いて現在圏を最前面に)
     let ring_colors = ["#FFD040", "#FF9020", "#FF5040"];
     for (i, radius) in s_rings.iter().enumerate().rev() {
-        project_ring(&mut map_canvas, &proj, lat, lon, *radius, 2.0, ring_colors[i]);
+        project_ring(
+            &mut map_canvas,
+            &proj,
+            lat,
+            lon,
+            *radius,
+            2.0,
+            ring_colors[i],
+        );
     }
     // P波の現在位置 (細線)
     project_ring(&mut map_canvas, &proj, lat, lon, p_now, 1.5, "#40C8FF");
@@ -214,11 +222,7 @@ pub fn render_eew_arrival_map(data: &WolfxEarthquakeData, now_ms: i64) -> Option
     );
     sy += 32.0;
     canvas.draw_text(
-        &format!(
-            "発生: {} / 経過 約{}秒",
-            data.origin_time,
-            elapsed_s as i64
-        ),
+        &format!("発生: {} / 経過 約{}秒", data.origin_time, elapsed_s as i64),
         side_x,
         sy + 8.0,
         15.0,
