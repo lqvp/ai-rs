@@ -70,9 +70,7 @@ fn ensure_biz_fonts() -> bool {
 
 /// fontdb の face から最初のファミリ名を取り出す
 fn first_family_of_new_faces(db: &fontdb::Database, before: usize) -> Option<String> {
-    db.faces()
-        .skip(before)
-        .next()
+    db.faces().nth(before)
         .and_then(|f| f.families.first().map(|(name, _)| name.clone()))
 }
 
