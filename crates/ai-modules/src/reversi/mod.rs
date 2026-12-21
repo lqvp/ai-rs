@@ -208,7 +208,7 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
                         if let Some(game) = game {
                             let _ = cmd_tx.send(back::SessionCommand::Started { game }).await;
                         } else {
-                            tracing::warn!("reversi: started event without parseable game")
+                            tracing::warn!("reversi: started event without parseable game");
                         }
                     }
                     "ended" => {
