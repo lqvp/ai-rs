@@ -90,6 +90,9 @@ pub struct EarthquakeInfoEvent {
     pub last_update: i64,
     #[serde(rename = "suppressedByDetail", default)]
     pub suppressed_by_detail: bool,
+    /// 投稿前の Wolfx fallback signature。再起動時の再予約判定にだけ使う
+    #[serde(rename = "fallbackPendingSignature", default)]
+    pub fallback_pending_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -937,9 +940,11 @@ fn apply_earthquake_info_baseline(
             .earthquake_info_events
             .get(&entry.event_id)
             .cloned();
-        let resume_pending = existing
-            .as_ref()
-            .is_some_and(|event| should_resume_wolfx_fallback(event, now));
+        let current_signature = earthquake_info_signature(entry);
+        let resume_pending = existing.as_ref().is_some_and(|event| {
+            should_resume_wolfx_fallback(event, now)
+                && event.fallback_pending_signature.as_deref() == Some(current_signature.as_str())
+        });
         if resume_pending {
             reschedule.push(entry.clone());
         }
@@ -950,7 +955,7 @@ fn apply_earthquake_info_baseline(
                 signature: if resume_pending {
                     String::new()
                 } else {
-                    earthquake_info_signature(entry)
+                    current_signature
                 },
                 initial_post_id: existing
                     .as_ref()
@@ -960,6 +965,13 @@ fn apply_earthquake_info_baseline(
                 suppressed_by_detail: existing
                     .as_ref()
                     .map_or(detail_post_id.is_some(), |e| e.suppressed_by_detail),
+                fallback_pending_signature: if resume_pending {
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.fallback_pending_signature.clone())
+                } else {
+                    None
+                },
             },
         );
     }
@@ -1175,7 +1187,7 @@ fn is_latest_fallback_sequence(st: &EqState, event_id: &str, seq: u64) -> bool {
 }
 
 fn should_resume_wolfx_fallback(event: &EarthquakeInfoEvent, now: i64) -> bool {
-    event.initial_post_id.is_none()
+    event.fallback_pending_signature.is_some()
         && !event.suppressed_by_detail
         && now.saturating_sub(event.last_update) <= WOLFX_INFO_FALLBACK_RESUME_WINDOW_MS
 }
@@ -1253,9 +1265,24 @@ async fn schedule_wolfx_info_fallback(
         return;
     };
     {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
         if st.persisted.p2p_info_posted_keys.contains_key(&p2p_key) {
             return;
+        }
+        let marked_pending =
+            if let Some(event) = st.persisted.earthquake_info_events.get_mut(&entry.event_id) {
+                if event.signature == signature {
+                    event.fallback_pending_signature = Some(signature.clone());
+                    event.last_update = now_ms();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+        if marked_pending {
+            persist_state(ctx, &st).await;
         }
     }
     let generation_key = format!("{}|{}", entry.event_id, entry.title);
@@ -1291,7 +1318,7 @@ async fn run_wolfx_info_fallback(
         seq,
     } = task;
     let should_post = {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
         if st.wolfx_info_fallback_generations.get(&generation_key) != Some(&generation) {
             return;
         }
@@ -1300,7 +1327,24 @@ async fn run_wolfx_info_fallback(
         // 別title (震度速報→震源・震度情報) の到着で event 全体の signature が
         // 更新されても速報 fallback は残す。同titleの訂正だけ generation で無効化する。
         // 速報が欠損しても詳細画像が既に出ていれば、遅れて速報テキストを返さない。
-        !should_suppress_wolfx_fallback(&st, &entry, &p2p_key)
+        let suppressed = should_suppress_wolfx_fallback(&st, &entry, &p2p_key);
+        if suppressed {
+            let cleared =
+                if let Some(event) = st.persisted.earthquake_info_events.get_mut(&entry.event_id) {
+                    if event.fallback_pending_signature.as_deref() == Some(signature.as_str()) {
+                        event.fallback_pending_signature = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            if cleared {
+                persist_state(ctx, &st).await;
+            }
+        }
+        !suppressed
     };
     if !should_post {
         tracing::info!(location = %entry.location, "earthquake: wolfx fallback suppressed by p2p post");
@@ -1321,6 +1365,7 @@ async fn run_wolfx_info_fallback(
                         initial_post_id: Some(post_id.clone()),
                         last_update: now,
                         suppressed_by_detail: false,
+                        fallback_pending_signature: None,
                     },
                 );
                 st.persisted
@@ -1342,10 +1387,16 @@ async fn run_wolfx_info_fallback(
                 // 未対応 title やしきい値未満の新報が seq を進めた場合でも、
                 // 先に予約していた fallback の投稿 ID は返信先として記録する。
                 // ただしより新しい投稿が既に紐づいている場合は上書きしない。
+                let mut changed = false;
+                if event.fallback_pending_signature.as_deref() == Some(signature.as_str()) {
+                    event.fallback_pending_signature = None;
+                    changed = true;
+                }
                 if event.initial_post_id.is_none() {
                     let now = now_ms();
                     event.initial_post_id = Some(post_id.clone());
                     event.last_update = now;
+                    changed = true;
                     st.persisted
                         .detailed_earthquake_posts
                         .insert(format!("event:{}", entry.event_id), post_id.clone());
@@ -1367,6 +1418,8 @@ async fn run_wolfx_info_fallback(
                                 .insert(detail_key, now);
                         }
                     }
+                }
+                if changed {
                     persist_state(ctx, &st).await;
                 }
             }
@@ -1479,6 +1532,7 @@ async fn process_earthquake_info_entry(
                 initial_post_id,
                 last_update: now_ms(),
                 suppressed_by_detail: existing.as_ref().is_some_and(|e| e.suppressed_by_detail),
+                fallback_pending_signature: None,
             },
         );
         persist_state(ctx, &st).await;
@@ -3560,11 +3614,14 @@ mod tests {
             signature: "sig".into(),
             initial_post_id: None,
             last_update: 1_000_000,
-            suppressed_by_detail: false,
+            fallback_pending_signature: Some("sig".into()),
+            ..Default::default()
         };
         assert!(should_resume_wolfx_fallback(&event, 1_060_000));
         assert!(!should_resume_wolfx_fallback(&event, 2_000_000));
         event.initial_post_id = Some("post".into());
+        assert!(should_resume_wolfx_fallback(&event, 1_060_000));
+        event.fallback_pending_signature = None;
         assert!(!should_resume_wolfx_fallback(&event, 1_060_000));
     }
 
@@ -3587,29 +3644,42 @@ mod tests {
             scale: 0,
             is_area: None,
         };
+        let signature = earthquake_info_signature(&entry);
         let mut st = EqState::default();
         st.persisted.earthquake_info_events.insert(
             entry.event_id.clone(),
             EarthquakeInfoEvent {
                 event_id: entry.event_id.clone(),
-                signature: "old".into(),
-                initial_post_id: None,
+                signature: signature.clone(),
+                initial_post_id: Some("prior-post".into()),
                 last_update: 1_000_000,
-                suppressed_by_detail: false,
+                fallback_pending_signature: Some(signature.clone()),
+                ..Default::default()
             },
         );
         let first =
             apply_earthquake_info_baseline(&mut st, std::slice::from_ref(&entry), 1_060_000)
                 .expect("first baseline initializes");
         assert_eq!(first.len(), 1);
-        assert_eq!(
-            st.persisted
-                .earthquake_info_events
-                .get(&entry.event_id)
-                .map(|e| e.signature.as_str()),
-            Some("")
+        let resumed = &st.persisted.earthquake_info_events[&entry.event_id];
+        assert_eq!(resumed.signature, "");
+        assert_eq!(resumed.initial_post_id.as_deref(), Some("prior-post"));
+        assert!(apply_earthquake_info_baseline(&mut st, &[entry.clone()], 1_060_000).is_none());
+
+        let mut baselined = EqState::default();
+        baselined.persisted.earthquake_info_events.insert(
+            entry.event_id.clone(),
+            EarthquakeInfoEvent {
+                event_id: entry.event_id.clone(),
+                signature: signature.clone(),
+                initial_post_id: None,
+                last_update: 1_000_000,
+                ..Default::default()
+            },
         );
-        assert!(apply_earthquake_info_baseline(&mut st, &[entry], 1_060_000).is_none());
+        let rescheduled = apply_earthquake_info_baseline(&mut baselined, &[entry], 1_060_000)
+            .expect("first baseline initializes");
+        assert!(rescheduled.is_empty());
     }
 
     #[test]
