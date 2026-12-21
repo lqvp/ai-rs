@@ -82,6 +82,8 @@ LokiJS では参照共有に依存していた friend/module data を、Rust 版
 
 ## 既知の差分・制約
 
+- **チャット入力は未配線**: `is_chat` 対応の応答経路や chat 送信 API はあるが、main stream の `newChatMessage` / `chatUser` を現状購読していない。DM チャット会話ではなく、メンション・リプライ・ダイレクトノートが入力経路になる。
+- **renote への `love` リアクションは未配線**: TS 版の `handleRenote` にある、bot 投稿の renote へ `love` を付ける動作は Rust 版の入力パイプラインにまだない。
 - **MCP は streamable HTTP のみ**: Rust 版の MCP client は素の JSON-RPC で streamable HTTP を実装している。stdio と legacy SSE は現状接続しない (設定されてもログを出して無効扱い)。distroless イメージにはシェルや子プロセス実行環境がないため、stdio MCP を使う場合は実行イメージ側の設計も必要。
 - **画像入力は JPEG/PNG/WebP/GIF まで**: aichat はメンション本体と引用元ノートの画像を base64 化して渡せるが、AVIF/HEIC や動画などは対象外 (TS 版と同じ対象範囲)。
 - **汎用 MFM パーサではない**: bot 内部で必要な生成・検出はあるが、`mfm-js` 相当の完全な AST API は公開していない。
