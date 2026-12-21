@@ -32,9 +32,21 @@ impl Module for CoreModule {
         ctx: &ModuleContext,
         msg: &Message,
     ) -> anyhow::Result<MentionResult> {
-        let Some(text) = &msg.text else {
+        let Some(raw_text) = &msg.text else {
             return Ok(MentionResult::Pass);
         };
+        let local_host = ctx
+            .runtime
+            .config
+            .server
+            .host
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let text =
+            strip_leading_bot_mention(raw_text, ctx.runtime.bot_username.as_deref(), local_host);
 
         if self.transfer_begin(ctx, msg, text).await? {
             return Ok(MentionResult::handled());
@@ -325,6 +337,29 @@ impl CoreModule {
     }
 }
 
+fn strip_leading_bot_mention<'a>(
+    text: &'a str,
+    bot_username: Option<&str>,
+    local_host: &str,
+) -> &'a str {
+    let Some(bot_username) = bot_username else {
+        return text;
+    };
+    let (mentions, rest) = ai_core::mentions::scan_leading_mentions(text);
+    let Some((username, host)) = mentions.first() else {
+        return text;
+    };
+    let is_bot = username.eq_ignore_ascii_case(bot_username)
+        && host
+            .as_deref()
+            .is_none_or(|h| h.eq_ignore_ascii_case(local_host));
+    if is_bot {
+        rest
+    } else {
+        text
+    }
+}
+
 fn extract_transfer_code(text: &str) -> Option<&str> {
     text.strip_prefix('「')?.strip_suffix('」')
 }
@@ -366,7 +401,7 @@ async fn save_friend_name(ctx: &ModuleContext, user_id: &str, name: &str) -> any
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_transfer_code, safe_for_interpolate};
+    use super::{extract_transfer_code, safe_for_interpolate, strip_leading_bot_mention};
 
     #[test]
     fn transfer_code_uses_inner_quoted_text() {
@@ -374,6 +409,26 @@ mod tests {
         assert_eq!(extract_transfer_code("「」"), Some(""));
         assert_eq!(extract_transfer_code("「abcdef"), None);
         assert_eq!(extract_transfer_code("abcdef」"), None);
+    }
+
+    #[test]
+    fn strips_leading_bot_mention_before_command_matching() {
+        assert_eq!(
+            strip_leading_bot_mention("@ai modules", Some("ai"), "example.com"),
+            "modules"
+        );
+        assert_eq!(
+            strip_leading_bot_mention("@ai@example.com version", Some("ai"), "example.com"),
+            "version"
+        );
+        assert_eq!(
+            strip_leading_bot_mention("@ai@other.example version", Some("ai"), "example.com"),
+            "@ai@other.example version"
+        );
+        assert_eq!(
+            strip_leading_bot_mention("version", Some("ai"), "example.com"),
+            "version"
+        );
     }
 
     #[test]
