@@ -775,6 +775,16 @@ impl Module for AichatModule {
                         )
                         .await
                         .ok()
+                        .map(|v| {
+                            // TS parity — users/relation は配列で返る場合がある
+                            // (tempura は単一 userId でも配列)。アンラップしないと
+                            // isFollowing が読めず全ユーザーが拒否される
+                            if let Some(first) = v.as_array().and_then(|a| a.first()) {
+                                first.clone()
+                            } else {
+                                v
+                            }
+                        })
                         .and_then(|v| v.get("isFollowing").and_then(serde_json::Value::as_bool))
                         .unwrap_or(false)
                 };
@@ -903,6 +913,16 @@ impl Module for AichatModule {
                         )
                         .await
                         .ok()
+                        .map(|v| {
+                            // TS parity — users/relation は配列で返る場合がある
+                            // (tempura は単一 userId でも配列)。アンラップしないと
+                            // isFollowing が読めず全ユーザーが拒否される
+                            if let Some(first) = v.as_array().and_then(|a| a.first()) {
+                                first.clone()
+                            } else {
+                                v
+                            }
+                        })
                         .and_then(|v| v.get("isFollowing").and_then(serde_json::Value::as_bool))
                         .unwrap_or(false)
                 };
