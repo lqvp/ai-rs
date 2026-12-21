@@ -3744,7 +3744,10 @@ mod tests {
         let resumed = &st.persisted.earthquake_info_events[&entry.event_id];
         assert_eq!(resumed.signature, "");
         assert_eq!(resumed.initial_post_id.as_deref(), Some("prior-post"));
-        assert!(apply_earthquake_info_baseline(&mut st, &[entry.clone()], 1_060_000).is_none());
+        assert!(
+            apply_earthquake_info_baseline(&mut st, std::slice::from_ref(&entry), 1_060_000)
+                .is_none()
+        );
 
         let mut baselined = EqState::default();
         baselined.persisted.earthquake_info_events.insert(
