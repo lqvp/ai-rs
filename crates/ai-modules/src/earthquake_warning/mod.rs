@@ -1033,11 +1033,21 @@ fn wolfx_fallback_p2p_key(entry: &WolfxEarthquakeListEntry) -> Option<String> {
     }
 }
 
+struct WolfxInfoFallbackTask {
+    entry: WolfxEarthquakeListEntry,
+    generation_key: String,
+    generation: u64,
+    signature: String,
+    p2p_key: String,
+    rollback_event: Option<EarthquakeInfoEvent>,
+}
+
 async fn schedule_wolfx_info_fallback(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
     entry: &WolfxEarthquakeListEntry,
     signature: String,
+    rollback_event: Option<EarthquakeInfoEvent>,
 ) {
     let Some(p2p_key) = wolfx_fallback_p2p_key(entry) else {
         return;
@@ -1056,22 +1066,20 @@ async fn schedule_wolfx_info_fallback(
             .insert(generation_key.clone(), next);
         next
     };
+    let task = WolfxInfoFallbackTask {
+        entry: entry.clone(),
+        generation_key,
+        generation,
+        signature,
+        p2p_key,
+        rollback_event,
+    };
 
     let state2 = state.clone();
-    let entry2 = entry.clone();
     ctx.later(
         std::time::Duration::from_millis(WOLFX_INFO_FALLBACK_DELAY_MS),
         move |task_ctx| async move {
-            run_wolfx_info_fallback(
-                &task_ctx,
-                &state2,
-                &entry2,
-                &generation_key,
-                generation,
-                &signature,
-                &p2p_key,
-            )
-            .await;
+            run_wolfx_info_fallback(&task_ctx, &state2, task).await;
         },
     );
 }
@@ -1079,18 +1087,16 @@ async fn schedule_wolfx_info_fallback(
 async fn run_wolfx_info_fallback(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
-    entry: &WolfxEarthquakeListEntry,
-    generation_key: &str,
-    generation: u64,
-    signature: &str,
-    p2p_key: &str,
+    task: WolfxInfoFallbackTask,
 ) {
+    let entry = &task.entry;
     let should_post = {
         let mut st = state.lock().await;
-        if st.wolfx_info_fallback_generations.get(generation_key) != Some(&generation) {
+        if st.wolfx_info_fallback_generations.get(&task.generation_key) != Some(&task.generation) {
             return;
         }
-        st.wolfx_info_fallback_generations.remove(generation_key);
+        st.wolfx_info_fallback_generations
+            .remove(&task.generation_key);
         // 別title (震度速報→震源・震度情報) の到着で event 全体の signature が
         // 更新されても速報 fallback は残す。同titleの訂正だけ generation で無効化する。
         // 速報が欠損しても詳細画像が既に出ていれば、遅れて速報テキストを返さない。
@@ -1100,7 +1106,9 @@ async fn run_wolfx_info_fallback(
             &entry.time_full
         };
         let detail_prefix = format!("detail|{}|", earthquake_minute_digits(time));
-        !st.persisted.p2p_info_posted_keys.contains_key(p2p_key)
+        !st.persisted
+            .p2p_info_posted_keys
+            .contains_key(&task.p2p_key)
             && (entry.title != "震度速報"
                 || !st
                     .persisted
@@ -1121,7 +1129,7 @@ async fn run_wolfx_info_fallback(
                 entry.event_id.clone(),
                 EarthquakeInfoEvent {
                     event_id: entry.event_id.clone(),
-                    signature: signature.to_string(),
+                    signature: task.signature.clone(),
                     initial_post_id: Some(post_id),
                     last_update: now_ms(),
                     suppressed_by_detail: false,
@@ -1139,9 +1147,15 @@ async fn run_wolfx_info_fallback(
                 .persisted
                 .earthquake_info_events
                 .get(&entry.event_id)
-                .is_some_and(|event| event.signature == signature)
+                .is_some_and(|event| event.signature == task.signature)
             {
-                st.persisted.earthquake_info_events.remove(&entry.event_id);
+                if let Some(previous) = task.rollback_event {
+                    st.persisted
+                        .earthquake_info_events
+                        .insert(entry.event_id.clone(), previous);
+                } else {
+                    st.persisted.earthquake_info_events.remove(&entry.event_id);
+                }
                 persist_state(ctx, &st).await;
             }
             drop(st);
@@ -1199,7 +1213,7 @@ async fn process_earthquake_info_entry(
         tracing::info!(location = %entry.location, "earthquake: info below threshold, skipped");
         return;
     }
-    schedule_wolfx_info_fallback(ctx, state, entry, signature).await;
+    schedule_wolfx_info_fallback(ctx, state, entry, signature, existing).await;
 }
 
 async fn process_earthquake_info_data(
