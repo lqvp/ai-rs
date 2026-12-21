@@ -1730,6 +1730,9 @@ async fn handle_p2p_scaleprompt(
             st.persisted
                 .quake_rendered_files
                 .retain(|k, _| !k.starts_with(&key));
+            // claim をロールバック — 失敗したまま処理済みが残ると再送されても
+            // 破棄され、読者に届かない (重複防止とのトレードオフは失敗時は再試行優先)
+            st.persisted.processed_earthquake_ids.remove(&data.id);
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: scaleprompt post failed");
         }
@@ -2023,6 +2026,8 @@ async fn handle_p2p_quake_earthquake_data(
             st.persisted
                 .quake_rendered_files
                 .retain(|k, _| !k.starts_with(&cache_prefix));
+            // scaleprompt と同じく claim をロールバックし再送でのリトライを許可
+            st.persisted.processed_earthquake_ids.remove(&data.id);
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: p2p detail post failed");
         }

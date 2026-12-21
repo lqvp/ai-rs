@@ -297,6 +297,9 @@ impl ShakeDetectionEngine {
             }
 
             if self.points[i].intensity_diff < MIN_DETECTION_DIFF {
+                // 上昇が止まれば degraded 連続カウントもリセット
+                // (リセットしないと途切れた観測が跨いで確定する)
+                self.points[i].degraded_consecutive = 0;
                 // 失効したイベントからの離脱
                 if let Some(evt_idx) = self.points[i].event {
                     let (evented_at, expire) = (
@@ -310,6 +313,8 @@ impl ShakeDetectionEngine {
                 continue;
             }
             if self.points[i].latest().is_none() {
+                // 点自身が欠測したフレームは連続観測とみなさない
+                self.points[i].degraded_consecutive = 0;
                 continue;
             }
 
@@ -350,8 +355,12 @@ impl ShakeDetectionEngine {
                 .map(|n| n.weight)
                 .sum();
 
-            // 離島 (単独検知)
-            if available_total_weight < ISOLATED_THRESHOLD {
+            // 離島 (単独検知)。
+            // degraded (全近傍が現在欠測) 時は近傍の古い履歴の重みで阻まない —
+            // 裏付けに使えるデータが存在しない以上、単独検知が唯一の手段なので
+            // 二段階ゲートを通った点はそのまま離島扱いにする
+            let effectively_isolated = degraded || available_total_weight < ISOLATED_THRESHOLD;
+            if effectively_isolated {
                 let detection_diff = if degraded {
                     DEGRADED_DETECTION_DIFF
                 } else {
