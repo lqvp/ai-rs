@@ -93,7 +93,7 @@ impl Default for ReactionFollowUpConfig {
 pub fn parse_reaction_follow_up_decision(obj: &serde_json::Value) -> (bool, Option<String>) {
     let should_reply = obj
         .get("shouldReply")
-        .and_then(|s| s.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let text = if should_reply {
         obj.get("text")
@@ -353,15 +353,15 @@ async fn execute_follow_up_inner(
 
     // 返信投稿 (TS parity — mention prefix + visibility 継承)
     let mention_prefix = if let Some(host) = reactor_host {
-        format!("@{}@{}", reactor_username, host)
+        format!("@{reactor_username}@{host}")
     } else {
-        format!("@{}", reactor_username)
+        format!("@{reactor_username}")
     };
     let body = text.trim();
     let reply_text = if body.starts_with(&mention_prefix) {
         body.to_string()
     } else {
-        format!("{} {}", mention_prefix, body)
+        format!("{mention_prefix} {body}")
     };
     let post_not_public = ctx.runtime.api.force_non_public();
     let visibility = if post_not_public || note_visibility == "home" {

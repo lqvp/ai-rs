@@ -4,7 +4,7 @@
 //! - connect_timeout / total timeout の分離
 //! - 429/5xx は Retry-After 尊重の指数バックオフ (冪等な操作のみ)
 
-use crate::types::*;
+use crate::types::{CreateNote, DriveFile, EmojiInfo, Note, Reaction, ServerMeta, User};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -32,6 +32,12 @@ pub struct ApiClient {
     default_visibility: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct CreatedNote {
+    #[serde(rename = "createdNote")]
+    created_note: Note,
+}
+
 impl ApiClient {
     pub fn new(
         api_url: &str,
@@ -52,6 +58,7 @@ impl ApiClient {
         })
     }
 
+    #[must_use]
     pub fn with_posting_policy(
         mut self,
         force_non_public: bool,
@@ -148,11 +155,6 @@ impl ApiClient {
             param.visibility = self.default_visibility.clone();
         }
         let value = serde_json::to_value(&param)?;
-        #[derive(serde::Deserialize)]
-        struct CreatedNote {
-            #[serde(rename = "createdNote")]
-            created_note: Note,
-        }
         let res: CreatedNote = self.api("notes/create", &value, false).await?;
         Ok(res.created_note)
     }

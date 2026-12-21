@@ -51,8 +51,9 @@ impl Module for PingModule {
             .created_at
             .as_deref()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|created| created.timestamp_millis() - chrono::Utc::now().timestamp_millis())
-            .unwrap_or(0);
+            .map_or(0, |created| {
+                created.timestamp_millis() - chrono::Utc::now().timestamp_millis()
+            });
 
         // 詳細レイテンシ返信 (少し遅延させる TS 版の挙動は簡略化して即時)
         let reply = format!(

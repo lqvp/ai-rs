@@ -298,8 +298,7 @@ async fn evaluate_internal(
         .config
         .kiatsu_section()
         .and_then(|k| k.request_timeout_ms)
-        .map(|v| v as u64)
-        .unwrap_or(defaults::REQUEST_TIMEOUT_MS);
+        .map_or(defaults::REQUEST_TIMEOUT_MS, |v| v as u64);
 
     let forecast = match fetch_forecast(&OpenMeteoOptions {
         latitude,
@@ -513,8 +512,7 @@ async fn handle_error(
         .config
         .kiatsu_section()
         .and_then(|k| k.max_error_retries)
-        .map(|v| v as u32)
-        .unwrap_or(defaults::MAX_ERROR_RETRIES);
+        .map_or(defaults::MAX_ERROR_RETRIES, |v| v as u32);
     if st.error_count <= max_retries {
         return;
     }
@@ -525,8 +523,7 @@ async fn handle_error(
         .config
         .kiatsu_section()
         .and_then(|k| k.error_cooldown_ms)
-        .map(|v| v as u64)
-        .unwrap_or(defaults::ERROR_COOLDOWN_MS);
+        .map_or(defaults::ERROR_COOLDOWN_MS, |v| v as u64);
     let backoff_ms = backoff_delay_ms(cooldown_ms, st.consecutive_suspensions);
     st.consecutive_suspensions += 1;
     tracing::warn!(
@@ -615,15 +612,10 @@ async fn restore_state(ctx: &ModuleContext, state: &Arc<Mutex<KiatsuState>>) {
     st.posts_today = data.posts_today.unwrap_or(0);
     st.posts_today_key = data.posts_today_key.clone();
 
-    let spot_changed = data
-        .spot
-        .as_deref()
-        .map(|s| s != spot_key(ctx))
-        .unwrap_or(false);
+    let spot_changed = data.spot.as_deref().is_some_and(|s| s != spot_key(ctx));
     let threshold_changed = data
         .threshold_hpa
-        .map(|t| t != alert_options(ctx).threshold_hpa)
-        .unwrap_or(false);
+        .is_some_and(|t| t != alert_options(ctx).threshold_hpa);
     let saved_at_ms = data.saved_at_ms;
     let has_saved_alert_state = data.alerting == Some(true) || data.pending == Some(true);
     let state_expired = match saved_at_ms {
@@ -692,12 +684,10 @@ fn is_snapshot_fresh(snapshot: &ForecastSnapshot, now_ms_value: i64) -> bool {
     snapshot.forecast.is_some()
         && snapshot
             .fetched_at_ms
-            .map(|ms| now_ms_value - ms <= STALE_MS)
-            .unwrap_or(false)
+            .is_some_and(|ms| now_ms_value - ms <= STALE_MS)
         && snapshot
             .observed_at_ms
-            .map(|ms| now_ms_value - ms <= STALE_MS)
-            .unwrap_or(false)
+            .is_some_and(|ms| now_ms_value - ms <= STALE_MS)
 }
 
 /// メンション前に必要なら予報を更新 (TS parity — 失敗直後の再試行抑制・
@@ -726,8 +716,7 @@ async fn ensure_fresh_for_mention(
         let snapshot = capture_snapshot(&st, now);
         let recently_fetched = st
             .latest_forecast_fetched_at_ms
-            .map(|ms| now - ms < update_interval_ms)
-            .unwrap_or(false)
+            .is_some_and(|ms| now - ms < update_interval_ms)
             && is_snapshot_fresh(&snapshot, now);
         if recently_fetched {
             return;
@@ -763,8 +752,7 @@ impl Module for KiatsuModule {
             .config
             .kiatsu_section()
             .and_then(|k| k.update_interval_ms)
-            .map(|v| v as u64)
-            .unwrap_or(defaults::UPDATE_INTERVAL_MS);
+            .map_or(defaults::UPDATE_INTERVAL_MS, |v| v as u64);
         {
             let state = self.state.clone();
             let trigger = self.trigger.clone();
@@ -773,8 +761,8 @@ impl Module for KiatsuModule {
                 loop {
                     evaluate_internal(&ctx2, &state, &trigger, true, true).await;
                     tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(update_interval_ms)) => {}
-                        _ = trigger.notified() => {}
+                        () = tokio::time::sleep(std::time::Duration::from_millis(update_interval_ms)) => {}
+                        () = trigger.notified() => {}
                     }
                 }
             });

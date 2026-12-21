@@ -132,8 +132,8 @@ impl ModuleContext {
                         // 前回の実行完了を待ってから次を回すため同じループ内で await する
                         task(ctx).await;
                     }
-                    _ = cancel.cancelled() => break,
-                    _ = shutdown.cancelled() => break,
+                    () = cancel.cancelled() => break,
+                    () = shutdown.cancelled() => break,
                 }
             }
         });
@@ -150,9 +150,9 @@ impl ModuleContext {
         let ctx = self.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = tokio::time::sleep(delay) => task(ctx).await,
-                _ = cancel.cancelled() => {},
-                _ = shutdown.cancelled() => {},
+                () = tokio::time::sleep(delay) => task(ctx).await,
+                () = cancel.cancelled() => {},
+                () = shutdown.cancelled() => {},
             }
         });
     }
@@ -166,9 +166,9 @@ impl ModuleContext {
         let shutdown = self.runtime.shutdown.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = cancel.cancelled() => {},
-                _ = shutdown.cancelled() => {},
-                _ = future => {},
+                () = cancel.cancelled() => {},
+                () = shutdown.cancelled() => {},
+                () = future => {},
             }
         });
     }
@@ -213,8 +213,11 @@ impl ModuleContext {
 
 fn random_hex32() -> String {
     use rand::RngExt;
+    use std::fmt::Write as _;
     let mut rng = rand::rng();
-    (0..32)
-        .map(|_| format!("{:x}", rng.random_range(0..16u8)))
-        .collect()
+    let mut s = String::with_capacity(32);
+    for _ in 0..32 {
+        write!(s, "{:x}", rng.random_range(0..16u8)).unwrap();
+    }
+    s
 }

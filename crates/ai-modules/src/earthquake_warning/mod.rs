@@ -322,15 +322,13 @@ async fn post_perf_stats(
         "cache".to_string()
     } else {
         perf.render_ms
-            .map(|v| format!("{v}ms"))
-            .unwrap_or_else(|| "-".to_string())
+            .map_or_else(|| "-".to_string(), |v| format!("{v}ms"))
     };
     let upload_part = if perf.cache_hit {
         "cache".to_string()
     } else {
         perf.upload_ms
-            .map(|v| format!("{v}ms"))
-            .unwrap_or_else(|| "-".to_string())
+            .map_or_else(|| "-".to_string(), |v| format!("{v}ms"))
     };
     let text = format!(
         "**【計測】** {kind}\nrender: {render_part} / upload: {upload_part} / post+保存: {post_ms}ms / 合計: {total_ms}ms"
@@ -372,15 +370,11 @@ async fn render_and_upload_quake_map(
         let digits: String = eq
             .time
             .chars()
-            .filter(|c| c.is_ascii_digit())
+            .filter(char::is_ascii_digit)
             .take(12)
             .collect();
         // 同分の別地震と区別するため震源地もキーに含める
-        let hypo = eq
-            .hypocenter
-            .as_ref()
-            .map(|h| h.name.as_str())
-            .unwrap_or("");
+        let hypo = eq.hypocenter.as_ref().map_or("", |h| h.name.as_str());
         format!("{digits}|detail|{hypo}")
     });
     if let Some(key) = &cache_key {
@@ -557,37 +551,32 @@ fn socket_options(ctx: &ModuleContext, url: String, label: &str) -> ManagedSocke
             .config
             .earthquake_warning_section()
             .and_then(|k| k.websocket_reconnect_max_attempts)
-            .map(|v| v as u32)
-            .unwrap_or(10),
+            .map_or(10, |v| v as u32),
         reconnect_delay_ms: ctx
             .runtime
             .config
             .earthquake_warning_section()
             .and_then(|k| k.websocket_reconnect_delay)
-            .map(|v| v as u64)
-            .unwrap_or(5000),
+            .map_or(5000, |v| v as u64),
         max_reconnect_delay_ms: ctx
             .runtime
             .config
             .earthquake_warning_section()
             .and_then(|k| k.max_reconnect_delay)
-            .map(|v| v as u64)
-            .unwrap_or(300_000),
+            .map_or(300_000, |v| v as u64),
         heartbeat: Some(HeartbeatOptions {
             interval_ms: ctx
                 .runtime
                 .config
                 .earthquake_warning_section()
                 .and_then(|k| k.heartbeat_interval_ms)
-                .map(|v| v as u64)
-                .unwrap_or(60_000),
+                .map_or(60_000, |v| v as u64),
             timeout_ms: ctx
                 .runtime
                 .config
                 .earthquake_warning_section()
                 .and_then(|k| k.heartbeat_timeout_ms)
-                .map(|v| v as u64)
-                .unwrap_or(120_000),
+                .map_or(120_000, |v| v as u64),
         }),
     }
 }
@@ -791,8 +780,7 @@ async fn process_earthquake_data(
         || data
             .issue
             .as_ref()
-            .map(|i| !i.status.is_empty() && i.status != "通常")
-            .unwrap_or(false)
+            .is_some_and(|i| !i.status.is_empty() && i.status != "通常")
     {
         tracing::info!("earthquake: training/test data skipped");
         return;
@@ -921,14 +909,10 @@ async fn mark_earthquake_info_baseline(
                     .as_ref()
                     .and_then(|e| e.initial_post_id.clone())
                     .or(detail_post_id.clone()),
-                last_update: existing
-                    .as_ref()
-                    .map(|e| e.last_update)
-                    .unwrap_or_else(now_ms),
+                last_update: existing.as_ref().map_or_else(now_ms, |e| e.last_update),
                 suppressed_by_detail: existing
                     .as_ref()
-                    .map(|e| e.suppressed_by_detail)
-                    .unwrap_or(detail_post_id.is_some()),
+                    .map_or(detail_post_id.is_some(), |e| e.suppressed_by_detail),
             },
         );
     }
@@ -1005,10 +989,7 @@ async fn process_earthquake_info_entry(
             .as_ref()
             .and_then(|e| e.initial_post_id.clone())
             .is_none()
-        && !existing
-            .as_ref()
-            .map(|e| e.suppressed_by_detail)
-            .unwrap_or(false)
+        && !existing.as_ref().is_some_and(|e| e.suppressed_by_detail)
     {
         let mut st = state.lock().await;
         st.persisted.detailed_earthquake_posts.insert(
@@ -1071,10 +1052,7 @@ async fn process_earthquake_info_entry(
                 signature,
                 initial_post_id: existing.as_ref().and_then(|e| e.initial_post_id.clone()),
                 last_update: now_ms(),
-                suppressed_by_detail: existing
-                    .as_ref()
-                    .map(|e| e.suppressed_by_detail)
-                    .unwrap_or(false),
+                suppressed_by_detail: existing.as_ref().is_some_and(|e| e.suppressed_by_detail),
             },
         );
         persist_state(ctx, &st).await;
@@ -1305,9 +1283,9 @@ async fn initialize_wolfx_special_eq_baseline(ctx: &ModuleContext, state: &Arc<M
         let appendix = report
             .appendix
             .as_ref()
-            .and_then(|a| a.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .and_then(|i| data.appendices.as_ref().and_then(|arr| arr.get(i as usize)))
-            .map(|s| s.as_str());
+            .map(std::string::String::as_str);
         let existing = st.persisted.wolfx_special_eq_events.get(&product).cloned();
         st.persisted.wolfx_special_eq_events.insert(
             product.clone(),
@@ -1316,10 +1294,7 @@ async fn initialize_wolfx_special_eq_baseline(ctx: &ModuleContext, state: &Arc<M
                 signature: special_eq_signature(&report, appendix),
                 initial_post_id: existing.as_ref().and_then(|e| e.initial_post_id.clone()),
                 latest_post_id: existing.as_ref().and_then(|e| e.latest_post_id.clone()),
-                last_update: existing
-                    .as_ref()
-                    .map(|e| e.last_update)
-                    .unwrap_or_else(now_ms),
+                last_update: existing.as_ref().map_or_else(now_ms, |e| e.last_update),
             },
         );
     }
@@ -1349,14 +1324,14 @@ async fn process_wolfx_special_eq_data(
             let appendix = report
                 .appendix
                 .as_ref()
-                .and_then(|a| a.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .and_then(|i| {
                     payload
                         .appendices
                         .as_ref()
                         .and_then(|arr| arr.get(i as usize))
                 })
-                .map(|s| s.as_str());
+                .map(std::string::String::as_str);
             st.persisted.wolfx_special_eq_events.insert(
                 product.clone(),
                 WolfxSpecialEqEvent {
@@ -1379,14 +1354,14 @@ async fn process_wolfx_special_eq_data(
         let appendix = report
             .appendix
             .as_ref()
-            .and_then(|a| a.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .and_then(|i| {
                 payload
                     .appendices
                     .as_ref()
                     .and_then(|arr| arr.get(i as usize))
             })
-            .map(|s| s.as_str());
+            .map(std::string::String::as_str);
         let signature = special_eq_signature(&report, appendix);
         let existing = {
             let st = state.lock().await;
@@ -1496,8 +1471,7 @@ async fn handle_tsunami_data(
                         .persisted
                         .processed_tsunami_ids
                         .get(&k)
-                        .map(|t| *t < expiry)
-                        .unwrap_or(false)
+                        .is_some_and(|t| *t < expiry)
                     {
                         st.persisted.processed_tsunami_ids.remove(&k);
                     }
@@ -1539,7 +1513,7 @@ fn find_matching_scaleprompt_post(st: &EqState, data: &P2PQuakeEarthquakeData) -
                 continue;
             };
             let diff_min = (detail_ms - sp_ms).abs() / 60000;
-            if diff_min <= 10 && best.as_ref().map(|(b, _)| sp_ms > *b).unwrap_or(true) {
+            if diff_min <= 10 && best.as_ref().is_none_or(|(b, _)| sp_ms > *b) {
                 best = Some((sp_ms, post.post_id.clone()));
             }
         }
@@ -1606,7 +1580,7 @@ async fn handle_p2p_scaleprompt(
         let areas: std::collections::BTreeMap<i64, Vec<String>> =
             areas
                 .into_iter()
-                .fold(Default::default(), |mut acc, (s, n)| {
+                .fold(std::collections::BTreeMap::default(), |mut acc, (s, n)| {
                     acc.entry(s).or_default().push(n);
                     acc
                 });
@@ -1634,7 +1608,7 @@ async fn handle_p2p_scaleprompt(
     let key: String = eq
         .time
         .chars()
-        .filter(|c| c.is_ascii_digit())
+        .filter(char::is_ascii_digit)
         .take(12)
         .collect();
     // 同一地震判定: 発生時刻は気象庁の公開情報では分精度 (秒は常に00) なので
@@ -1642,16 +1616,12 @@ async fn handle_p2p_scaleprompt(
     // 区域に重なりがない場合は別スレッドとする — 誤ったスレッド混在より
     // 分割のほうが読者にとって正直 (訂正報で区域が全置換される稀なケースでは
     // チェインが切れるトレードオフを受け入れる)
-    let new_areas: std::collections::HashSet<String> = data
-        .points
-        .as_ref()
-        .map(|pts| {
-            pts.iter()
-                .filter(|p| p.is_area)
-                .map(|p| p.addr.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let new_areas: std::collections::HashSet<String> = data.points.as_ref().map_or_default(|pts| {
+        pts.iter()
+            .filter(|p| p.is_area)
+            .map(|p| p.addr.clone())
+            .collect()
+    });
     let reply_to = {
         let st = state.lock().await;
         st.persisted
@@ -1680,16 +1650,12 @@ async fn handle_p2p_scaleprompt(
             st.persisted
                 .processed_earthquake_ids
                 .insert(data.id.clone(), now_ms());
-            let area_names: Vec<String> = data
-                .points
-                .as_ref()
-                .map(|pts| {
-                    pts.iter()
-                        .filter(|p| p.is_area)
-                        .map(|p| p.addr.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let area_names: Vec<String> = data.points.as_ref().map_or_default(|pts| {
+                pts.iter()
+                    .filter(|p| p.is_area)
+                    .map(|p| p.addr.clone())
+                    .collect()
+            });
             let entries = st.persisted.scaleprompt_posts.entry(key).or_default();
             // 区域が重なる既存エントリ = 同一地震とみなし最新投稿で更新、
             // なければ別地震として新規エントリを追加 (review finding)
@@ -1772,13 +1738,12 @@ async fn render_and_upload_scaleprompt_map(
         .points
         .as_ref()
         .and_then(|pts| pts.iter().find(|p| p.is_area))
-        .map(|p| p.addr.clone())
-        .unwrap_or_default();
+        .map_or_default(|p| p.addr.clone());
     let cache_key = data.earthquake.as_ref().map(|eq| {
         let digits: String = eq
             .time
             .chars()
-            .filter(|c| c.is_ascii_digit())
+            .filter(char::is_ascii_digit)
             .take(12)
             .collect();
         format!("{digits}|scaleprompt|{first_area}")
@@ -1852,7 +1817,7 @@ fn find_matching_earthquake_event(
     let minute: String = eq
         .time
         .chars()
-        .filter(|c| c.is_ascii_digit())
+        .filter(char::is_ascii_digit)
         .take(12)
         .collect();
     let mut best: Option<EarthquakeEvent> = None;
@@ -1878,8 +1843,7 @@ fn find_matching_earthquake_event(
         }
         if best
             .as_ref()
-            .map(|b| event.last_update > b.last_update)
-            .unwrap_or(true)
+            .is_none_or(|b| event.last_update > b.last_update)
         {
             best = Some(event.clone());
         }
@@ -1909,7 +1873,7 @@ async fn handle_p2p_quake_earthquake_data(
     {
         return;
     }
-    let issue_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
+    let issue_type = data.issue.as_ref().map_or("", |i| i.r#type.as_str());
     // 震度速報 (ScalePrompt) は震源未確定のため hypocenter を持たない — 専用パス
     if issue_type == "ScalePrompt" {
         handle_p2p_scaleprompt(ctx, state, &data).await;
@@ -2026,7 +1990,7 @@ async fn handle_p2p_quake_earthquake_data(
             let cache_prefix: String = eq
                 .time
                 .chars()
-                .filter(|c| c.is_ascii_digit())
+                .filter(char::is_ascii_digit)
                 .take(12)
                 .collect();
             st.persisted
@@ -2097,8 +2061,7 @@ async fn defer_jma_xml_report(
         .persisted
         .pending_jma_xml_entries
         .get(&entry.id)
-        .map(|p| p.first_attempt)
-        .unwrap_or(now);
+        .map_or(now, |p| p.first_attempt);
     st.persisted.pending_jma_xml_entries.insert(
         entry.id.clone(),
         PendingJmaXmlEntry {
@@ -2139,16 +2102,17 @@ async fn defer_jma_xml_report(
 
 fn report_from_json(v: &serde_json::Value) -> JmaXmlReport {
     // 永続化した JSON から復元
-    let s = |key: &str| v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string());
-    let arr = |key: &str| {
+    let s = |key: &str| {
         v.get(key)
-            .and_then(|x| x.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|i| i.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .and_then(|x| x.as_str())
+            .map(std::string::ToString::to_string)
+    };
+    let arr = |key: &str| {
+        v.get(key).and_then(|x| x.as_array()).map_or_default(|a| {
+            a.iter()
+                .filter_map(|i| i.as_str().map(std::string::ToString::to_string))
+                .collect()
+        })
     };
     JmaXmlReport {
         id: s("id").unwrap_or_default(),
@@ -2168,7 +2132,7 @@ fn report_from_json(v: &serde_json::Value) -> JmaXmlReport {
         long_period_areas: arr("longPeriodAreas"),
         long_period_area_count: v
             .get("longPeriodAreaCount")
-            .and_then(|x| x.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as usize,
         comments: arr("comments"),
         headline_text: s("headlineText"),
@@ -2180,8 +2144,7 @@ fn entry_from_json(v: &serde_json::Value) -> JmaXmlFeedEntry {
     let s = |key: &str| {
         v.get(key)
             .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default()
+            .map_or_default(std::string::ToString::to_string)
     };
     JmaXmlFeedEntry {
         id: s("id"),
@@ -2350,8 +2313,7 @@ async fn process_jma_xml_feed(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) 
             if st
                 .failed_jma_xml_ids
                 .get(&id)
-                .map(|t| *t < stale_before)
-                .unwrap_or(false)
+                .is_some_and(|t| *t < stale_before)
             {
                 st.failed_jma_xml_ids.remove(&id);
             }
@@ -2367,8 +2329,7 @@ async fn process_jma_xml_feed(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) 
                 .persisted
                 .pending_jma_xml_entries
                 .get(&id)
-                .map(|p| p.first_attempt < stale_before)
-                .unwrap_or(false);
+                .is_some_and(|p| p.first_attempt < stale_before);
             if stale {
                 st.persisted.pending_jma_xml_entries.remove(&id);
             }
@@ -2395,8 +2356,7 @@ async fn process_jma_xml_feed(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) 
             r.report_date_time
                 .as_deref()
                 .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or(0)
+                .map_or(0, |dt| dt.timestamp_millis())
         });
         items
     };
@@ -2428,8 +2388,7 @@ async fn process_jma_xml_feed(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) 
             .filter(|e| {
                 st.failed_jma_xml_ids
                     .get(&e.id)
-                    .map(|t| now - t >= 10 * 60 * 1000)
-                    .unwrap_or(true)
+                    .is_none_or(|t| now - t >= 10 * 60 * 1000)
             })
             .collect()
     };
@@ -2478,8 +2437,7 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
             .persisted
             .earthquake_info_events
             .get(&id)
-            .map(|e| now - e.last_update > EARTHQUAKE_INFO_TTL_MS)
-            .unwrap_or(false);
+            .is_some_and(|e| now - e.last_update > EARTHQUAKE_INFO_TTL_MS);
         if expired {
             st.persisted.earthquake_info_events.remove(&id);
         }
@@ -2510,8 +2468,7 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
             .persisted
             .processed_earthquake_ids
             .get(&id)
-            .map(|t| now - *t > EARTHQUAKE_INFO_TTL_MS)
-            .unwrap_or(false);
+            .is_some_and(|t| now - *t > EARTHQUAKE_INFO_TTL_MS);
         if expired {
             st.persisted.processed_earthquake_ids.remove(&id);
         }
@@ -2535,8 +2492,7 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
             .persisted
             .wolfx_tsunami_events
             .get(&key)
-            .map(|e| now - e.last_update > EARTHQUAKE_INFO_TTL_MS)
-            .unwrap_or(false);
+            .is_some_and(|e| now - e.last_update > EARTHQUAKE_INFO_TTL_MS);
         if expired {
             st.persisted.wolfx_tsunami_events.remove(&key);
         }
@@ -2548,8 +2504,7 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
             .persisted
             .processed_tsunami_ids
             .get(&id)
-            .map(|t| now - *t > 24 * 60 * 60 * 1000)
-            .unwrap_or(false);
+            .is_some_and(|t| now - *t > 24 * 60 * 60 * 1000);
         if expired {
             st.persisted.processed_tsunami_ids.remove(&id);
         }
@@ -2716,7 +2671,10 @@ async fn run_socket_loop(
                         }
                     }
                     SocketKind::P2P => {
-                        let code = parsed.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                        let code = parsed
+                            .get("code")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0);
                         if code == 552 && should_use_p2p_tsunami_fallback(&ctx, &state).await {
                             handle_tsunami_data(&ctx, &state, &parsed).await;
                         } else if code == 551 {
@@ -2905,8 +2863,7 @@ impl Module for EarthquakeWarningModule {
                 .config
                 .earthquake_warning_section()
                 .and_then(|k| k.jma_xml_poll_interval_ms)
-                .map(|v| v as u64)
-                .unwrap_or(60_000);
+                .map_or(60_000, |v| v as u64);
             ctx.spawn(async move {
                 initialize_jma_xml_baseline(&ctx2, &state2).await;
                 loop {

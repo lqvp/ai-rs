@@ -37,9 +37,8 @@ pub fn validate_earthquake_data(data: &serde_json::Value) -> bool {
 
     let magnitude = record.get("Magnitude").or_else(|| record.get("Magunitude"));
     let magnitude_valid = magnitude
-        .and_then(|m| m.as_f64())
-        .map(|m| m.is_finite())
-        .unwrap_or(false);
+        .and_then(serde_json::Value::as_f64)
+        .is_some_and(f64::is_finite);
     let lat_valid = record["Latitude"].as_f64().is_some();
     let lon_valid = record["Longitude"].as_f64().is_some();
     let depth_valid = record["Depth"].as_f64().is_some();
@@ -52,27 +51,26 @@ pub fn validate_tsunami_data(data: &serde_json::Value) -> bool {
     let Some(obj) = data.as_object() else {
         return false;
     };
-    if !obj.get("id").map(|v| v.is_string()).unwrap_or(false) {
+    if !obj.get("id").is_some_and(serde_json::Value::is_string) {
         return false;
     }
-    if obj.get("code").and_then(|v| v.as_i64()) != Some(552) {
+    if obj.get("code").and_then(serde_json::Value::as_i64) != Some(552) {
         return false;
     }
-    if !obj.get("time").map(|v| v.is_string()).unwrap_or(false) {
+    if !obj.get("time").is_some_and(serde_json::Value::is_string) {
         return false;
     }
     if !obj
         .get("cancelled")
-        .map(|v| v.is_boolean())
-        .unwrap_or(false)
+        .is_some_and(serde_json::Value::is_boolean)
     {
         return false;
     }
     let Some(issue) = obj.get("issue").and_then(|v| v.as_object()) else {
         return false;
     };
-    if !issue.get("time").map(|v| v.is_string()).unwrap_or(false)
-        || !issue.get("type").map(|v| v.is_string()).unwrap_or(false)
+    if !issue.get("time").is_some_and(serde_json::Value::is_string)
+        || !issue.get("type").is_some_and(serde_json::Value::is_string)
     {
         return false;
     }
@@ -89,24 +87,24 @@ pub fn validate_p2p_quake_earthquake_data(data: &serde_json::Value) -> bool {
     let Some(obj) = data.as_object() else {
         return false;
     };
-    if !obj.get("id").map(|v| v.is_string()).unwrap_or(false)
-        || obj.get("code").and_then(|v| v.as_i64()) != Some(551)
+    if !obj.get("id").is_some_and(serde_json::Value::is_string)
+        || obj.get("code").and_then(serde_json::Value::as_i64) != Some(551)
     {
         return false;
     }
     let Some(issue) = obj.get("issue").and_then(|v| v.as_object()) else {
         return false;
     };
-    if !issue.get("time").map(|v| v.is_string()).unwrap_or(false)
-        || !issue.get("type").map(|v| v.is_string()).unwrap_or(false)
+    if !issue.get("time").is_some_and(serde_json::Value::is_string)
+        || !issue.get("type").is_some_and(serde_json::Value::is_string)
     {
         return false;
     }
     let Some(eq) = obj.get("earthquake").and_then(|v| v.as_object()) else {
         return false;
     };
-    if !eq.get("time").map(|v| v.is_string()).unwrap_or(false)
-        || !eq.get("maxScale").map(|v| v.is_number()).unwrap_or(false)
+    if !eq.get("time").is_some_and(serde_json::Value::is_string)
+        || !eq.get("maxScale").is_some_and(serde_json::Value::is_number)
     {
         return false;
     }
@@ -115,23 +113,22 @@ pub fn validate_p2p_quake_earthquake_data(data: &serde_json::Value) -> bool {
     let is_scaleprompt = issue
         .get("type")
         .and_then(|v| v.as_str())
-        .map(|t| t == "ScalePrompt")
-        .unwrap_or(false);
+        .is_some_and(|t| t == "ScalePrompt");
     if !is_scaleprompt {
         let Some(hypo) = eq.get("hypocenter").and_then(|v| v.as_object()) else {
             return false;
         };
-        if !hypo.get("name").map(|v| v.is_string()).unwrap_or(false)
-            || !hypo.get("depth").map(|v| v.is_number()).unwrap_or(false)
-            || !hypo.get("latitude").map(|v| v.is_number()).unwrap_or(false)
+        if !hypo.get("name").is_some_and(serde_json::Value::is_string)
+            || !hypo.get("depth").is_some_and(serde_json::Value::is_number)
+            || !hypo
+                .get("latitude")
+                .is_some_and(serde_json::Value::is_number)
             || !hypo
                 .get("longitude")
-                .map(|v| v.is_number())
-                .unwrap_or(false)
+                .is_some_and(serde_json::Value::is_number)
             || !hypo
                 .get("magnitude")
-                .map(|v| v.is_number())
-                .unwrap_or(false)
+                .is_some_and(serde_json::Value::is_number)
         {
             return false;
         }
@@ -162,11 +159,7 @@ pub fn should_report_p2p_quake_earthquake(
     if intensity_value < threshold.min_intensity {
         return false;
     }
-    let magnitude = eq
-        .hypocenter
-        .as_ref()
-        .map(|h| h.magnitude)
-        .unwrap_or(f64::NAN);
+    let magnitude = eq.hypocenter.as_ref().map_or(f64::NAN, |h| h.magnitude);
     !(intensity_value < 4 && magnitude.is_finite() && magnitude < threshold.min_magnitude_for_weak)
 }
 
@@ -196,7 +189,7 @@ pub fn should_report_earthquake_info(
 
 /// 分+震源地のキー (TS parity — 数字以外を除去して先頭12桁)
 pub fn earthquake_minute_location_key(time: &str, location: &str) -> String {
-    let digits: String = time.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits: String = time.chars().filter(char::is_ascii_digit).collect();
     let minute: String = digits.chars().take(12).collect();
     format!("{minute}|{location}")
 }
@@ -217,7 +210,7 @@ pub fn validate_wolfx_tsunami_data(data: &serde_json::Value) -> bool {
     let Some(obj) = data.as_object() else {
         return false;
     };
-    if !obj.get("status").map(|v| v.is_string()).unwrap_or(false) {
+    if !obj.get("status").is_some_and(serde_json::Value::is_string) {
         return false;
     }
     if let Some(trusted) = obj.get("trusted") {
@@ -251,9 +244,7 @@ pub fn is_trusted_wolfx_tsunami(data: &WolfxTsunamiData, now_ms: i64) -> bool {
     let Some(valid_until) = &data.valid_until else {
         return false;
     };
-    chrono::DateTime::parse_from_rfc3339(valid_until)
-        .map(|dt| dt.timestamp_millis() > now_ms)
-        .unwrap_or(false)
+    chrono::DateTime::parse_from_rfc3339(valid_until).is_ok_and(|dt| dt.timestamp_millis() > now_ms)
 }
 
 pub fn is_reportable_wolfx_tsunami(data: &WolfxTsunamiData) -> bool {
@@ -306,20 +297,29 @@ pub fn validate_earthquake_list_entry(data: &serde_json::Value) -> bool {
     let non_empty_str = |key: &str| {
         obj.get(key)
             .and_then(|v| v.as_str())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
+            .is_some_and(|s| !s.is_empty())
     };
     non_empty_str("Title")
         && non_empty_str("EventID")
-        && obj.get("time").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("time_full").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("location").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("magnitude").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("shindo").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("depth").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("latitude").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("longitude").map(|v| v.is_string()).unwrap_or(false)
-        && obj.get("info").map(|v| v.is_string()).unwrap_or(false)
+        && obj.get("time").is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("time_full")
+            .is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("location")
+            .is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("magnitude")
+            .is_some_and(serde_json::Value::is_string)
+        && obj.get("shindo").is_some_and(serde_json::Value::is_string)
+        && obj.get("depth").is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("latitude")
+            .is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("longitude")
+            .is_some_and(serde_json::Value::is_string)
+        && obj.get("info").is_some_and(serde_json::Value::is_string)
 }
 
 /// No1〜No50 を数値順に抽出 (TS parity)

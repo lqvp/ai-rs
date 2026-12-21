@@ -42,8 +42,7 @@ pub fn resolve_openai_settings(ctx: &ModuleContext) -> OpenaiSettings {
         max_tokens: conf.and_then(|c| c.max_tokens).map(|v| v as u32),
         timeout_ms: conf
             .and_then(|c| c.timeout_ms)
-            .map(|v| v as u64)
-            .unwrap_or(DEFAULT_TIMEOUT_MS),
+            .map_or(DEFAULT_TIMEOUT_MS, |v| v as u64),
     }
 }
 

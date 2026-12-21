@@ -61,7 +61,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
                     user_id,
                     user.to_string(),
                     doc.get("love").and_then(Value::as_i64).unwrap_or(0),
-                    doc.get("married").and_then(Value::as_bool).unwrap_or(false) as i64,
+                    i64::from(doc.get("married").and_then(Value::as_bool).unwrap_or(false)),
                     doc.get("name").and_then(Value::as_str),
                     doc.get("lastInteractedAt").and_then(Value::as_i64).unwrap_or(0),
                     doc.get("perModulesData").map(Value::to_string),
@@ -93,7 +93,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
                 rusqlite::params![
                     module,
                     doc.get("key").and_then(Value::as_str),
-                    doc.get("isChat").and_then(Value::as_bool).unwrap_or(false) as i64,
+                    i64::from(doc.get("isChat").and_then(Value::as_bool).unwrap_or(false)),
                     target,
                     doc.get("data").map(Value::to_string),
                     now,
@@ -135,7 +135,7 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
             let data = doc
                 .get("data")
                 .cloned()
-                .unwrap_or(Value::Object(Default::default()));
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
             tx.execute(
                 "INSERT OR REPLACE INTO module_data (module, data_json) VALUES (?1, ?2)",
                 rusqlite::params![module, data.to_string()],
@@ -283,6 +283,6 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(!flag.is_empty());
+        assert_ne!(flag, "");
     }
 }

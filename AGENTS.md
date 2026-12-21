@@ -25,7 +25,12 @@ cargo test --workspace          # 全テスト通過必須
 cargo build --workspace --release
 ```
 
-- CI (`.github/workflows/ci.yml`) は fmt / clippy(-D warnings) / test / boot smoke / release build を全 PR に強制する。**ローカルで通らないものを push しない**
+- CI (`.github/workflows/ci.yml`) は fmt / clippy(-D warnings) / doc(-D warnings) / test / boot smoke / release build を全 PR に強制する。**ローカルで通らないものを push しない**
+- **lint 構成**: workspace で `clippy::pedantic` を warn 有効化し、CI が `-D warnings` でエラー化する。`Cargo.toml` の `[workspace.lints.clippy]` に厳選した allow リストがある — 追加する場合は「なぜ妥当か」を AGENTS.md に残すこと。現在の判断:
+  - 数値キャスト系 (cast_precision_loss 等) — 震度計算・座標変換で意図的な丸めが支配的
+  - missing_errors_doc / missing_panics_doc / must_use_candidate / doc_markdown — アプリケーションコードでは過剰
+  - items_after_statements / ref_option / unused_async (+trait impl) / implicit_hasher / match_same_arms / match_wildcard_for_single_variants / format_push_string / float_cmp / fn_params_excessive_bools / manual_let_else / assigning_clones / struct_field_names / unnecessary_literal_bound — 意図的用法が支配的か機械修正が構造を壊す (例: unnecessary_literal_bound の autofix は trait を `&'static str` に変え全 impl を壊す)
+  - **`missing_docs` は意図的に無効** — 2000+ の pub API に強制するのはアプリケーションでは非現実的。代わりに doc ビルド自体 (intra-doc link / bare URL / HTML tag) を `-D warnings` で強制し、書かれた doc の正しさを担保する
 - 長いコンパイルを避けるため、変更クレートだけ先に検査してよい (`cargo clippy -p ai-modules`)。ただし最終的に workspace 全体で通すこと
 
 ## コーディング規約

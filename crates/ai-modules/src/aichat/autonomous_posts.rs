@@ -88,7 +88,7 @@ pub async fn run_auto_note(ctx: &ModuleContext, guard: &Arc<LlmUsageGuard>) {
         prompt: config
             .aichat_auto_note()
             .and_then(|s| s.prompt.as_deref())
-            .map(|s| s.to_string()),
+            .map(std::string::ToString::to_string),
     };
     let (api_url, api_key) = resolve_llm(config);
     let requires_key = api_url.starts_with("https://api.openai.com");

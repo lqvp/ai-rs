@@ -108,31 +108,29 @@ impl Bot {
                     doc.last_interacted_at = now;
                 })
                 .await;
-            match res {
-                Ok(Some(_)) => {}
-                _ => {
-                    // 未登録なら作成
-                    let doc = ai_store::models::FriendDoc {
-                        user_id: user_id.clone(),
-                        user: ai_store::models::FriendUser {
-                            id: user_id,
-                            username,
-                            host,
-                            name: None,
-                            birthday: None,
-                        },
-                        love: 0,
-                        married: false,
+            if let Ok(Some(())) = res {
+            } else {
+                // 未登録なら作成
+                let doc = ai_store::models::FriendDoc {
+                    user_id: user_id.clone(),
+                    user: ai_store::models::FriendUser {
+                        id: user_id,
+                        username,
+                        host,
                         name: None,
-                        last_interacted_at: now,
-                        per_modules_data: None,
-                        today_love_increments: 0,
-                        last_love_incremented_at: None,
-                        transfer_code: None,
-                        reversi_strength: None,
-                    };
-                    let _ = store.save_friend(&doc).await;
-                }
+                        birthday: None,
+                    },
+                    love: 0,
+                    married: false,
+                    name: None,
+                    last_interacted_at: now,
+                    per_modules_data: None,
+                    today_love_increments: 0,
+                    last_love_incremented_at: None,
+                    transfer_code: None,
+                    reversi_strength: None,
+                };
+                let _ = store.save_friend(&doc).await;
             }
         }
 
@@ -258,8 +256,8 @@ impl Bot {
                         tracing::warn!(error = %e, "failed to write last_waking_at");
                     }
                     tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
-                        _ = shutdown.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+                        () = shutdown.cancelled() => break,
                     }
                 }
             });
@@ -308,7 +306,7 @@ impl Bot {
                             }
                         }
                     }
-                    _ = shutdown.cancelled() => break,
+                    () = shutdown.cancelled() => break,
                 }
             }
         });
@@ -354,8 +352,11 @@ impl Bot {
 
 fn uuid_like() -> String {
     use rand::RngExt;
+    use std::fmt::Write as _;
     let mut rng = rand::rng();
-    (0..32)
-        .map(|_| format!("{:x}", rng.random_range(0..16u8)))
-        .collect()
+    let mut s = String::with_capacity(32);
+    for _ in 0..32 {
+        write!(s, "{:x}", rng.random_range(0..16u8)).unwrap();
+    }
+    s
 }

@@ -178,7 +178,7 @@ fn format_step(v: f64) -> String {
 
 /// TS 版 calcChartStepSize
 pub fn calc_chart_step_size(range: f64, tiks: i32) -> f64 {
-    let temp_step = range / tiks as f64;
+    let temp_step = range / f64::from(tiks);
     if temp_step <= 0.0 || !temp_step.is_finite() {
         return f64::NAN;
     }

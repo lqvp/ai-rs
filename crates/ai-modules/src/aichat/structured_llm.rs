@@ -209,8 +209,7 @@ pub fn extract_openai_content_text(content: &serde_json::Value) -> String {
                 .unwrap_or("")
                 .to_string()
         })
-        .collect::<Vec<_>>()
-        .join("")
+        .collect::<String>()
 }
 
 pub struct StructuredCallOptions {
@@ -337,8 +336,7 @@ pub async fn call_structured_json(
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
-            .map(extract_openai_content_text)
-            .unwrap_or_default(),
+            .map_or_default(extract_openai_content_text),
         Err(e) => {
             recorder.record(false, Some(LlmFailureKind::General)).await;
             tracing::warn!(error = %e, "structured llm response parse failed");

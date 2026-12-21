@@ -13,7 +13,7 @@ const Q: f64 = 100000.0;
 pub struct PolygonRegion {
     pub code: String,
     pub name: String,
-    /// parts[part][point] = (lat, lon) — 描画時に投影する
+    /// `parts[part][point]` = (lat, lon) — 描画時に投影する
     pub parts: Vec<Vec<(f32, f32)>>,
 }
 
@@ -31,7 +31,7 @@ struct Cursor<'a> {
     pos: usize,
 }
 
-impl<'a> Cursor<'a> {
+impl Cursor<'_> {
     fn u8(&mut self) -> u8 {
         let v = self.data[self.pos];
         self.pos += 1;
@@ -89,8 +89,8 @@ fn parse_polygons(data: &[u8], kind: u8) -> Vec<PolygonRegion> {
             let point_count = cur.u32() as usize;
             let mut pts = Vec::with_capacity(point_count);
             for _ in 0..point_count {
-                let lat = cur.i32() as f64 / Q;
-                let lon = cur.i32() as f64 / Q;
+                let lat = f64::from(cur.i32()) / Q;
+                let lon = f64::from(cur.i32()) / Q;
                 pts.push((lat as f32, lon as f32));
             }
             parts.push(pts);
@@ -176,10 +176,10 @@ impl Viewport {
         let mut min_lon = f64::MAX;
         let mut max_lon = f64::MIN;
         for (lat, lon) in points {
-            min_lat = min_lat.min(*lat as f64);
-            max_lat = max_lat.max(*lat as f64);
-            min_lon = min_lon.min(*lon as f64);
-            max_lon = max_lon.max(*lon as f64);
+            min_lat = min_lat.min(f64::from(*lat));
+            max_lat = max_lat.max(f64::from(*lat));
+            min_lon = min_lon.min(f64::from(*lon));
+            max_lon = max_lon.max(f64::from(*lon));
         }
         // 余白 25% (片側 12.5%)
         let lat_span = (max_lat - min_lat).max(0.5);
@@ -191,7 +191,7 @@ impl Viewport {
         // 最小スパンの保証 (中心を維持して拡大)
         let ensure_span = |min: &mut f64, max: &mut f64, min_span: f64| {
             if *max - *min < min_span {
-                let c = (*max + *min) / 2.0;
+                let c = f64::midpoint(*max, *min);
                 *min = c - min_span / 2.0;
                 *max = c + min_span / 2.0;
             }
@@ -209,7 +209,7 @@ impl Viewport {
     }
 
     pub fn center_lat(&self) -> f64 {
-        (self.min_lat + self.max_lat) / 2.0
+        f64::midpoint(self.min_lat, self.max_lat)
     }
 }
 
@@ -229,10 +229,10 @@ impl Projection {
         // 投影空間での範囲
         let proj_w = (vp.max_lon - vp.min_lon) * cos_lat0;
         let proj_h = vp.max_lat - vp.min_lat;
-        let scale = (width as f64 / proj_w).min(height as f64 / proj_h);
+        let scale = (f64::from(width) / proj_w).min(f64::from(height) / proj_h);
         // 中央寄せ
-        let x0 = (width as f64 - proj_w * scale) / 2.0;
-        let y0 = (height as f64 - proj_h * scale) / 2.0;
+        let x0 = (f64::from(width) - proj_w * scale) / 2.0;
+        let y0 = (f64::from(height) - proj_h * scale) / 2.0;
         Self {
             vp,
             cos_lat0,
@@ -244,8 +244,8 @@ impl Projection {
 
     /// (lat, lon) → (x, y) px。y は上向き正の緯度を画面の下向きに反転
     pub fn project(&self, lat: f32, lon: f32) -> (f32, f32) {
-        let px = (lon as f64 - self.vp.min_lon) * self.cos_lat0 * self.scale + self.x0;
-        let py = (self.vp.max_lat - lat as f64) * self.scale + self.y0;
+        let px = (f64::from(lon) - self.vp.min_lon) * self.cos_lat0 * self.scale + self.x0;
+        let py = (self.vp.max_lat - f64::from(lat)) * self.scale + self.y0;
         (px as f32, py as f32)
     }
 }
@@ -280,7 +280,7 @@ impl Default for MapStyle {
 /// ベース地図をキャンバスに描画する: 陸地ポリゴン + 県界
 /// (海は呼び出し側で背景色として塗るか fill_rect で先に塗る)
 pub fn draw_base_map(canvas: &mut Canvas, proj: &Projection, style: &MapStyle) {
-    draw_base_map_at(canvas, proj, style, 0.0, 0.0)
+    draw_base_map_at(canvas, proj, style, 0.0, 0.0);
 }
 
 /// オフセット指定版 — (ox, oy) だけ平行移動して描画する
@@ -409,8 +409,8 @@ mod tests {
         let prefs = prefectures();
         assert_eq!(prefs.len(), 47);
         let hokkaido = prefs.iter().find(|p| p.name == "北海道").unwrap();
-        assert!(!hokkaido.parts.is_empty());
-        let total: usize = hokkaido.parts.iter().map(|p| p.len()).sum();
+        assert_ne!(hokkaido.parts, [] as [std::vec::Vec<(f32, f32)>; 0]);
+        let total: usize = hokkaido.parts.iter().map(std::vec::Vec::len).sum();
         assert!(total > 100, "total={total}");
     }
 

@@ -203,10 +203,10 @@ impl Session {
                 };
                 engine.undo();
                 return if is_settai {
-                    if winner != Some(bot_color) {
-                        score
-                    } else {
+                    if winner == Some(bot_color) {
                         -score
+                    } else {
+                        score
                     }
                 } else if winner == Some(bot_color) {
                     score
@@ -322,8 +322,7 @@ impl Session {
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+            .map_or(0, |(i, _)| i);
         (engine, cans[best])
     }
 
@@ -527,10 +526,7 @@ pub async fn run_session(
                 return;
             }
             SessionCommand::Log { id, operation, pos } => {
-                let already = id
-                    .as_ref()
-                    .map(|i| session.applied_ops.contains(i))
-                    .unwrap_or(false);
+                let already = id.as_ref().is_some_and(|i| session.applied_ops.contains(i));
                 if !already && operation == "put" {
                     if let Some(engine) = session.engine.as_mut() {
                         // 範囲検証 (TS parity)
@@ -557,7 +553,7 @@ pub async fn run_session(
                 let bot_color = session.bot_color;
                 let strength = session.strength;
                 let is_settai = session.is_settai();
-                let is_llotheo = session.game.as_ref().map(|g| g.is_llotheo).unwrap_or(false);
+                let is_llotheo = session.game.as_ref().is_some_and(|g| g.is_llotheo);
                 let sumi = session.sumi_indexes.clone();
                 let sumi_near = session.sumi_near_indexes.clone();
                 let max_turn = session.max_turn;
@@ -615,7 +611,7 @@ async fn post_note(
         .create_note(ai_misskey::CreateNote {
             text: Some(text.to_string()),
             visibility: Some("home".to_string()),
-            renote_id: renote_id.map(|s| s.to_string()),
+            renote_id: renote_id.map(std::string::ToString::to_string),
             ..Default::default()
         })
         .await;

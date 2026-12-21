@@ -65,7 +65,7 @@ pub async fn count_active_user_entries(store: &AichatMemoryStore, user_id: &str)
             entry.user_id.as_deref() == Some(user_id)
                 && entry.status == "active"
                 && entry.superseded_by.is_none()
-                && entry.expires_at.map(|e| e > now).unwrap_or(true)
+                && entry.expires_at.is_none_or(|e| e > now)
         })
         .count()
 }

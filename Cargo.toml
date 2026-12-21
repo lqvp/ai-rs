@@ -41,3 +41,38 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# うるさすぎる/実益の薄い lint は allow (AGENTS.md 参照)
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+needless_pass_by_value = "allow"
+unreadable_literal = "allow"
+many_single_char_names = "allow"
+struct_excessive_bools = "allow"
+unnecessary_literal_bound = "allow"
+# 以下は意図的な用法が支配的なため allow (詳細は AGENTS.md)
+items_after_statements = "allow"
+ref_option = "allow"
+unused_async = "allow"
+unused_async_trait_impl = "allow"
+implicit_hasher = "allow"
+match_same_arms = "allow"
+match_wildcard_for_single_variants = "allow"
+format_push_string = "allow"
+float_cmp = "allow"
+fn_params_excessive_bools = "allow"
+manual_let_else = "allow"
+assigning_clones = "allow"
+struct_field_names = "allow"
+

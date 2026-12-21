@@ -174,8 +174,7 @@ fn parse_full_json_tool_calls(content: &str) -> Option<ParseToolCallsResult> {
     let cleaned = parsed
         .get("content")
         .and_then(|c| c.as_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim().to_string());
     Some(ParseToolCallsResult {
         tool_calls,
         cleaned_content: cleaned,
@@ -307,8 +306,7 @@ fn parse_embedded_json_tool_calls(content: &str) -> ParseToolCallsResult {
                 let mut start = json_start;
                 let line_start = content[..json_start.saturating_sub(1)]
                     .rfind('\n')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                    .map_or(0, |i| i + 1);
                 let preceding_line = content[line_start..json_start].trim_end_matches(['\r', '\n']);
                 let fence_open = regex::Regex::new(r"^[ \t]{0,3}`{3,}[^\r\n`]*\r?$").unwrap();
                 if fence_open.is_match(preceding_line)
@@ -328,44 +326,39 @@ fn parse_embedded_json_tool_calls(content: &str) -> ParseToolCallsResult {
         };
 
         let raw_json = &content[json_start..=json_end];
-        match serde_json::from_str::<serde_json::Value>(raw_json) {
-            Ok(parsed) => {
-                if parsed
-                    .as_object()
-                    .map(|o| o.contains_key("tool_calls"))
-                    .unwrap_or(false)
-                {
-                    let calls = parsed
-                        .get("tool_calls")
-                        .and_then(|t| t.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|entry| {
-                                    let id = format!("call_json_{fallback_index}");
-                                    fallback_index += 1;
-                                    tool_call_from_json(entry, &id)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    matches.push(Entry {
-                        start: json_start,
-                        end: json_end,
-                        calls,
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) {
+            if parsed
+                .as_object()
+                .is_some_and(|o| o.contains_key("tool_calls"))
+            {
+                let calls = parsed
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(|entry| {
+                                let id = format!("call_json_{fallback_index}");
+                                fallback_index += 1;
+                                tool_call_from_json(entry, &id)
+                            })
+                            .collect::<Vec<_>>()
                     });
-                }
-                scan_index = json_end + 1;
+                matches.push(Entry {
+                    start: json_start,
+                    end: json_end,
+                    calls,
+                });
             }
-            Err(_) => {
-                if has_top_level_tool_calls_key(raw_json) {
-                    matches.push(Entry {
-                        start: json_start,
-                        end: json_end,
-                        calls: Vec::new(),
-                    });
-                }
-                scan_index = json_end + 1;
+            scan_index = json_end + 1;
+        } else {
+            if has_top_level_tool_calls_key(raw_json) {
+                matches.push(Entry {
+                    start: json_start,
+                    end: json_end,
+                    calls: Vec::new(),
+                });
             }
+            scan_index = json_end + 1;
         }
     }
 
@@ -423,9 +416,8 @@ fn strip_empty_code_fences(content: &str) -> String {
         }
         if !line.trim().is_empty() {
             // closeでない行で内容があれば保持対象
-            let is_close = closing_fence_length(line)
-                .map(|c| c >= open_fence_length.unwrap())
-                .unwrap_or(false);
+            let is_close =
+                closing_fence_length(line).is_some_and(|c| c >= open_fence_length.unwrap());
             if !is_close {
                 has_block_content = true;
             }
@@ -521,9 +513,10 @@ pub fn parse_tool_calls_from_content(content: &str) -> ParseToolCallsResult {
     let mut cleaned = content_without_xml;
     for entry in matches.iter().rev() {
         // レガシー形式: arguments は JSON parse して正規化 (TS parity)
-        let arguments = serde_json::from_str::<serde_json::Value>(&entry.raw_json)
-            .map(|v| normalize_tool_arguments(Some(&v)))
-            .unwrap_or_else(|_| entry.raw_json.clone());
+        let arguments = serde_json::from_str::<serde_json::Value>(&entry.raw_json).map_or_else(
+            |_| entry.raw_json.clone(),
+            |v| normalize_tool_arguments(Some(&v)),
+        );
         tool_calls.push(ParsedToolCall {
             id: format!("call_legacy_{}_{}", entry.name, entry.index),
             r#type: "function".to_string(),

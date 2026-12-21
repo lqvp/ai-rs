@@ -64,7 +64,7 @@ pub fn spawn_managed_socket(
             tracing::info!(label = %options.label, "connecting websocket");
             let connect = tokio_tungstenite::connect_async(request);
             let ws = tokio::select! {
-                _ = shutdown.cancelled() => break,
+                () = shutdown.cancelled() => break,
                 result = connect => result,
             };
 
@@ -83,8 +83,8 @@ pub fn spawn_managed_socket(
                         reconnect_attempts,
                     );
                     tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        () = shutdown.cancelled() => break,
+                        () = tokio::time::sleep(Duration::from_millis(delay)) => {}
                     }
                     continue;
                 }
@@ -98,20 +98,12 @@ pub fn spawn_managed_socket(
 
             // heartbeat: タイムアウト監視 — 最後のメッセージ受信時刻を見る
             let mut last_message_at = std::time::Instant::now();
-            let hb_interval = options
-                .heartbeat
-                .as_ref()
-                .map(|h| h.interval_ms)
-                .unwrap_or(30_000);
-            let hb_timeout = options
-                .heartbeat
-                .as_ref()
-                .map(|h| h.timeout_ms)
-                .unwrap_or(60_000);
+            let hb_interval = options.heartbeat.as_ref().map_or(30_000, |h| h.interval_ms);
+            let hb_timeout = options.heartbeat.as_ref().map_or(60_000, |h| h.timeout_ms);
 
             loop {
                 tokio::select! {
-                    _ = shutdown.cancelled() => break 'outer,
+                    () = shutdown.cancelled() => break 'outer,
                     msg = read.next() => {
                         match msg {
                             Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
@@ -128,8 +120,10 @@ pub fn spawn_managed_socket(
                                     }
                                 }
                             }
-                            Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_)))
-                            | Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                            Some(Ok(
+                                tokio_tungstenite::tungstenite::Message::Ping(_)
+                                | tokio_tungstenite::tungstenite::Message::Pong(_),
+                            )) => {
                                 last_message_at = std::time::Instant::now();
                             }
                             Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
@@ -142,7 +136,7 @@ pub fn spawn_managed_socket(
                             _ => {}
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(hb_interval)) => {
+                    () = tokio::time::sleep(Duration::from_millis(hb_interval)) => {
                         if options.heartbeat.is_some()
                             && last_message_at.elapsed() > Duration::from_millis(hb_timeout)
                         {
@@ -165,8 +159,8 @@ pub fn spawn_managed_socket(
                 reconnect_attempts,
             );
             tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                () = shutdown.cancelled() => break,
+                () = tokio::time::sleep(Duration::from_millis(delay)) => {}
             }
         }
     });

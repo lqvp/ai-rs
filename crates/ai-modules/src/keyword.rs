@@ -49,9 +49,13 @@ fn morph_tokenize(segmenter: &mut Segmenter, text: &str) -> Vec<MorphToken> {
         Ok(t) => t,
         Err(_) => return out,
     };
-    for token in tokens.iter_mut() {
+    for token in &mut tokens {
         let surface = token.surface.to_string();
-        let details: Vec<String> = token.details().iter().map(|d| d.to_string()).collect();
+        let details: Vec<String> = token
+            .details()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         // lindera ipadic details: [品詞, 細分類1, 細分類2, 細分類3, 活用型, 活用形, 原形, 読み, 発音]
         // mecab token[2] = 品詞細分類1 → details[1]
         // mecab token[8] = 発音 → details[8] (なければ details[7] の読みを代用)
@@ -155,7 +159,7 @@ impl KeywordModule {
                 note.user_id != self_id
                     && note.text.is_some()
                     && note.cw.is_none()
-                    && matches!(note.visibility.as_deref(), Some("public") | Some("home"))
+                    && matches!(note.visibility.as_deref(), Some("public" | "home"))
             })
             .collect();
 
@@ -200,11 +204,7 @@ impl KeywordModule {
             tracing::warn!(error = %e, "keyword: failed to save learned keywords");
         }
 
-        let reading = keyword
-            .pron
-            .as_deref()
-            .map(kana_to_hira)
-            .unwrap_or_default();
+        let reading = keyword.pron.as_deref().map_or_default(kana_to_hira);
         let text = ctx.runtime.serifs.get(
             "keyword.learned",
             &[("keyword", &keyword.surface), ("reading", &reading)],
@@ -260,7 +260,7 @@ impl Module for KeywordModule {
         // 30 分毎に学習 (in-process タイマー。TS 版も非永続)
         {
             let state = Arc::clone(&self.state);
-            ctx.every(std::time::Duration::from_secs(60 * 30), move |task_ctx| {
+            ctx.every(std::time::Duration::from_mins(30), move |task_ctx| {
                 let state = Arc::clone(&state);
                 async move {
                     KeywordModule::learn(&task_ctx, &state).await;
@@ -269,7 +269,7 @@ impl Module for KeywordModule {
         }
         // 24 時間毎に cleanup
         ctx.every(
-            std::time::Duration::from_secs(60 * 60 * 24),
+            std::time::Duration::from_hours(24),
             move |task_ctx| async move {
                 KeywordModule::cleanup(&task_ctx).await;
             },

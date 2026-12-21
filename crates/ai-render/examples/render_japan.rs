@@ -1,4 +1,4 @@
-use ai_render::japan_map::*;
+use ai_render::japan_map::{draw_base_map, MapStyle, Projection, Viewport};
 use ai_render::Canvas;
 
 fn main() {

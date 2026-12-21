@@ -55,17 +55,18 @@ pub struct SpinOptions<'a> {
 }
 
 pub fn spin(text: &str, options: Option<SpinOptions>) -> String {
+    use std::fmt::Write as _;
     match options {
         Some(opts) => {
             let mut tag = "spin".to_string();
             if let Some(axis) = opts.axis {
-                tag.push_str(&format!(".{axis}"));
+                write!(tag, ".{axis}").unwrap();
             }
             if let Some(direction) = opts.direction {
-                tag.push_str(&format!(".{direction}"));
+                write!(tag, ".{direction}").unwrap();
             }
             if let Some(speed) = opts.speed {
-                tag.push_str(&format!(".speed={speed}"));
+                write!(tag, ".speed={speed}").unwrap();
             }
             format!("$[{tag} {text}]")
         }

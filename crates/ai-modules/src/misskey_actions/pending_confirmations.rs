@@ -62,11 +62,7 @@ impl PendingConfirmations {
         };
         let mut map = self.inner.lock().unwrap();
         // 期限切れ掃除
-        if map
-            .get(user_id)
-            .map(|p| now >= p.expires_at)
-            .unwrap_or(false)
-        {
+        if map.get(user_id).is_some_and(|p| now >= p.expires_at) {
             map.remove(user_id);
         }
         if let Some(existing) = map.get_mut(user_id) {
@@ -106,11 +102,7 @@ impl PendingConfirmations {
     pub async fn get_pending(&self, user_id: &str) -> Option<PendingConfirmation> {
         let now = now_ms();
         let mut map = self.inner.lock().unwrap();
-        if map
-            .get(user_id)
-            .map(|p| now >= p.expires_at)
-            .unwrap_or(false)
-        {
+        if map.get(user_id).is_some_and(|p| now >= p.expires_at) {
             map.remove(user_id);
         }
         map.get(user_id).cloned()
@@ -126,11 +118,7 @@ impl PendingConfirmations {
     ) -> Option<(bool, PendingConfirmation)> {
         let now = now_ms();
         let mut map = self.inner.lock().unwrap();
-        if map
-            .get(user_id)
-            .map(|p| now >= p.expires_at)
-            .unwrap_or(false)
-        {
+        if map.get(user_id).is_some_and(|p| now >= p.expires_at) {
             map.remove(user_id);
         }
         let pending = map.get(user_id)?.clone();
@@ -241,7 +229,7 @@ pub fn format_confirmation_item(item: &PendingItem) -> String {
             }
             if args
                 .get("localOnly")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 details.push("ローカルのみ".to_string());
@@ -275,8 +263,7 @@ pub fn format_pending_confirmation(pending: &PendingConfirmation) -> String {
         lines.push(format!("{}. {}", i + 1, format_confirmation_item(item)));
     }
     lines.push(format!(
-        "実行する場合は「{}」、止める場合は「{}」とだけ返信してください。（5分以内）",
-        MISSKEY_ACTION_CONFIRM_TEXT, MISSKEY_ACTION_CANCEL_TEXT
+        "実行する場合は「{MISSKEY_ACTION_CONFIRM_TEXT}」、止める場合は「{MISSKEY_ACTION_CANCEL_TEXT}」とだけ返信してください。（5分以内）"
     ));
     lines.join("\n")
 }

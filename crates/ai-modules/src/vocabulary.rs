@@ -488,7 +488,7 @@ mod tests {
         let mut rng = rand::rng();
         for _ in 0..100 {
             let item = gen_item(&mut rng);
-            assert!(!item.is_empty());
+            assert_ne!(item, "");
         }
     }
 }

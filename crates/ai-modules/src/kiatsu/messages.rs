@@ -33,7 +33,7 @@ pub fn build_mention_message(
 ) -> String {
     let spot = normalize_spot(location_name);
     let hour = observed_at_local.and_then(|s| s.get(11..16));
-    let suffix = hour.map(|h| format!("（{h}時点）")).unwrap_or_default();
+    let suffix = hour.map_or_default(|h| format!("（{h}時点）"));
 
     if delta_hpa.is_none() {
         if has_forecast_image {

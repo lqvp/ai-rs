@@ -245,7 +245,11 @@ pub fn build_openai_messages(
 
     let question_content = content_with_system_note(&ai_chat.question, &ai_chat.turn_notice);
 
-    if !image_files.is_empty() {
+    if image_files.is_empty() {
+        messages.push(OpenaiMessage::User {
+            content: OpenaiContent::Text(question_content),
+        });
+    } else {
         let mut parts = vec![crate::aichat::types::OpenaiContentPart::Text {
             r#type: "text".to_string(),
             text: question_content,
@@ -260,10 +264,6 @@ pub fn build_openai_messages(
         }
         messages.push(OpenaiMessage::User {
             content: OpenaiContent::Parts(parts),
-        });
-    } else {
-        messages.push(OpenaiMessage::User {
-            content: OpenaiContent::Text(question_content),
         });
     }
 

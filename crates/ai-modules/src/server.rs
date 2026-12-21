@@ -61,7 +61,7 @@ impl Module for ServerModule {
                     .body
                     .get("cpu_usage")
                     .or_else(|| event.body.get("cpu"))
-                    .and_then(|v| v.as_f64());
+                    .and_then(serde_json::Value::as_f64);
                 if let Some(cpu) = cpu {
                     *state.recent_stat.lock().await = Some(cpu);
                 }

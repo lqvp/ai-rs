@@ -47,7 +47,7 @@ pub fn observation_points() -> &'static [KyoshinPoint] {
 }
 
 fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
-    let (r, g, b) = (r as f64, g as f64, b as f64);
+    let (r, g, b) = (f64::from(r), f64::from(g), f64::from(b));
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     if (min - max).abs() < f64::EPSILON {
@@ -115,7 +115,7 @@ pub fn intensity_color(intensity: f64) -> String {
     } else {
         ((i - a.0) / (b.0 - a.0)).clamp(0.0, 1.0)
     };
-    let lerp = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
+    let lerp = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
     format!(
         "#{:02X}{:02X}{:02X}",
         lerp(a.1, b.1),
@@ -130,7 +130,7 @@ fn gif_bytes_to_intensity_map(gif_bytes: &[u8]) -> Option<Vec<Option<f64>>> {
     let mut opts = gif::DecodeOptions::new();
     opts.set_color_output(gif::ColorOutput::Indexed);
     let mut decoder = opts.read_info(gif_bytes).ok()?;
-    let palette = decoder.global_palette().map(|p| p.to_vec())?;
+    let palette = decoder.global_palette().map(<[u8]>::to_vec)?;
     let frame = decoder.read_next_frame().ok()??;
     let width = frame.width as usize;
     let height = frame.height as usize;

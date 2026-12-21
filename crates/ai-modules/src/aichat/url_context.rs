@@ -28,9 +28,7 @@ fn hostname_of(url: &str) -> Option<String> {
 }
 
 pub fn is_youtube_url(url: &str) -> bool {
-    hostname_of(url)
-        .map(|h| YOUTUBE_HOSTS.contains(&h.as_str()))
-        .unwrap_or(false)
+    hostname_of(url).is_some_and(|h| YOUTUBE_HOSTS.contains(&h.as_str()))
 }
 
 /// YouTube URL の正規化 (TS parity — watch?v= 形式へ統一)
@@ -50,8 +48,7 @@ pub fn normalize_youtube_url(url: &str) -> String {
             video_id = parsed
                 .query_pairs()
                 .find(|(k, _)| k == "v")
-                .map(|(_, v)| v.to_string())
-                .unwrap_or_default();
+                .map_or_default(|(_, v)| v.to_string());
         }
         if !video_id.is_empty() {
             return format!("https://www.youtube.com/watch?v={video_id}");
@@ -126,18 +123,18 @@ pub async fn collect_url_info(ai_chat: &AiChat, server_host: &str) -> UrlPreview
                 .unwrap_or("");
             let sensitive = preview
                 .get("sensitive")
-                .and_then(|s| s.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let preview_url = preview.get("url").and_then(|u| u.as_str()).unwrap_or(url);
             fallback_url_info += &format!(
                 "補足として提供されたURLの情報は次の通り:URL=>{preview_url}サイト名({sitename})、"
             );
-            if !sensitive {
+            if sensitive {
+                fallback_url_info += "これはセンシティブなURLの可能性があるため、質問にあるURLとサイト名のみで、回答の参考にすること(使わなくても良い)。\n";
+            } else {
                 fallback_url_info += &format!(
                     "タイトル({title})、説明({description})、質問にあるURLとサイト名・タイトル・説明を組み合わせ、回答の参考にすること。\n"
                 );
-            } else {
-                fallback_url_info += "これはセンシティブなURLの可能性があるため、質問にあるURLとサイト名のみで、回答の参考にすること(使わなくても良い)。\n";
             }
         }
     }

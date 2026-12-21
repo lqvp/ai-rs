@@ -136,7 +136,7 @@ impl TalkModule {
             best.chars().skip(1).collect::<String>()
         };
 
-        let name = friend.name().map(|s| s.to_string());
+        let name = friend.name().map(std::string::ToString::to_string);
         let name = name.as_deref();
 
         if crate::util::msg_includes(text, &["こんにちは", "こんにちわ"]) {
@@ -220,7 +220,7 @@ impl TalkModule {
     ) -> anyhow::Result<Option<TalkOutcome>> {
         let text = msg.text.as_deref().unwrap_or("");
         let extracted = crate::util::extracted_text(text);
-        let name = friend.name().map(|s| s.to_string());
+        let name = friend.name().map(std::string::ToString::to_string);
         let name = name.as_deref();
 
         // (.+?)た(から|ので)(褒|ほ)めて / (.+?)る(から|ので)(褒|ほ)めて / (.+?)だから(褒|ほ)めて
@@ -356,7 +356,7 @@ impl Module for TalkModule {
 
         // omedeto
         if crate::util::msg_includes(&text, &["おめでと"]) {
-            let name = friend.name().map(|s| s.to_string());
+            let name = friend.name().map(std::string::ToString::to_string);
             let out = Self::serif_name(ctx, "omedeto", name.as_deref());
             crate::util::reply_note(ctx, msg, out, None).await?;
             return Ok(MentionResult::handled());
@@ -410,7 +410,7 @@ impl Module for TalkModule {
         if hug_match {
             let now = chrono::Utc::now().timestamp_millis();
             let mut data = friend.get_per_modules_data(MODULE_KEY).await?;
-            if let Some(last) = data.get("lastHuggedAt").and_then(|v| v.as_i64()) {
+            if let Some(last) = data.get("lastHuggedAt").and_then(serde_json::Value::as_i64) {
                 if now - last < 1000 * 60 {
                     return Ok(MentionResult::handled());
                 }
@@ -462,7 +462,7 @@ impl Module for TalkModule {
         if crate::util::or_match(&text, &["痛い", "いたい"])
             || crate::util::extracted_text(&text).ends_with("痛い")
         {
-            let name = friend.name().map(|s| s.to_string());
+            let name = friend.name().map(std::string::ToString::to_string);
             let out = Self::serif_name(ctx, "itai", name.as_deref());
             crate::util::reply_note(ctx, msg, out, None).await?;
             return Ok(MentionResult::handled());

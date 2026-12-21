@@ -154,11 +154,7 @@ impl AichatMemoryStore {
     }
 
     pub async fn get_entries(&self) -> Vec<MemoryEntry> {
-        self.store
-            .load()
-            .await
-            .map(|f| f.entries)
-            .unwrap_or_default()
+        self.store.load().await.map_or_default(|f| f.entries)
     }
 
     pub async fn get_profile_summary(&self, user_id: &str) -> Option<UserProfileSummary> {
@@ -208,7 +204,7 @@ impl AichatMemoryStore {
         self.store
             .update(|file| {
                 let mut result = MemoryUpsertResult::default();
-                for incoming in entries.iter() {
+                for incoming in &entries {
                     if incoming.content.is_empty() || incoming.memory_key.is_empty() {
                         result.skipped += 1;
                         continue;
@@ -286,7 +282,7 @@ impl AichatMemoryStore {
         self.store
             .update(|file| {
                 let mut count = 0;
-                for entry in file.entries.iter_mut() {
+                for entry in &mut file.entries {
                     if entry.user_id.as_deref() == Some(user_id) && entry.status == "active" {
                         entry.status = "archived".to_string();
                         entry.archived_at = Some(now);
@@ -304,8 +300,7 @@ impl AichatMemoryStore {
         self.store
             .load()
             .await
-            .map(|f| f.memory_opt_out_users.contains_key(user_id))
-            .unwrap_or(false)
+            .is_ok_and(|f| f.memory_opt_out_users.contains_key(user_id))
     }
 
     pub async fn set_memory_opt_out(&self, user_id: &str, opted_out: bool) {

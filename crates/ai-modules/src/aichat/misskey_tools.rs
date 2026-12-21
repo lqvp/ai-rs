@@ -14,10 +14,10 @@ const MAX_RESULT_CHARS: usize = 8000;
 fn is_restricted_note(note: &serde_json::Value) -> bool {
     let local_only = note
         .get("localOnly")
-        .and_then(|l| l.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let visibility = note.get("visibility").and_then(|v| v.as_str());
-    local_only || matches!(visibility, Some("specified") | Some("followers"))
+    local_only || matches!(visibility, Some("specified" | "followers"))
 }
 
 fn redact_note(note: &serde_json::Value) -> serde_json::Value {
@@ -160,7 +160,7 @@ where
     let require_string = |key: &str| -> Result<String, String> {
         args.get(key)
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("Error: {name} requires a non-empty \"{key}\" string."))
     };
@@ -184,7 +184,7 @@ where
                 "notes/search",
                 serde_json::json!({
                     "query": query,
-                    "limit": clamp_limit(args.get("limit").and_then(|l| l.as_i64()), 20, 10),
+                    "limit": clamp_limit(args.get("limit").and_then(serde_json::Value::as_i64), 20, 10),
                 }),
                 redact_notes
             )
@@ -209,7 +209,7 @@ where
                 "users/search",
                 serde_json::json!({
                     "query": query,
-                    "limit": clamp_limit(args.get("limit").and_then(|l| l.as_i64()), 10, 5),
+                    "limit": clamp_limit(args.get("limit").and_then(serde_json::Value::as_i64), 10, 5),
                 }),
                 |v: &serde_json::Value| v.clone()
             )
@@ -223,7 +223,7 @@ where
                 "users/notes",
                 serde_json::json!({
                     "userId": user_id,
-                    "limit": clamp_limit(args.get("limit").and_then(|l| l.as_i64()), 20, 10),
+                    "limit": clamp_limit(args.get("limit").and_then(serde_json::Value::as_i64), 20, 10),
                 }),
                 redact_notes
             )

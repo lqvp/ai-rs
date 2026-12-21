@@ -87,7 +87,13 @@ mod tests {
     #[test]
     fn body_without_mention_is_not_leading() {
         let (mentions, _) = scan_leading_mentions("占い @ai");
-        assert!(mentions.is_empty());
+        assert_eq!(
+            mentions,
+            [] as [(
+                std::string::String,
+                std::option::Option<std::string::String>
+            ); 0]
+        );
     }
 
     #[test]

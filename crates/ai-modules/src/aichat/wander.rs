@@ -83,7 +83,10 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
     let mut reactions = Vec::new();
     if let Some(arr) = obj.get("reactions").and_then(|r| r.as_array()) {
         for item in arr {
-            let index = item.get("index").and_then(|i| i.as_i64()).unwrap_or(-1);
+            let index = item
+                .get("index")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(-1);
             let emoji = item
                 .get("emoji")
                 .and_then(|e| e.as_str())
@@ -101,7 +104,7 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
         if r.is_array() || !r.is_object() {
             return None;
         }
-        let index = r.get("index").and_then(|i| i.as_i64())?;
+        let index = r.get("index").and_then(serde_json::Value::as_i64)?;
         if index < 0 || index as usize >= candidate_count {
             return None;
         }
@@ -112,10 +115,9 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
             .filter(|t| !t.is_empty())?;
         let delta = r
             .get("delta")
-            .and_then(|d| d.as_f64())
+            .and_then(serde_json::Value::as_f64)
             .filter(|d| d.is_finite())
-            .map(|d| (d.trunc() as i64).clamp(-1, 1))
-            .unwrap_or(0);
+            .map_or(0, |d| (d.trunc() as i64).clamp(-1, 1));
         let reaction = r
             .get("reaction")
             .and_then(|e| e.as_str())
@@ -157,7 +159,7 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
                     choices,
                     multiple: poll_obj
                         .get("multiple")
-                        .and_then(|m| m.as_bool())
+                        .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
                 })
             } else {
@@ -219,7 +221,7 @@ pub fn attachment_text(file_type: Option<&str>, comment: Option<&str>) -> Option
 }
 
 pub fn is_image_attachment(file_type: Option<&str>) -> bool {
-    file_type.map(|t| t.starts_with("image/")).unwrap_or(false)
+    file_type.is_some_and(|t| t.starts_with("image/"))
 }
 
 /// 散策ノートのユーザー向けテキスト構築用コンテキストテキスト (TS timelineContextText parity)

@@ -139,15 +139,15 @@ pub async fn fetch_initial_timeline_context(
             text: note
                 .get("text")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+                .map(std::string::ToString::to_string),
             local_only: note
                 .get("localOnly")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
             visibility: note
                 .get("visibility")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+                .map(std::string::ToString::to_string),
         }
     };
 
@@ -255,7 +255,11 @@ pub async fn find_existing_history_in_chain(
     let ids: Vec<String> = data
         .as_array()?
         .iter()
-        .filter_map(|n| n.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()))
+        .filter_map(|n| {
+            n.get("id")
+                .and_then(|i| i.as_str())
+                .map(std::string::ToString::to_string)
+        })
         .collect();
     history.find_any_by_post_ids(&ids).await
 }

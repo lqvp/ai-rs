@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
     let self_id = me.as_ref().map(|m| m.id.clone());
     // TS 版の二重処理防止に使うボットの username とローカルホスト名。
     // username は me API の実アカウントから、ホストは config の server.host URL から取る。
-    let bot_username = me.as_ref().map(|m| m.username.clone()).unwrap_or_default();
+    let bot_username = me.as_ref().map_or_default(|m| m.username.clone());
     let server_host = config
         .server
         .host
@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    _ = shutdown.cancelled() => break,
+                    () = shutdown.cancelled() => break,
                     else => break,
                 }
             }

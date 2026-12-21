@@ -9,7 +9,7 @@ const DAY_MS: f64 = 86_400_000.0;
 fn is_retrievable(entry: &MemoryEntry, now: i64) -> bool {
     entry.status == "active"
         && entry.superseded_by.is_none()
-        && entry.expires_at.map(|e| e > now).unwrap_or(true)
+        && entry.expires_at.is_none_or(|e| e > now)
 }
 
 fn overlap_score(entry: &MemoryEntry, query_tokens: &HashSet<String>) -> f64 {
@@ -105,8 +105,7 @@ pub fn has_query_relevance(entry: &MemoryEntry, query_tokens: &HashSet<String>, 
         let recently_confirmed = now - entry.last_confirmed_at <= (14.0 * DAY_MS) as i64;
         let expiring_soon = entry
             .expires_at
-            .map(|e| e - now <= (14.0 * DAY_MS) as i64)
-            .unwrap_or(false);
+            .is_some_and(|e| e - now <= (14.0 * DAY_MS) as i64);
         return entry.importance >= 4 && (recently_confirmed || expiring_soon);
     }
     entry.kind == "preference" && entry.importance >= 4
@@ -156,10 +155,10 @@ pub fn retrieve_relevant_memories(
     let sort_by_score = |a: &MemoryEntry, b: &MemoryEntry| {
         let diff = score_memory_for_query(b, &query_tokens, now)
             - score_memory_for_query(a, &query_tokens, now);
-        if diff != 0.0 {
-            diff.partial_cmp(&0.0).unwrap()
-        } else {
+        if diff == 0.0 {
             b.last_confirmed_at.cmp(&a.last_confirmed_at)
+        } else {
+            diff.partial_cmp(&0.0).unwrap()
         }
     };
 

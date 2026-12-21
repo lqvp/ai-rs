@@ -51,8 +51,8 @@ pub fn parse_jst_date_time(value: &str) -> Option<chrono::DateTime<chrono::Fixed
         .get(6)
         .and_then(|m| m.as_str().parse().ok())
         .unwrap_or(0);
-    let fraction = caps.get(7).map(|m| m.as_str()).unwrap_or("");
-    let millis: u32 = format!("{:0<3}", fraction).parse().unwrap_or(0);
+    let fraction = caps.get(7).map_or("", |m| m.as_str());
+    let millis: u32 = format!("{fraction:0<3}").parse().unwrap_or(0);
     let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?
         .and_hms_milli_opt(hour, minute, second, millis)?;
     let jst = chrono::FixedOffset::east_opt(9 * 3600)?;
@@ -226,9 +226,10 @@ pub fn generate_earthquake_message(data: &WolfxEarthquakeData, is_initial: bool)
         message += "\n\n──────────\n";
     }
 
-    let announced = parse_jst_date_time(&data.announced_time)
-        .map(format_jst_date_time)
-        .unwrap_or_else(|| format!("{} JST", data.announced_time));
+    let announced = parse_jst_date_time(&data.announced_time).map_or_else(
+        || format!("{} JST", data.announced_time),
+        format_jst_date_time,
+    );
     let eew_kind = if data.is_warn {
         "緊急地震速報（警報）"
     } else {
@@ -300,8 +301,7 @@ pub fn generate_earthquake_info_message(entry: &WolfxEarthquakeListEntry) -> Str
         &entry.time_full
     };
     let event_time = parse_jst_date_time(time_str)
-        .map(format_jst_date_time)
-        .unwrap_or_else(|| format!("{time_str} JST"));
+        .map_or_else(|| format!("{time_str} JST"), format_jst_date_time);
     let mut lines = vec![
         format!("**【地震情報】{}**", entry.title),
         String::new(),
@@ -355,10 +355,9 @@ pub fn generate_p2p_quake_earthquake_info_message(data: &P2PQuakeEarthquakeData)
         return String::new();
     };
     let event_time = parse_jst_date_time(&earthquake.time)
-        .map(format_jst_date_time)
-        .unwrap_or_else(|| format!("{} JST", earthquake.time));
+        .map_or_else(|| format!("{} JST", earthquake.time), format_jst_date_time);
     let max_scale = convert_p2p_scale(earthquake.max_scale);
-    let issue_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
+    let issue_type = data.issue.as_ref().map_or("", |i| i.r#type.as_str());
     let depth_str = if hypocenter.depth < 0.0 {
         "不明".to_string()
     } else if hypocenter.depth == 0.0 {
@@ -648,7 +647,7 @@ fn compact_official_comment(text: Option<&str>, max_length: usize) -> String {
     };
     let source_lines: Vec<&str> = text
         .split('\n')
-        .map(|l| l.trim())
+        .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     let mut compact = source_lines

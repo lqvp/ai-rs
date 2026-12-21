@@ -125,7 +125,7 @@ impl CheckCustomEmojisModule {
             if page_len < EMOJI_PAGE_SIZE as usize {
                 return Ok(emojis);
             }
-            let next_id = page.last().map(|e| e.id.clone()).unwrap_or_default();
+            let next_id = page.last().map_or_default(|e| e.id.clone());
             if next_id == since_id {
                 anyhow::bail!("emoji pagination did not advance");
             }
@@ -159,29 +159,7 @@ impl CheckCustomEmojisModule {
             .unwrap_or_else(|| "このサーバー".to_string());
         let size = emojis.len();
 
-        if !ctx.runtime.config.features.check_emojis_at_once {
-            // 一気に投稿しない ver: 概要 + 各絵文字を個別投稿
-            let num = size.to_string();
-            let text = Self::serif(ctx, "post", &[("server", &server_name), ("num", &num)]);
-            ctx.runtime
-                .api
-                .create_note(ai_misskey::CreateNote {
-                    text: Some(text),
-                    ..Default::default()
-                })
-                .await?;
-            for emoji in &emojis {
-                let text = Self::serif(ctx, "emojiPost", &[("emoji", &emoji.name)]);
-                ctx.runtime
-                    .api
-                    .create_note(ai_misskey::CreateNote {
-                        text: Some(text),
-                        ..Default::default()
-                    })
-                    .await?;
-                Self::save_cursor(ctx, &emoji.id).await;
-            }
-        } else {
+        if ctx.runtime.config.features.check_emojis_at_once {
             let limit = ctx
                 .runtime
                 .api
@@ -214,6 +192,28 @@ impl CheckCustomEmojisModule {
             }
             if let Some(last) = emojis.last() {
                 Self::save_cursor(ctx, &last.id).await;
+            }
+        } else {
+            // 一気に投稿しない ver: 概要 + 各絵文字を個別投稿
+            let num = size.to_string();
+            let text = Self::serif(ctx, "post", &[("server", &server_name), ("num", &num)]);
+            ctx.runtime
+                .api
+                .create_note(ai_misskey::CreateNote {
+                    text: Some(text),
+                    ..Default::default()
+                })
+                .await?;
+            for emoji in &emojis {
+                let text = Self::serif(ctx, "emojiPost", &[("emoji", &emoji.name)]);
+                ctx.runtime
+                    .api
+                    .create_note(ai_misskey::CreateNote {
+                        text: Some(text),
+                        ..Default::default()
+                    })
+                    .await?;
+                Self::save_cursor(ctx, &emoji.id).await;
             }
         }
         tracing::info!("check custom emojis finished");

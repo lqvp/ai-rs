@@ -127,7 +127,7 @@ pub(super) async fn run_wander_tick(
             let user = note.get("user");
             let is_bot = user
                 .and_then(|u| u.get("isBot"))
-                .and_then(|b| b.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let user_id = user
                 .and_then(|u| u.get("id"))
@@ -139,8 +139,7 @@ pub(super) async fn run_wander_tick(
                 .unwrap_or("");
             let created_at = note.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
             let age_ok = chrono::DateTime::parse_from_rfc3339(created_at)
-                .map(|dt| now_ms - dt.timestamp_millis() < max_age_ms)
-                .unwrap_or(false);
+                .is_ok_and(|dt| now_ms - dt.timestamp_millis() < max_age_ms);
             !is_bot
                 && !user_id.is_empty()
                 && user_id != self_id
@@ -149,8 +148,7 @@ pub(super) async fn run_wander_tick(
                 && note
                     .get("text")
                     .and_then(|t| t.as_str())
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false)
+                    .is_some_and(|t| !t.trim().is_empty())
         })
         .collect();
 
@@ -243,7 +241,7 @@ pub(super) async fn run_wander_tick(
             let host = user
                 .get("host")
                 .and_then(|h| h.as_str())
-                .map(|h| h.to_string());
+                .map(std::string::ToString::to_string);
             let text = note
                 .get("text")
                 .and_then(|t| t.as_str())
@@ -281,8 +279,7 @@ pub(super) async fn run_wander_tick(
                 .get("createdAt")
                 .and_then(|c| c.as_str())
                 .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or(0);
+                .map_or(0, |dt| dt.timestamp_millis());
             let age_ms = (now_ms - created_ms).max(0);
             if age_ms > reaction_max_age_ms {
                 continue;
@@ -403,7 +400,7 @@ pub(super) async fn run_wander_tick(
             });
             drop(guard);
             if let Some((memory_store, followup_store, safety)) = components {
-                for candidate in prepared.iter_mut() {
+                for candidate in &mut prepared {
                     if !candidate.can_reply {
                         continue;
                     }
@@ -491,12 +488,10 @@ pub(super) async fn run_wander_tick(
         let guard = state_ref.lock().await;
         guard
             .as_ref()
-            .map(|st| st.playbook_loader.load())
-            .unwrap_or_default()
+            .map_or_default(|st| st.playbook_loader.load())
     };
     let system_prompt = format!(
-        "{}\n\n{}\n\n【固定出力要件】必ずJSON1つだけを返してください。",
-        playbook_text, wander_template
+        "{playbook_text}\n\n{wander_template}\n\n【固定出力要件】必ずJSON1つだけを返してください。"
     );
     // kiatsu 気圧サマリーの跨モジュール参照 (TS getKiatsuSummary parity) —
     // 新鮮な観測 (6時間以内) だけを環境コンテキストとして渡す
@@ -556,8 +551,7 @@ pub(super) async fn run_wander_tick(
             let has_image = files.iter().any(|f| {
                 f.get("type")
                     .and_then(|t| t.as_str())
-                    .map(|t| t.starts_with("image/"))
-                    .unwrap_or(false)
+                    .is_some_and(|t| t.starts_with("image/"))
             });
             if !has_image {
                 continue;
@@ -638,13 +632,10 @@ pub(super) async fn run_wander_tick(
 
     let reactions_feature_enabled = {
         let guard = state_ref.lock().await;
-        guard
-            .as_ref()
-            .map(|st| {
-                st.safety_controller
-                    .is_feature_enabled("wanderReaction", &guardrail_config)
-            })
-            .unwrap_or(true)
+        guard.as_ref().is_none_or(|st| {
+            st.safety_controller
+                .is_feature_enabled("wanderReaction", &guardrail_config)
+        })
     };
 
     for (index, emoji) in decision.reactions.iter().take(max_reactions) {
@@ -711,13 +702,10 @@ pub(super) async fn run_wander_tick(
 
     let reply_feature_enabled = {
         let guard = state_ref.lock().await;
-        guard
-            .as_ref()
-            .map(|st| {
-                st.safety_controller
-                    .is_feature_enabled("wanderReply", &guardrail_config)
-            })
-            .unwrap_or(true)
+        guard.as_ref().is_none_or(|st| {
+            st.safety_controller
+                .is_feature_enabled("wanderReply", &guardrail_config)
+        })
     };
 
     if let Some(reply) = &decision.reply {
@@ -726,9 +714,11 @@ pub(super) async fn run_wander_tick(
                 // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
                 let action_decision = {
                     let guard = state_ref.lock().await;
-                    guard
-                        .as_ref()
-                        .map(|st| {
+                    guard.as_ref().map_or(
+                        super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                            dry_run: false,
+                        },
+                        |st| {
                             let d = st.safety_controller.check_autonomous_action(
                                 "wanderReply",
                                 Some(&candidate.user_id),
@@ -745,12 +735,8 @@ pub(super) async fn run_wander_tick(
                                     .record_guardrail_trip(&guardrail_config);
                             }
                             d
-                        })
-                        .unwrap_or(
-                            super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
-                                dry_run: false,
-                            },
-                        )
+                        },
+                    )
                 };
                 let (reply_allowed, reply_dry_run) = match &action_decision {
                     super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
@@ -1018,13 +1004,10 @@ pub(super) async fn run_wander_tick(
             .unwrap_or(false)
             && {
                 let guard = state_ref.lock().await;
-                guard
-                    .as_ref()
-                    .map(|st| {
-                        st.safety_controller
-                            .is_feature_enabled("wanderPost", &guardrail_config)
-                    })
-                    .unwrap_or(true)
+                guard.as_ref().is_none_or(|st| {
+                    st.safety_controller
+                        .is_feature_enabled("wanderPost", &guardrail_config)
+                })
             };
         if posts_enabled {
             // 投稿のガードレール判定 (TS parity — dry_run/budget を投稿にも適用)
@@ -1091,7 +1074,7 @@ pub(super) async fn run_wander_tick(
                         .and_then(|s| s.observation_retention_days)
                         .unwrap_or(14);
                     if write_enabled {
-                        let note_id = result.as_ref().map(|n| n.id.clone()).unwrap_or_default();
+                        let note_id = result.as_ref().map_or_default(|n| n.id.clone());
                         let guard = state_ref.lock().await;
                         if let Some(st) = guard.as_ref() {
                             if let Some(store) = &st.memory_store {

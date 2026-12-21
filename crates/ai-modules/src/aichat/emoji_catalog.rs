@@ -40,11 +40,14 @@ fn custom_emoji_name_re() -> regex::Regex {
 }
 
 fn normalize_cache_file(raw: serde_json::Value) -> EmojiCacheFile {
-    let fetched_at = raw.get("fetchedAt").and_then(|f| f.as_i64()).unwrap_or(0);
+    let fetched_at = raw
+        .get("fetchedAt")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
     let emojis = raw
         .get("emojis")
         .and_then(|e| e.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|e| {
                     let name = e.get("name").and_then(|n| n.as_str())?;
@@ -53,40 +56,41 @@ fn normalize_cache_file(raw: serde_json::Value) -> EmojiCacheFile {
                     }
                     Some(EmojiCatalogItem {
                         name: name.to_string(),
-                        aliases: e
-                            .get("aliases")
-                            .and_then(|a| a.as_array())
-                            .map(|arr| {
+                        aliases: e.get("aliases").and_then(|a| a.as_array()).map_or_default(
+                            |arr| {
                                 arr.iter()
-                                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
+                                    .filter_map(|a| {
+                                        a.as_str().map(std::string::ToString::to_string)
+                                    })
                                     .collect()
-                            })
-                            .unwrap_or_default(),
+                            },
+                        ),
                         category: e
                             .get("category")
                             .and_then(|c| c.as_str())
-                            .map(|s| s.to_string()),
+                            .map(std::string::ToString::to_string),
                         local_only: e
                             .get("localOnly")
-                            .and_then(|l| l.as_bool())
+                            .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
                         is_sensitive: e
                             .get("isSensitive")
-                            .and_then(|s| s.as_bool())
+                            .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
                         role_ids: e
                             .get("roleIdsThatCanBeUsedThisEmojiAsReaction")
                             .and_then(|r| r.as_array())
                             .map(|arr| {
                                 arr.iter()
-                                    .filter_map(|r| r.as_str().map(|s| s.to_string()))
+                                    .filter_map(|r| {
+                                        r.as_str().map(std::string::ToString::to_string)
+                                    })
                                     .collect()
                             }),
                     })
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     EmojiCacheFile { fetched_at, emojis }
 }
 
@@ -224,17 +228,14 @@ impl EmojiCatalog {
     }
 
     /// API クライアントを接続 (TS fetchEmojis parity — TTL 切れ時にサーバーから再取得)
+    #[must_use]
     pub fn with_api(mut self, api: ai_misskey::ApiClient) -> Self {
         self.api = Some(api);
         self
     }
 
     pub async fn cached_emojis(&self) -> Vec<EmojiCatalogItem> {
-        self.store
-            .load()
-            .await
-            .map(|f| f.emojis)
-            .unwrap_or_default()
+        self.store.load().await.map_or_default(|f| f.emojis)
     }
 
     pub async fn needs_refresh(&self) -> bool {
@@ -302,12 +303,11 @@ impl EmojiCatalog {
                     let items: Vec<EmojiCatalogItem> = res
                         .get("emojis")
                         .and_then(|e| e.as_array())
-                        .map(|arr| {
+                        .map_or_default(|arr| {
                             arr.iter()
                                 .filter_map(|e| serde_json::from_value(e.clone()).ok())
                                 .collect()
-                        })
-                        .unwrap_or_default();
+                        });
                     let safe: Vec<EmojiCatalogItem> =
                         items.into_iter().filter(|e| self.is_safe_item(e)).collect();
                     self.store_emojis(safe.clone()).await;
@@ -446,7 +446,7 @@ impl EmojiCatalog {
             return None;
         }
 
-        let fallback_string = fallback.map(|s| s.to_string());
+        let fallback_string = fallback.map(std::string::ToString::to_string);
 
         if trimmed.starts_with(':') && trimmed.ends_with(':') && trimmed.len() >= 3 {
             let name = trimmed[1..trimmed.len() - 1].trim();

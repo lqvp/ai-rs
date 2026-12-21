@@ -135,7 +135,7 @@ impl Module for DiceModule {
         let results = roll_dice(spec);
         let joined = results
             .iter()
-            .map(|r| r.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .join(" ");
         let done = ctx

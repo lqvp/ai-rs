@@ -17,7 +17,7 @@ pub const PROMPT_TEMPLATE_NAMES: [&str; 4] = [
 pub fn default_template(name: &str) -> Option<&'static str> {
     match name {
         "keyword-composition" => Some(
-            r#"# 覚えた単語作文タスク
+            r"# 覚えた単語作文タスク
 
 前回の作文以降に、{{aiName}}はタイムラインを読んで次の単語を新しく覚えました: {{keywords}}
 
@@ -36,7 +36,7 @@ pub fn default_template(name: &str) -> Option<&'static str> {
 - 単語をただ羅列せず、自然な文章にする
 - 100文字程度までの短めの文章にする
 - 本文中にハッシュタグは付けない
-"#,
+",
         ),
         "wander" => Some(
             r#"【TL巡回・自発投稿の指示】
@@ -101,7 +101,7 @@ pub fn render_template(raw: &str, variables: &HashMap<String, String>, max_chars
     truncate_code_points(&rendered, max_chars)
 }
 
-/// テンプレートローダー。memoryDir/prompts/<name>.md があればそちらを優先
+/// テンプレートローダー。`memoryDir/prompts/<name>.md` があればそちらを優先
 #[derive(Clone)]
 pub struct PromptTemplateLoader {
     directory: PathBuf,

@@ -49,7 +49,7 @@ pub fn normalize_memory_key(raw: &str, fallback: &str) -> String {
     let canonical = if parts.len() == 2 && VALID_KINDS.contains(&parts[0]) && parts[1].contains('_')
     {
         let mut tokens: Vec<&str> = parts[1].split('_').filter(|t| !t.is_empty()).collect();
-        tokens.sort();
+        tokens.sort_unstable();
         format!("{}:{}", parts[0], tokens.join("_"))
     } else {
         normalized

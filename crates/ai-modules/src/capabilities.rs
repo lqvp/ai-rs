@@ -3,7 +3,9 @@
 
 /// TS typeof number parity — 小数表記の整数も読む共通ヘルパー
 fn arg_u64(args: &serde_json::Value, key: &str) -> Option<u64> {
-    args.get(key).and_then(|v| v.as_f64()).map(|f| f as u64)
+    args.get(key)
+        .and_then(serde_json::Value::as_f64)
+        .map(|f| f as u64)
 }
 
 use ai_core::capability::{
@@ -72,7 +74,7 @@ impl Capability for DiceCapability {
             sides,
             results
                 .iter()
-                .map(|r| r.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(" "),
             total
@@ -286,15 +288,17 @@ impl Capability for WeatherCapability {
         let place = args
             .get("place")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.default_place.clone());
+            .map_or_else(
+                || self.default_place.clone(),
+                std::string::ToString::to_string,
+            );
 
         match crate::weather::WeatherModule::lookup(&place, day).await {
             crate::weather::Lookup::NotFound => {
                 let mut r =
-                    CapabilityResult::error(format!("地点「{}」が見つかりませんでした。", place));
+                    CapabilityResult::error(format!("地点「{place}」が見つかりませんでした。"));
                 r.data = Some(serde_json::json!({"place": place}));
                 Ok(r)
             }
@@ -368,14 +372,11 @@ impl Capability for KiatsuCapability {
             ));
         };
         // 鮮度チェック (TS isSnapshotFresh parity — 6時間以内)
-        let fresh = s
-            .observed_at_ms
-            .map(|ms| {
-                let diff = chrono::Utc::now().timestamp_millis() - ms;
-                // 未来日時は負値になり常に fresh 扱いになるため両側を検査する
-                (0..6 * 3_600_000).contains(&diff)
-            })
-            .unwrap_or(false);
+        let fresh = s.observed_at_ms.is_some_and(|ms| {
+            let diff = chrono::Utc::now().timestamp_millis() - ms;
+            // 未来日時は負値になり常に fresh 扱いになるため両側を検査する
+            (0..6 * 3_600_000).contains(&diff)
+        });
         if !fresh {
             return Ok(CapabilityResult::error(
                 "最新の気圧データを取得できませんでした。",

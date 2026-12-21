@@ -52,12 +52,11 @@ impl Serifs {
     /// キーでせりふを取得。`vars` は `{name}` 形式のプレースホルダ置換。
     /// キーが無い場合はキー自体を返す (文言欠落を黙らせない)。
     pub fn get(&self, key: &str, vars: &[(&str, &str)]) -> String {
-        let template = match self.entries.get(key) {
-            Some(t) => t.clone(),
-            None => {
-                tracing::warn!(key, "serif key not found");
-                return format!("[{key}]");
-            }
+        let template = if let Some(t) = self.entries.get(key) {
+            t.clone()
+        } else {
+            tracing::warn!(key, "serif key not found");
+            return format!("[{key}]");
         };
         let mut out = template;
         for (name, value) in vars {
@@ -67,7 +66,7 @@ impl Serifs {
     }
 
     pub fn array_len(&self, key: &str) -> Option<usize> {
-        self.arrays.get(key).map(|l| l.len())
+        self.arrays.get(key).map(std::vec::Vec::len)
     }
 
     pub fn array_get(&self, key: &str, index: usize) -> Option<String> {
@@ -106,7 +105,7 @@ fn flatten(
                 toml::Value::Array(items) => {
                     let list: Vec<String> = items
                         .iter()
-                        .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                        .filter_map(|i| i.as_str().map(std::string::ToString::to_string))
                         .collect();
                     arrays.insert(path, list);
                 }

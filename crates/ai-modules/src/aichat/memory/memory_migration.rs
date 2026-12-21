@@ -51,23 +51,24 @@ pub fn migrate_legacy_aichat_memory(raw_memory_json: &serde_json::Value) -> Vec<
             continue;
         };
 
-        let legacy_id = raw
-            .get("id")
-            .and_then(|i| i.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let created_at = raw.get("createdAt").and_then(|c| c.as_i64()).unwrap_or(now);
+        let legacy_id = raw.get("id").and_then(|i| i.as_str()).map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            std::string::ToString::to_string,
+        );
+        let created_at = raw
+            .get("createdAt")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(now);
         let importance = clamp_importance(
             raw.get("importance")
-                .and_then(|i| i.as_f64())
+                .and_then(serde_json::Value::as_f64)
                 .unwrap_or(f64::NAN),
         );
         let archived = raw.get("archivedAt").is_some() || importance <= 2;
         let superseded = raw
             .get("supersededBy")
             .and_then(|s| s.as_str())
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
+            .is_some_and(|s| !s.is_empty());
         let scope = if kind == "episode" {
             "interaction"
         } else {
@@ -91,16 +92,13 @@ pub fn migrate_legacy_aichat_memory(raw_memory_json: &serde_json::Value) -> Vec<
             kind: kind.to_string(),
             content,
             memory_key,
-            tags: normalize_tags(
-                &raw.get("tags")
-                    .and_then(|t| t.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|t| t.as_str().map(|s| s.to_string()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-            ),
+            tags: normalize_tags(&raw.get("tags").and_then(|t| t.as_array()).map_or_default(
+                |arr| {
+                    arr.iter()
+                        .filter_map(|t| t.as_str().map(std::string::ToString::to_string))
+                        .collect::<Vec<_>>()
+                },
+            )),
             importance,
             confidence: if importance >= 4 { 0.75 } else { 0.6 },
             first_seen_at: created_at,
@@ -125,7 +123,7 @@ pub fn migrate_legacy_aichat_memory(raw_memory_json: &serde_json::Value) -> Vec<
             },
             archived_at: raw
                 .get("archivedAt")
-                .and_then(|a| a.as_i64())
+                .and_then(serde_json::Value::as_i64)
                 .or(if archived { Some(now) } else { None }),
             source: MemorySource {
                 extraction: "legacy_migration".to_string(),

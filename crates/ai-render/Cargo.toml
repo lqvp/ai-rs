@@ -11,3 +11,6 @@ cosmic-text = "0.19"
 png = "0.18"
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls", "rustls-webpki-roots", "gzip"] }
+
+[lints]
+workspace = true
