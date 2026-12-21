@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 ai-render = { path = "../ai-render" }
 ai-core = { path = "../ai-core" }
 ai-config = { path = "../ai-config" }
