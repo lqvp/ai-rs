@@ -11,6 +11,12 @@ use super::types::ReversiGame;
 /// (TS の BackendMessage 相当)
 #[derive(Debug)]
 pub enum SessionCommand {
+    /// match API 応答の game を保持するだけ (TS の _init_ 相当)。
+    /// black 未確定なのでエンジン初期化は Started を待つ。
+    /// 即時終了する対局 (両者初手なし) でも終了処理が game を参照できるようにする
+    Init {
+        game: ReversiGame,
+    },
     Started {
         game: ReversiGame,
     },
@@ -430,6 +436,9 @@ pub async fn run_session(
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
+            SessionCommand::Init { game } => {
+                session.game = Some(game);
+            }
             SessionCommand::Started { game } => {
                 let can_put_everywhere = game.can_put_everywhere;
                 session.on_started(game);

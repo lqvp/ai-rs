@@ -165,8 +165,16 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
         });
     }
 
-    // 初期化 (TS では _init_ → started の順)
-    let _ = cmd_tx.send(back::SessionCommand::Started { game }).await;
+    // match 応答の game を保持 (TS _init_ 相当) — 即時終了時の参照用
+    let _ = cmd_tx
+        .send(back::SessionCommand::Init { game: game.clone() })
+        .await;
+
+    // 初期化はストリームの started イベントで行う。
+    // match API 応答の game は black=null (先攻は両者 ready 後にサーバが
+    // 決定する) であり、ここで初期化すると bot の色を常に白と誤認して
+    // 黒番時に初手を打てずスタックする。TS 版も started イベント経由で
+    // 初期化している (index.ts は全イベントを backend に生転送)
 
     // ストリームイベントの中継タスク
     {
@@ -188,8 +196,21 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
             while let Some(event) = chan_rx.recv().await {
                 match event.event_type.as_str() {
                     "started" => {
-                        // engine 初期化は Started コマンドで済み — TS でも
-                        // 二重初期化しないよう実質無視されている
+                        // サーバが black を確定した authoritative な game — これで初期化する
+                        let game = event
+                            .body
+                            .get("game")
+                            .cloned()
+                            .and_then(|g| serde_json::from_value::<ReversiGame>(g).ok())
+                            .or_else(|| {
+                                serde_json::from_value::<ReversiGame>(event.body.clone()).ok()
+                            });
+                        match game {
+                            Some(game) => {
+                                let _ = cmd_tx.send(back::SessionCommand::Started { game }).await;
+                            }
+                            None => tracing::warn!("reversi: started event without parseable game"),
+                        }
                     }
                     "ended" => {
                         let winner_id = event
