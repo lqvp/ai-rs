@@ -1109,4 +1109,38 @@ mod tests {
         let confirmed = engine.events.iter().any(|e| e.confirmed);
         assert!(!confirmed, "single spike should not confirm");
     }
+
+    #[test]
+    fn degraded_isolated_detection_requires_four_frames() {
+        let mut engine = ShakeDetectionEngine::new();
+        let idx = find_point(&engine, 37.5, 137.2, 40.0)
+            .into_iter()
+            .find(|&i| !engine.points[i].near_points.is_empty())
+            .expect("near point");
+        let n = kyoshin::observation_points().len();
+        let quiet = vec![Some(0.0); n];
+        for f in 0..10 {
+            engine.process_frame(&quiet, f * 1000);
+        }
+
+        // 近傍点はすべて欠測、対象点だけが 4.0 に上昇する degraded 状態。
+        // 単発ノイズとして 1〜3 フレームでは確定させない。
+        let mut degraded = vec![None; n];
+        degraded[idx] = Some(4.0);
+        for f in 0..3 {
+            engine.process_frame(&degraded, (10 + f) * 1000);
+            assert!(
+                engine.events.is_empty(),
+                "degraded spike confirmed too early at frame {}",
+                f + 1
+            );
+        }
+
+        // 4 フレーム連続で高閾値を超えたら離島として確定する。
+        engine.process_frame(&degraded, 13_000);
+        assert!(
+            engine.events.iter().any(|e| e.confirmed),
+            "sustained degraded shake should confirm"
+        );
+    }
 }

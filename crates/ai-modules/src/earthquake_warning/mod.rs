@@ -138,6 +138,11 @@ struct PersistedData {
     processed_tsunami_ids: HashMap<String, i64>,
     #[serde(rename = "processedEarthquakeIds", default)]
     processed_earthquake_ids: HashMap<String, i64>,
+    /// 震度速報 (ScalePrompt) 専用の処理済み ID。
+    /// DetailScale と ID を共有するため、detail 側の `processed_earthquake_ids`
+    /// と分けないと速報の後に詳細投稿が抑止されてしまう。
+    #[serde(rename = "processedScalepromptIds", default)]
+    processed_scaleprompt_ids: HashMap<String, i64>,
     #[serde(rename = "detailedEarthquakeKeys", default)]
     detailed_earthquake_keys: HashMap<String, i64>,
     #[serde(rename = "earthquakeInfoEvents", default)]
@@ -161,6 +166,22 @@ struct PersistedData {
     processed_jma_xml_ids: HashMap<String, i64>,
     #[serde(rename = "pendingJmaXmlEntries", default)]
     pending_jma_xml_entries: HashMap<String, PendingJmaXmlEntry>,
+}
+
+impl PersistedData {
+    /// 震度速報の check-and-claim。既に処理済みなら false。
+    fn claim_scaleprompt(&mut self, id: &str, now: i64) -> bool {
+        if self.processed_scaleprompt_ids.contains_key(id) {
+            return false;
+        }
+        self.processed_scaleprompt_ids.insert(id.to_string(), now);
+        true
+    }
+
+    /// 投稿失敗時に速報の claim を戻し、再送でのリトライを許可する。
+    fn release_scaleprompt(&mut self, id: &str) {
+        self.processed_scaleprompt_ids.remove(id);
+    }
 }
 
 /// 揮発状態を含む全体 (TS のフィールド群 parity)
@@ -1554,17 +1575,16 @@ async fn handle_p2p_scaleprompt(
     {
         return;
     }
+    let Some(eq) = &data.earthquake else { return };
     {
-        // check-and-claim を同一ロック内で (二重投稿防止 — DetailScale と同じ)
+        // check-and-claim を同一ロック内で (二重投稿防止 — DetailScale と同じ)。
+        // ただし DetailScale とは別の set を使う。同じ ID を共有すると、
+        // 速報の後に届く詳細投稿が「処理済み」として抑止されてしまう。
         let mut st = state.lock().await;
-        if st.persisted.processed_earthquake_ids.contains_key(&data.id) {
+        if !st.persisted.claim_scaleprompt(&data.id, now_ms()) {
             return;
         }
-        st.persisted
-            .processed_earthquake_ids
-            .insert(data.id.clone(), now_ms());
     }
-    let Some(eq) = &data.earthquake else { return };
 
     // 投稿テキスト — 既存のメッセージ生成が DetailScale 前提のため速報用に組み立てる
     let max_intensity_label = match eq.max_scale {
@@ -1665,9 +1685,6 @@ async fn handle_p2p_scaleprompt(
             let post_ms = post_start.elapsed().as_millis() as u64;
             let total_ms = started.elapsed().as_millis() as u64;
             let mut st = state.lock().await;
-            st.persisted
-                .processed_earthquake_ids
-                .insert(data.id.clone(), now_ms());
             let area_names: Vec<String> = data.points.as_ref().map_or_default(|pts| {
                 pts.iter()
                     .filter(|p| p.is_area)
@@ -1732,7 +1749,7 @@ async fn handle_p2p_scaleprompt(
                 .retain(|k, _| !k.starts_with(&key));
             // claim をロールバック — 失敗したまま処理済みが残ると再送されても
             // 破棄され、読者に届かない (重複防止とのトレードオフは失敗時は再試行優先)
-            st.persisted.processed_earthquake_ids.remove(&data.id);
+            st.persisted.release_scaleprompt(&data.id);
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: scaleprompt post failed");
         }
@@ -2519,6 +2536,22 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
             st.persisted.processed_earthquake_ids.remove(&id);
         }
     }
+    let sp_ids: Vec<String> = st
+        .persisted
+        .processed_scaleprompt_ids
+        .keys()
+        .cloned()
+        .collect();
+    for id in sp_ids {
+        let expired = st
+            .persisted
+            .processed_scaleprompt_ids
+            .get(&id)
+            .is_some_and(|t| now - *t > EARTHQUAKE_INFO_TTL_MS);
+        if expired {
+            st.persisted.processed_scaleprompt_ids.remove(&id);
+        }
+    }
 
     let expired_detail_keys: Vec<String> = st
         .persisted
@@ -3038,5 +3071,22 @@ mod tests {
             find_matching_scaleprompt_post(&st, &data),
             Some("note2".to_string())
         );
+    }
+
+    #[test]
+    fn scaleprompt_claim_does_not_block_detail_claim() {
+        let mut persisted = PersistedData::default();
+        assert!(persisted.claim_scaleprompt("quake-1", 100));
+        assert!(!persisted.claim_scaleprompt("quake-1", 200));
+        // 震度速報の後に届く DetailScale は同じ ID でも処理できること
+        assert!(!persisted.processed_earthquake_ids.contains_key("quake-1"));
+        // detail 側の claim は従来どおり独立して機能する
+        persisted
+            .processed_earthquake_ids
+            .insert("quake-1".to_string(), 300);
+        assert!(persisted.processed_earthquake_ids.contains_key("quake-1"));
+        // 速報の失敗時はロールバックして再送できる
+        persisted.release_scaleprompt("quake-1");
+        assert!(persisted.claim_scaleprompt("quake-1", 400));
     }
 }
