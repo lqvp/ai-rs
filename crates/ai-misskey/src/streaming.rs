@@ -219,13 +219,21 @@ async fn connection_manager(
         if *inner.state.read().await == ConnState::Closed {
             return;
         }
-        match run_connection(&url, &mut out_rx, &inner).await {
+        let mut established_at = None;
+        match run_connection(&url, &mut out_rx, &inner, &mut established_at).await {
             Ok(()) => {
                 debug!("websocket connection closed cleanly");
             }
             Err(e) => {
                 warn!("websocket error: {e}");
             }
+        }
+        // 接続が安定して生存していた場合だけバックオフ回数をリセットする。
+        // accept 直後に close するサーバ (認証拒否・LB フラップ) や
+        // 接続試行自体が長引いて失敗しただけのケースでリセットすると
+        // 最小遅延のまま無限に殴り続けるため、確立後の生存時間で判定する。
+        if established_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+            attempt = 0;
         }
         *inner.state.write().await = ConnState::Reconnecting;
         attempt = attempt.saturating_add(1);
@@ -242,16 +250,30 @@ async fn run_connection(
     url: &str,
     out_rx: &mut mpsc::UnboundedReceiver<Value>,
     inner: &Arc<Inner>,
+    established_at: &mut Option<std::time::Instant>,
 ) -> Result<(), StreamError> {
     let (ws, _) = tokio_tungstenite::connect_async(url).await?;
     let (mut write, mut read) = ws.split();
 
+    *established_at = Some(std::time::Instant::now());
     *inner.state.write().await = ConnState::Connected;
 
     // バッファの再送
+    // バッファ内の connect は下の pools 再送と重複しうるため、ID を記録して
+    // pools 側からは同じ ID を送らないようにする。
+    let mut buffered_connects = std::collections::HashSet::new();
     {
         let mut buffer = inner.buffer.lock().await;
         for value in buffer.drain(..) {
+            if value.get("type").and_then(Value::as_str) == Some("connect") {
+                if let Some(id) = value
+                    .get("body")
+                    .and_then(|b| b.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    buffered_connects.insert(id.to_string());
+                }
+            }
             let _ = inner_eventless_send(&mut write, value).await;
         }
     }
@@ -260,6 +282,9 @@ async fn run_connection(
     {
         let pools = inner.pools.lock().await;
         for (channel, pool) in pools.iter().filter(|(_, p)| p.connected) {
+            if buffered_connects.contains(&pool.id) {
+                continue;
+            }
             let msg = serde_json::json!({
                 "type": "connect",
                 "body": {"channel": channel, "id": pool.id}
@@ -380,12 +405,18 @@ fn random_id() -> String {
 }
 
 fn urlencoded(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            _ => format!("%{:02X}", c as u32),
-        })
-        .collect()
+    // パーセントエンコードは UTF-8 のバイト列に対して行う。
+    // 文字単位で `c as u32` を出すと非 ASCII が壊れる。
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(*b));
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// 共有接続の利用側ハンドル。drop で利用者カウントを減らし、

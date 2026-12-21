@@ -3,9 +3,12 @@
 
 /// TS typeof number parity — 小数表記の整数も読む共通ヘルパー
 fn arg_u64(args: &serde_json::Value, key: &str) -> Option<u64> {
-    args.get(key)
-        .and_then(serde_json::Value::as_f64)
-        .map(|f| f as u64)
+    let f = args.get(key).and_then(serde_json::Value::as_f64)?;
+    // 負値や非有限値を `as u64` で巨大値に変換しない。
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    Some(f.trunc() as u64)
 }
 
 use ai_core::capability::{

@@ -150,9 +150,40 @@ impl MisskeyActionDeps {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         self.api
+            // 書き込み系は再送で二重実行しうるためリトライしない。
+            .api::<serde_json::Value>(endpoint, params, false)
+            .await
+            .map_err(|e| {
+                tracing::warn!(endpoint, error = %e, "misskey capability api failed");
+                // API のレスポンス本文にはサーバー内部情報が含まれうるため、
+                // ツール結果・返信本文には status だけを出す。
+                match e {
+                    ai_misskey::ApiError::Api { status, .. } => {
+                        format!("API error (status {status})")
+                    }
+                    other => other.to_string(),
+                }
+            })
+    }
+
+    /// 読み取り専用 API。冪等なので 429/5xx のリトライを許可する。
+    async fn api_read(
+        &self,
+        endpoint: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.api
             .api::<serde_json::Value>(endpoint, params, true)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                tracing::warn!(endpoint, error = %e, "misskey capability read failed");
+                match e {
+                    ai_misskey::ApiError::Api { status, .. } => {
+                        format!("API error (status {status})")
+                    }
+                    other => other.to_string(),
+                }
+            })
     }
 
     /// 第三者コンテキスト時の確認待ちラッパー (TS withWriteConfirmation parity)。
@@ -199,7 +230,7 @@ impl MisskeyActionDeps {
             }
         };
         let user = self
-            .api_post("users/show", &params)
+            .api_read("users/show", &params)
             .await
             .map_err(|e| format!("対象ユーザーの取得に失敗しました: {e}"))?;
         if user.get("id").and_then(|v| v.as_str()).is_none() {
@@ -543,7 +574,7 @@ impl DeleteNoteCapability {
         // 所有確認 (TS ensureOwnedNote parity)
         let note = match self
             .deps
-            .api_post("notes/show", &json!({"noteId": note_id}))
+            .api_read("notes/show", &json!({"noteId": note_id}))
             .await
         {
             Ok(n) => n,

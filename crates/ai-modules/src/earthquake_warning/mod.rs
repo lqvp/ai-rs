@@ -1814,6 +1814,11 @@ fn find_matching_earthquake_event(
 ) -> Option<EarthquakeEvent> {
     let eq = data.earthquake.as_ref()?;
     let hypocenter = eq.hypocenter.as_ref()?;
+    // 震源名が空だと contains("") が常に真になり、任意の EEW イベントに
+    // 誤マッチする。照合不能として扱う。
+    if hypocenter.name.trim().is_empty() {
+        return None;
+    }
     let minute: String = eq
         .time
         .chars()
@@ -2694,7 +2699,8 @@ async fn run_socket_loop(
             }
             SocketEvent::GaveUp => {
                 tracing::warn!(kind = ?kind, "earthquake: websocket gave up reconnecting");
-                break;
+                // ソケット側はクールダウン後に再接続を続けるため、
+                // イベントループは終了させない (EEW/P2P を永久停止させない)。
             }
         }
     }

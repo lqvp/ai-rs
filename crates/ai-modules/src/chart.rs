@@ -60,6 +60,10 @@ pub fn render_chart(chart: &Chart) -> Vec<u8> {
 
     let x_axis_count = chart.datasets[0].len();
     let serieses = chart.datasets.len();
+    // 系列ごとに長さが違うと chart.datasets[series][x] が範囲外 panic する。
+    if chart.datasets.iter().any(|d| d.len() != x_axis_count) {
+        return canvas.to_png();
+    }
 
     let mut lower_bound = f64::INFINITY;
     let mut upper_bound = f64::NEG_INFINITY;
@@ -124,6 +128,9 @@ pub fn render_chart(chart: &Chart) -> Vec<u8> {
         if v > new_upper_bound {
             new_upper_bound = v;
         }
+    }
+    if !new_upper_bound.is_finite() || new_upper_bound == 0.0 || y_axis_steps_max == 0.0 {
+        return canvas.to_png();
     }
 
     // X 軸 (積み上げ棒、古いほど薄く)

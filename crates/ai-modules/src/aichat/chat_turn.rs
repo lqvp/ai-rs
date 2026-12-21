@@ -496,21 +496,22 @@ impl AichatModule {
         let msg = &msg_owned;
 
         // 重複到着ガード
-        {
+        let in_flight_guard = {
             let guard = self.state.lock().await;
             if let Some(state) = guard.as_ref() {
                 if !state.in_flight_notes.try_acquire(&msg.id).await {
                     return Ok(MentionResult::handled());
                 }
+                Some(super::session_lifecycle::InFlightNoteGuard::new(
+                    Arc::clone(&state.in_flight_notes),
+                    msg.id.clone(),
+                ))
+            } else {
+                None
             }
-        }
+        };
         let result = self.process_chat_turn(ctx, msg, now_ms).await;
-        {
-            let guard = self.state.lock().await;
-            if let Some(state) = guard.as_ref() {
-                state.in_flight_notes.release(&msg.id).await;
-            }
-        }
+        drop(in_flight_guard);
         result
     }
 
@@ -641,7 +642,16 @@ impl AichatModule {
                         async move {
                             api.api::<serde_json::Value>(&endpoint, &params, false)
                                 .await
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| {
+                                    tracing::warn!(endpoint, error = %e, "misskey tool api failed");
+                                    // API レスポンス本文をツール結果・返信へ露出させない。
+                                    match e {
+                                        ai_misskey::ApiError::Api { status, .. } => {
+                                            format!("API error (status {status})")
+                                        }
+                                        other => other.to_string(),
+                                    }
+                                })
                         }
                     },
                 )
@@ -1363,6 +1373,10 @@ impl AichatModule {
             .aichat_memory()
             .and_then(|s| s.read_enabled)
             .unwrap_or(true)
+            // 長期記憶は他人の private 情報を含みうるため、TS 版と同じく
+            // bot.masterUserId に厳密一致する master かつ明示参照のある
+            // ターンだけへ公開する (username フォールバックは使わない)。
+            && is_verified_master_user_id(&ctx.runtime.config, msg)
             && has_explicit_memory_reference
             && !has_third_party_context;
 
@@ -1680,6 +1694,13 @@ impl AichatModule {
                 outgoing_text = outgoing_text.chars().take(budget).collect();
             }
             outgoing_text = format!("{outgoing_text}\n{suffix}");
+        }
+        // 空応答のまま notes/create すると Misskey に拒否され、ユーザーには
+        // 何も返らない「既読スルー」になる。最低限のフォールバックを返す。
+        if outgoing_text.trim().is_empty() {
+            outgoing_text =
+                "ごめんなさい、うまく答えをまとめられませんでした。もう一度お願いします。"
+                    .to_string();
         }
 
         // 返信投稿

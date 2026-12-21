@@ -75,7 +75,15 @@ pub fn spawn_managed_socket(
                     reconnect_attempts += 1;
                     if reconnect_attempts >= options.max_reconnect_attempts {
                         let _ = tx.send(SocketEvent::GaveUp).await;
-                        break;
+                        // 上限到達後も永久停止せず、長いクールダウンを挟んで
+                        // 再接続を続ける (受信ループ側も GaveUp で break しない)。
+                        reconnect_attempts = 0;
+                        let delay = options.max_reconnect_delay_ms.max(60_000);
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        }
+                        continue;
                     }
                     let delay = backoff(
                         options.reconnect_delay_ms,
@@ -151,7 +159,16 @@ pub fn spawn_managed_socket(
             reconnect_attempts += 1;
             if reconnect_attempts >= options.max_reconnect_attempts {
                 let _ = tx.send(SocketEvent::GaveUp).await;
-                break;
+                // 接続エラー経路と同様、上限到達後も永久停止しない。
+                // 切断済み接続のドロップでタスクが終わるとプロセス再起動まで
+                // 地震情報が止まるため、長いクールダウンを挟んで再接続を続ける。
+                reconnect_attempts = 0;
+                let delay = options.max_reconnect_delay_ms.max(60_000);
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                }
+                continue;
             }
             let delay = backoff(
                 options.reconnect_delay_ms,

@@ -310,6 +310,18 @@ impl ShakeDetectionEngine {
             // 重みは履歴窓内に受信実績がある点だけ数える — 永久に有効扱いだと
             // 長期欠測点が離島判定を妨げ、逆に直近1フレームだけだと一時欠測で
             // 離島扱いに切り替わり単独ノイズが確定しうる (レビュー指摘2件の折衷)
+            //
+            // ただし近傍点がすべて現在フレームで欠測している場合は、裏付けの
+            // 有無を判断できない。この状態で「重み 0 = 離島」と扱うと、
+            // 全点欠測後の 1 点ノイズが確定イベントとして誤投稿されるため、
+            // 近傍点が設定されているのに全欠測ならこの点は判定をスキップする。
+            let has_any_fresh_near = self.points[i]
+                .near_points
+                .iter()
+                .any(|n| self.points[n.index].latest().is_some());
+            if !self.points[i].near_points.is_empty() && !has_any_fresh_near {
+                continue;
+            }
             let available_total_weight: f64 = self.points[i]
                 .near_points
                 .iter()

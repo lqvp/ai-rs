@@ -145,7 +145,7 @@ impl FollowModule {
             .api::<serde_json::Value>(
                 "following/create",
                 &serde_json::json!({ "userId": user_id }),
-                true,
+                false,
             )
             .await
             .is_ok()
@@ -157,7 +157,7 @@ impl FollowModule {
             .api::<serde_json::Value>(
                 "following/delete",
                 &serde_json::json!({ "userId": user_id }),
-                true,
+                false,
             )
             .await
             .is_ok()

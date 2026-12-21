@@ -20,8 +20,8 @@ fn clamp_read_max_characters(value: Option<usize>) -> usize {
 }
 
 fn truncate(value: &str, max: usize) -> String {
-    if value.len() > max {
-        format!("{}...", &value[..max])
+    if value.chars().count() > max {
+        format!("{}...", crate::util::truncate_chars(value, max))
     } else {
         value.to_string()
     }
@@ -184,5 +184,17 @@ pub async fn exa_search(
             sections.join("\n\n")
         }
         Err(e) => format!("Error: exaSearch failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_japanese_does_not_panic() {
+        let value = "あ".repeat(500);
+        let out = truncate(&value, 100);
+        assert_eq!(out.chars().count(), 103);
     }
 }

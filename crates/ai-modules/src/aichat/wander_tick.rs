@@ -2,6 +2,7 @@
 
 use super::constants::TIMEOUT_TIME_MS;
 use ai_core::ModuleContext;
+use rand::RngExt;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -164,6 +165,10 @@ pub(super) async fn run_wander_tick(
         #[allow(dead_code)]
         username: String,
         acct: String,
+        /// リモートユーザーのノートか — host の有無で判定する。
+        /// acct の '@' 含有で判定するとローカルユーザー (@username) も
+        /// リモート扱いになり localOnly 絵文字が使えなくなる。
+        is_remote: bool,
         text: String,
         can_react: bool,
         can_reply: bool,
@@ -336,6 +341,7 @@ pub(super) async fn run_wander_tick(
                 user_id,
                 username,
                 acct,
+                is_remote: host.is_some(),
                 text,
                 can_react,
                 can_reply,
@@ -625,6 +631,7 @@ pub(super) async fn run_wander_tick(
         .unwrap_or(3) as usize;
     let mut acted_ids: Vec<String> = Vec::new();
     let mut reacted_accts: Vec<String> = Vec::new();
+    let mut reacted_note_ids = std::collections::HashSet::new();
     let mut replied_accts: Vec<String> = Vec::new();
     let mut used_emojis: Vec<String> = Vec::new();
     let mut recent_items: Vec<super::wander_store::WanderRecentItem> = Vec::new();
@@ -648,6 +655,27 @@ pub(super) async fn run_wander_tick(
         if !candidate.can_react {
             continue;
         }
+        // 同じノート・同じユーザーへの複数リアクションを防ぐ (TS parity)。
+        if reacted_note_ids.contains(&candidate.note_id) || reacted_accts.contains(&candidate.acct)
+        {
+            continue;
+        }
+        // カスタム絵文字の localOnly / NSFW / role 制限を検証する (TS parity)。
+        // LLM が返した絵文字をそのまま送ると制限付き絵文字をバイパスできる。
+        let validated_emoji = {
+            let guard = state_ref.lock().await;
+            match guard.as_ref() {
+                Some(st) => {
+                    st.emoji_catalog
+                        .validate_reaction(Some(emoji), candidate.is_remote, Some("👍"))
+                        .await
+                }
+                None => Some(emoji.clone()),
+            }
+        };
+        let Some(emoji) = validated_emoji else {
+            continue;
+        };
         // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
         let reaction_decision = {
             let guard = state_ref.lock().await;
@@ -688,6 +716,7 @@ pub(super) async fn run_wander_tick(
             )
             .await;
         if result.is_ok() {
+            reacted_note_ids.insert(candidate.note_id.clone());
             acted_ids.push(candidate.note_id.clone());
             reacted_accts.push(candidate.acct.clone());
             used_emojis.push(emoji.clone());
@@ -994,6 +1023,50 @@ pub(super) async fn run_wander_tick(
         }
     }
 
+    // 自律投稿のゲート (TS parity — postCooldownMinutes + postProbability + allowPoll)。
+    // これらを無視すると TS 版より桁違いの頻度で投稿してしまう。
+    let post_gate_ok = if let Some(post) = &decision.post {
+        let extra = ctx.runtime.config.aichat_wander().map(|c| &c.extra);
+        let cooldown_min = extra
+            .and_then(|e| e.get("postCooldownMinutes"))
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(120)
+            .max(0);
+        let base_prob = extra
+            .and_then(|e| e.get("postProbability"))
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            .unwrap_or(0.25)
+            .clamp(0.0, 1.0);
+        let allow_poll = extra
+            .and_then(|e| e.get("allowPoll"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let last_post_at = {
+            let guard = state_ref.lock().await;
+            match guard.as_ref() {
+                Some(st) => st.wander_store.load().await.last_post_at,
+                None => None,
+            }
+        };
+        let last_post_ms = last_post_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp_millis());
+        let elapsed_min =
+            last_post_ms.map_or(f64::INFINITY, |ms| (now_ms - ms).max(0) as f64 / 60_000.0);
+        let effective_prob = if elapsed_min >= cooldown_min as f64 * 2.5 {
+            (base_prob * 2.0).min(0.5)
+        } else {
+            base_prob
+        };
+        elapsed_min >= cooldown_min as f64
+            && rand::rng().random::<f64>() < effective_prob
+            && (post.poll.is_none() || allow_poll)
+    } else {
+        false
+    };
+
+    let mut posted_this_tick = false;
     // 自律投稿 (TS parity — cooldown + probability gate)
     if let Some(post) = &decision.post {
         let posts_enabled = ctx
@@ -1009,7 +1082,7 @@ pub(super) async fn run_wander_tick(
                         .is_feature_enabled("wanderPost", &guardrail_config)
                 })
             };
-        if posts_enabled {
+        if posts_enabled && post_gate_ok {
             // 投稿のガードレール判定 (TS parity — dry_run/budget を投稿にも適用)
             let post_decision = {
                 let guard = state_ref.lock().await;
@@ -1054,6 +1127,7 @@ pub(super) async fn run_wander_tick(
                     })
                     .await;
                 if result.is_ok() {
+                    posted_this_tick = true;
                     recent_items.push(super::wander_store::WanderRecentItem {
                         at: now_iso.clone(),
                         kind: "post".to_string(),
@@ -1117,7 +1191,8 @@ pub(super) async fn run_wander_tick(
                 .wander_store
                 .record_actions(&super::wander_store::RecordActionsParams {
                     now_ms,
-                    last_post_at: decision.post.as_ref().map(|_| now_iso.clone()),
+                    // 実際に投稿できた時だけクールダウン起点を更新する
+                    last_post_at: posted_this_tick.then(|| now_iso.clone()),
                     recent_items,
                     acted_note_ids: acted_ids,
                     replied_accts,

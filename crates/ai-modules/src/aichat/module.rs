@@ -99,19 +99,20 @@ pub(super) fn build_guardrail_config(
         max_autonomous_actions_per_hour: config
             .aichat_guardrails()
             .and_then(|s| s.max_autonomous_actions_per_hour)
-            .map(|v| v as usize),
+            .and_then(|v| usize::try_from(v).ok()),
         max_autonomous_actions_per_day: config
             .aichat_guardrails()
             .and_then(|s| s.max_autonomous_actions_per_day)
-            .map(|v| v as usize),
+            .and_then(|v| usize::try_from(v).ok()),
         max_autonomous_per_user_per_day: config
             .aichat_guardrails()
             .and_then(|s| s.max_autonomous_per_user_per_day)
-            .map(|v| v as usize),
+            .and_then(|v| usize::try_from(v).ok()),
         circuit_breaker_trip_count: config
             .aichat_guardrails()
             .and_then(|s| s.circuit_breaker_trip_count)
-            .map(|v| v as usize),
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v > 0),
         circuit_breaker_cooldown_minutes: config
             .aichat_guardrails()
             .and_then(|s| s.circuit_breaker_cooldown_minutes),

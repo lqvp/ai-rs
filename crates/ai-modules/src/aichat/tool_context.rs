@@ -131,7 +131,7 @@ fn read_display_section_lengths(raw_result: &str, total_max_characters: usize) -
     let per_section_max = 800.max(total_max_characters.div_ceil(sections.len().max(1)));
     sections
         .iter()
-        .map(|s| s.len().min(per_section_max))
+        .map(|s| s.chars().count().min(per_section_max))
         .collect()
 }
 
@@ -142,7 +142,7 @@ fn truncate_read_result_for_display(raw_result: &str, total_max_characters: usiz
     for (i, section) in sections.iter().enumerate() {
         let limit = lengths.get(i).copied().unwrap_or(0);
         let mut part = section.chars().take(limit).collect::<String>();
-        if section.len() > limit {
+        if section.chars().count() > limit {
             part.push_str("\n...[section truncated; use web_source_read for more]");
         }
         out.push(part);
@@ -378,14 +378,14 @@ impl WebToolContext {
             } else {
                 "sourceIds"
             };
-            let cached_chars: usize = sources.iter().map(|s| s.content.len()).sum();
+            let cached_chars: usize = sources.iter().map(|s| s.content.chars().count()).sum();
             let is_read = call.function.name.ends_with("_read");
             let display_result = if is_read {
                 truncate_read_result_for_display(raw_result, 8000)
-            } else if raw_result.len() > 4000 {
+            } else if raw_result.chars().count() > 4000 {
                 format!(
                     "{}\n...[truncated for context; full text is cached]",
-                    &raw_result[..4000]
+                    crate::util::truncate_chars(raw_result, 4000)
                 )
             } else {
                 raw_result.to_string()
@@ -454,11 +454,15 @@ impl WebToolContext {
             .get("query")
             .and_then(|q| q.as_str())
             .map_or("", str::trim);
+        let total_chars = source.content.chars().count();
         if !query.is_empty() {
             let lower = source.content.to_lowercase();
             if let Some(index) = lower.find(&query.to_lowercase()) {
-                let start = index.saturating_sub(max_characters / 3);
-                let end = (start + max_characters).min(source.content.len());
+                // `find` はバイト位置を返すため、文字位置へ変換してから
+                // chars() ベースのスライスと揃える。
+                let match_char = lower[..index].chars().count();
+                let start = match_char.saturating_sub(max_characters / 3);
+                let end = (start + max_characters).min(total_chars);
                 let slice: String = source
                     .content
                     .chars()
@@ -471,8 +475,8 @@ impl WebToolContext {
                     source.url.clone().unwrap_or_else(|| "(no url)".to_string()),
                     source.id,
                     start,
-                    source.content.len(),
-                    end.min(source.content.len()),
+                    total_chars,
+                    end,
                     slice
                 );
             }
@@ -481,13 +485,13 @@ impl WebToolContext {
             .get("offset")
             .and_then(serde_json::Value::as_u64)
             .map_or(0, |o| o as usize);
-        if offset >= source.content.len() {
+        if offset >= total_chars {
             return format!(
                 "sourceId {} has no more content at offset {}.",
                 source.id, offset
             );
         }
-        let end = (offset + max_characters).min(source.content.len());
+        let end = (offset + max_characters).min(total_chars);
         let slice: String = source
             .content
             .chars()
@@ -500,7 +504,7 @@ impl WebToolContext {
             source.url.clone().unwrap_or_else(|| "(no url)".to_string()),
             source.id,
             offset,
-            source.content.len(),
+            total_chars,
             end,
             slice
         )

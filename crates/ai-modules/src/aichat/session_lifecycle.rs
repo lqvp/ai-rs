@@ -206,6 +206,31 @@ impl InFlightNotes {
     }
 }
 
+/// `try_acquire` したノート ID を、通常終了でも panic でも解放するガード。
+/// Drop は async ではないため、tokio ランタイム上なら解放タスクを spawn する。
+pub struct InFlightNoteGuard {
+    notes: Arc<InFlightNotes>,
+    note_id: String,
+}
+
+impl InFlightNoteGuard {
+    pub fn new(notes: Arc<InFlightNotes>, note_id: String) -> Self {
+        Self { notes, note_id }
+    }
+}
+
+impl Drop for InFlightNoteGuard {
+    fn drop(&mut self) {
+        let notes = Arc::clone(&self.notes);
+        let note_id = self.note_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                notes.release(&note_id).await;
+            });
+        }
+    }
+}
+
 /// セッション検索 (TS findContextSession parity)
 pub async fn find_context_session(
     history: &ChatHistoryRepository,

@@ -173,6 +173,11 @@ pub fn extracted_text(text: &str) -> String {
     out.trim().to_string()
 }
 
+/// Unicode scalar value 数で切り詰める (バイト境界での panic を避ける)。
+pub fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
 /// TS 版 `capabilities/mode.ts` の isOrchestratorEnabled 相当。
 ///
 /// **Phase 7 (aichat 移植) までは常に false を返す**: aichat モジュールが
