@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ai-config",
  "ai-core",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "ai-config"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "regex",
  "secrecy",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "ai-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ai-config",
  "ai-misskey",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ai-misskey"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "futures",
  "rand",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "ai-modules"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ai-config",
  "ai-core",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "ai-render"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "cosmic-text",
  "png",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "ai-store"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "rusqlite",
