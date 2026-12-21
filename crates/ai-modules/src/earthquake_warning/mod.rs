@@ -2453,6 +2453,17 @@ fn find_jma_xml_reply_target(
                 return Some(event.initial_post_id.clone());
             }
         }
+    }
+    // 訂正後の震源が分かる場合は、地震情報イベント側の古い紐付けより訂正後のノートを優先する
+    if let (Some(origin), Some(hypo)) = (origin_time, hypocenter_name) {
+        let key = earthquake_minute_location_key(origin, hypo);
+        if !detail_key_collision_exists(st, &key) {
+            if let Some(post) = st.persisted.detailed_earthquake_posts.get(&key) {
+                return Some(post.clone());
+            }
+        }
+    }
+    if let Some(event_id) = event_id {
         if let Some(info) = st.persisted.earthquake_info_events.get(event_id) {
             let detail_key = earthquake_info_detail_key(info);
             let ambiguous = detail_key
@@ -2470,12 +2481,6 @@ fn find_jma_xml_reply_target(
                     }
                 }
             }
-        }
-    }
-    if let (Some(origin), Some(hypo)) = (origin_time, hypocenter_name) {
-        let key = earthquake_minute_location_key(origin, hypo);
-        if !detail_key_collision_exists(st, &key) {
-            return st.persisted.detailed_earthquake_posts.get(&key).cloned();
         }
     }
     None
@@ -3803,7 +3808,29 @@ mod tests {
         st.persisted
             .detailed_earthquake_posts
             .insert(inferred_key, "post-c".into());
+        st.persisted.earthquake_info_events.insert(
+            "event-d".into(),
+            EarthquakeInfoEvent {
+                event_id: "event-d".into(),
+                initial_post_id: Some("post-old".into()),
+                detail_key: earthquake_minute_location_key("2026/12/21 15:54:00", "伊豆大島近海"),
+                ..Default::default()
+            },
+        );
+        let corrected_key = earthquake_minute_location_key("2026/12/21 15:54:00", "三宅島近海");
+        st.persisted
+            .detailed_earthquake_posts
+            .insert(corrected_key, "post-corrected".into());
 
+        assert_eq!(
+            find_jma_xml_reply_target(
+                &st,
+                Some("event-d"),
+                Some("2026/12/21 15:54:00"),
+                Some("三宅島近海")
+            ),
+            Some("post-corrected".into())
+        );
         assert_eq!(
             find_jma_xml_reply_target(&st, Some("event-a"), None, None),
             Some("post-a".into())
