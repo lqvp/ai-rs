@@ -478,6 +478,19 @@ impl Store {
         .await
     }
 
+    /// 公開された転送コードを無効化する。該当コードがなければ false。
+    pub async fn revoke_transfer_code(&self, code: &str) -> Result<bool, StoreError> {
+        let code = code.to_string();
+        self.query(move |conn| {
+            let changed = conn.execute(
+                "UPDATE friends SET transfer_code = NULL WHERE transfer_code = ?1",
+                [code],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     /// 転送コードによる記憶の引き継ぎをストアスレッド上でまとめて行う。
     /// 転送元・転送先の全カラムをスナップショットで上書きせず、
     /// 転送対象のフィールドだけをコピーして合言葉を双方で無効化する。

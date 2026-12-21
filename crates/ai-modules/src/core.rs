@@ -197,6 +197,7 @@ impl CoreModule {
             ctx.runtime.self_user_id.as_deref(),
             &msg.user_id,
         ) {
+            ctx.runtime.store.revoke_transfer_code(code).await?;
             let text = ctx.runtime.serifs.get("core.transferNeedDirect", &[]);
             ctx.runtime
                 .api
