@@ -10,4 +10,4 @@ cosmic-text = "0.12"
 fontdb = "0.16"
 png = "0.17"
 tracing = "0.1"
-ureq = { version = "2.10", default-features = false, features = ["tls"] }
+ureq = { version = "3.0", default-features = false, features = ["tls"] }
