@@ -325,7 +325,7 @@ pub struct P2PPoint {
 /// P2P 地震情報 (code 551)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct P2PQuakeEarthquakeData {
-    #[serde(default)]
+    #[serde(default, alias = "_id")]
     pub id: String,
     #[serde(default)]
     pub code: i64,
@@ -346,7 +346,7 @@ pub struct P2PComments {
 /// P2P 津波情報 (code 552)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct P2PQuakeTsunamiData {
-    #[serde(default)]
+    #[serde(default, alias = "_id")]
     pub id: String,
     #[serde(default)]
     pub code: i64,
