@@ -1,8 +1,8 @@
 //! ai-config: TOML 設定の厳格スキーマ + 値参照解決。
 //!
-//! 段階的厳格化 (設計書 §6): トップレベルのセクション名は `deny_unknown_fields` で
-//! 厳格に検証し、未移植モジュールのセクション内部は一時的に `toml::Value` で受ける。
-//! これにより現行の本番 config.toml をそのまま読み込める。
+//! トップレベルのセクション名は `deny_unknown_fields` で厳格に検証する。
+//! aichat など拡張性の高いセクションは既知キーを型付けし、未知キーは
+//! `flatten` / `extra` に保持してモジュール側で解釈する。
 
 mod value_ref;
 
@@ -44,7 +44,7 @@ pub fn load_from(path: &Path) -> Result<Config, ConfigError> {
 
 pub fn load_str(raw: &str) -> Result<Config, ConfigError> {
     // デシリアライズ前のツリー段階で参照を解決する。
-    // こうしないと未厳格化セクション (toml::Value) 内の参照が残ってしまう。
+    // こうしないと生の `toml::Value` として保持するセクション内の参照が残ってしまう。
     let mut tree: toml::Value = toml::from_str(raw)?;
     value_ref::resolve_value_tree(&mut tree).map_err(ConfigError::ValueReference)?;
     let mut config: Config = tree
@@ -54,7 +54,7 @@ pub fn load_str(raw: &str) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-/// トップレベルスキーマ。セクション名は厳格、中身は移植済みのものだけ厳格。
+/// トップレベルスキーマ。セクション名は厳格、拡張セクション内は extra を許容する。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -66,10 +66,10 @@ pub struct Config {
     pub follow: FollowConfig,
     #[serde(default)]
     pub features: FeaturesConfig,
-    /// LLM 設定。Phase 0 では未使用だが構造だけ定義 (aichat で利用予定)。
+    /// LLM 設定。aichat の OpenAI 互換プロバイダ接続に使う。
     #[serde(default)]
     pub llm: Option<LlmSection>,
-    /// aichat セクション。未移植のため中身は検証しない (Phase 7 で厳格化)。
+    /// aichat セクション。既知キーは型付けし、未知キーは extra に保持する。
     #[serde(default)]
     pub aichat: Option<AichatSection>,
     #[serde(default)]
@@ -84,7 +84,7 @@ pub struct Config {
     pub sentry: Option<toml::Value>,
     #[serde(default)]
     pub update_checker: UpdateCheckerConfig,
-    /// info セクション。未移植のため中身は検証しない。
+    /// info セクション。現状は互換性のため生の TOML として保持する。
     #[serde(default)]
     pub info: Option<toml::Value>,
 }
@@ -455,6 +455,26 @@ token = "test-token"
         assert_eq!(openai.timeout_ms, Some(120000));
         assert_eq!(openai.temperature, Some(0.7));
     }
+
+    #[test]
+    fn orchestrator_hybrid_alias_maps_to_assist() {
+        let config: crate::Config = toml::from_str(
+            r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.orchestrator]
+    mode = "hybrid"
+    "#,
+        )
+        .expect("parse");
+        assert_eq!(
+            config.aichat_orchestrator().and_then(|o| o.mode),
+            Some(crate::OrchestratorMode::Assist)
+        );
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -542,11 +562,13 @@ pub struct AichatSection {
 }
 
 /// オーケストレーターモード (TS capabilities/mode.ts parity)。
-/// assist = 既存モジュール応答を残しつつLLMツールを補助利用、
+/// assist/hybrid = 既存モジュール応答を残しつつLLMツールを補助利用、
 /// full = 対象モジュールのmention応答をLLMへ完全集約。
+/// TS 版が "hybrid"、初期の Rust 版が "assist" と呼んだため両方を受け付ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OrchestratorMode {
+    #[serde(alias = "hybrid")]
     Assist,
     Full,
 }

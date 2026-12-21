@@ -98,3 +98,35 @@ async fn transfer_memory_preserves_other_fields_and_clears_code() {
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn revoked_transfer_code_cannot_transfer_memory() {
+    let handle = open_in_memory().unwrap();
+    for id in ["src", "dst"] {
+        handle
+            .store
+            .upsert_friend(&FriendUser {
+                id: id.to_string(),
+                username: id.to_string(),
+                host: None,
+                name: None,
+                birthday: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut src = ai_core::Friend::load(&handle.store, "src")
+        .await
+        .unwrap()
+        .unwrap();
+    let code = src.generate_transfer_code().await.unwrap();
+    assert!(handle.store.revoke_transfer_code(&code).await.unwrap());
+    assert!(!handle.store.revoke_transfer_code(&code).await.unwrap());
+
+    let mut dst = ai_core::Friend::load(&handle.store, "dst")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!dst.transfer_memory(&code).await.unwrap());
+    handle.shutdown().await;
+}

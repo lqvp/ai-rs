@@ -5,8 +5,10 @@ use ai_misskey::{ApiClient, StreamingClient};
 use ai_store::migrate;
 use anyhow::{Context as _, Result};
 use secrecy::ExposeSecret;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -108,9 +110,11 @@ async fn main() -> Result<()> {
         .user_agent
         .as_ref()
         .and_then(|ua| ua.websocket.clone());
-    let _ = ws_ua; // streaming の UA カスタマイズは tokio-tungstenite 接続時に対応予定
-    let stream =
-        StreamingClient::connect(&config.server.ws_url(), config.bot.token.expose_secret());
+    let stream = StreamingClient::connect(
+        &config.server.ws_url(),
+        config.bot.token.expose_secret(),
+        ws_ua.as_deref(),
+    );
 
     let serifs = Serifs::load(&config.bot.memory_dir);
 
@@ -166,15 +170,16 @@ async fn main() -> Result<()> {
         let shutdown = shutdown.clone();
         async move {
             let mut main_rx = stream.use_shared_connection("main").await;
+            let mut recent_notes = HashMap::new();
             loop {
                 tokio::select! {
                     Some(event) = main_rx.recv() => {
                         if matches!(event.event_type.as_str(), "mention" | "reply") {
                             {
                                 let kind = event.event_type.as_str();
-                                // TS 版 handleIncomingNote の二重処理防止:
-                                // - mention イベント: 先頭メンションが必須 (requireMention)
-                                // - reply イベント: 先頭メンションがあるなら mention 側で処理されるので無視
+                                // mention イベントは先頭メンションまたは bot 宛てダイレクトを要求する。
+                                // reply はミュート等で mention が配信されない経路があるため受け付け、
+                                // 同じ note id の mention/reply 二重配信は短時間キャッシュで除去する。
                                 let Some(msg) = note_to_message(&event.body, self_id.as_deref()) else {
                                     continue;
                                 };
@@ -185,12 +190,23 @@ async fn main() -> Result<()> {
                                         &server_host,
                                     )
                                 });
+                                let direct_to_bot = msg.visibility.as_deref() == Some("specified")
+                                    && self_id.as_deref().is_some_and(|id| {
+                                        msg.visible_user_ids.iter().any(|visible| visible == id)
+                                    });
                                 let accept = if kind == "mention" {
-                                    leading
+                                    leading || direct_to_bot
                                 } else {
-                                    !leading
+                                    true
                                 };
                                 if !accept {
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                recent_notes.retain(|_, seen| {
+                                    now.saturating_duration_since(*seen) < Duration::from_secs(60)
+                                });
+                                if recent_notes.insert(msg.id.clone(), now).is_some() {
                                     continue;
                                 }
                                 let bot = Arc::clone(&bot_for_events);

@@ -4,28 +4,67 @@
 
 ## ステータス
 
-**Phase 0 (骨格) 実装中**。現在動作するもの:
+**全モジュール移植済み**。TypeScript 版 `src/modules/registry.ts` に登録されている 33 モジュールをすべて搭載し、同じ登録順 (反応優先度) で動作する。
 
-- Cargo workspace + ports & adapters 構成 (`ai-core` / `ai-config` / `ai-store` / `ai-misskey` / `ai-modules` / `ai`)
-- 厳格 TOML 設定 (段階的厳格化) + `${env:}` / `${config:}` 値参照 + `AI_CONFIG` 対応
-- SQLite 永続化 (rusqlite 単一スレッド + WAL) + `memory.json` マイグレーション
-- 内製 Misskey クライアント (API 15 endpoint + Streaming + MFM ビルダ/最小パーサ)
+現在の構成:
+
+- Cargo workspace + ports & adapters 構成 (`ai-core` / `ai-config` / `ai-store` / `ai-misskey` / `ai-modules` / `ai-render` / `ai`)
+- 厳格 TOML 設定 + `${env:}` / `${config:}` 値参照 + `AI_CONFIG` 対応
+- SQLite 永続化 (rusqlite 単一スレッド + WAL) + `memory.json` からの自動マイグレーション
+- 内製 Misskey API/Streaming クライアントと MFM ビルダ/構文検出
 - モジュールフレームワーク (`&self` + 内部可変 + CancellationToken 連動タスク管理)
-- capability ポート (aichat 自然言語モジュール実行基盤の抽象)
-- モジュール: `core` (部分), `ping`
+- capability ポート (aichat からモジュール機能を LLM ツールとして実行)
+- pure Rust 画像レンダリング (迷路、投稿数チャート、気圧表、地震マップ)
+- musl 静的ビルド + distroless nonroot の Docker イメージ
 
-設計書: `lqvp/ai` 側の検討経緯に基づく (DESIGN.md v4)。
+## できること
 
-## ビルド
+### AI 会話・自律行動
 
-```sh
-cargo build --workspace
-cargo test --workspace
-```
+- OpenAI 互換 API によるメンション会話 (`aichat`)
+- `PLAYBOOK.md` / prompts による人格・振る舞い調整
+- 長期記憶、親愛度、思考中リアクション、会話の連投合流・引き際制御
+- タイムライン散策 (wander)、自律リアクション/返信/投稿、定期の独り言
+- capability オーケストレーターによる自然言語のモジュール実行
+- Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP)
+- master 確認付きの高権限 Misskey 操作
 
-## 動かす
+### ゲーム・ユーティリティ
 
-`config.toml` を用意 (TS 版 `example.config.toml` 互換のトップレベル構造):
+- リバーシ、数当て、数取り、迷路、ダイス、おみくじ
+- タイマー、リマインダー、天気予報、顔文字/絵文字生成
+- 呼び名設定、親愛度に応じた会話反応、記憶引継ぎ
+- `info` による稼働情報、`modules` による搭載モジュール一覧
+
+### 自動投稿・インスタンス補助
+
+- ランダム投稿、アンケート、日付変わり投稿、スリープ復帰報告
+- タイムライン固有名詞の学習投稿、新着カスタム絵文字まとめ
+- インスタンス投稿数チャート、サーバー負荷監視、新リリース通知
+- 初投稿歓迎、フォロバ、誕生日/バレンタイン応答
+
+### 防災
+
+- Wolfx / P2P / 気象庁 XML による EEW、地震情報、津波、南海トラフ等特別情報
+- 震源・震度情報マップ、震度速報マップ、EEW 波到達予測マップ
+- 気圧低下警報と気圧予報表 (`kiatsu`)
+- 強震モニタ揺れ検知・観測値オーバーレイは `kyoshinEnabled` ゲート付き (公開/連合 bot では有効化禁止)
+
+TypeScript 版との詳細な違い、モジュール一覧、既知の制約は [docs/typescript-comparison.md](docs/typescript-comparison.md) を参照。
+
+## 必要なもの
+
+- Rust stable (ローカル実行/開発時)
+- Misskey 互換サーバーと bot アカウントのアクセストークン
+- aichat を使う場合は OpenAI 互換 API のキー/エンドポイント
+
+Node.js、pnpm、MeCab、native canvas は不要。
+
+## 設定
+
+`config.toml` を用意する。主要な設定例は [example.config.toml](example.config.toml)。
+
+最小例:
 
 ```toml
 [server]
@@ -37,11 +76,30 @@ master = "your-username"
 memoryDir = "data"
 ```
 
+aichat を使う場合:
+
+```toml
+[llm.openai]
+apiKey = "sk-..."
+# baseUrl = "https://api.openai.com/v1"
+# model = "gpt-4o-mini"
+
+[aichat]
+enabled = true
+# playbookPath = "data/PLAYBOOK.md" # 省略時は memoryDir/PLAYBOOK.md
+```
+
+設定は起動時に検証される。不明なトップレベルセクションや既知キーの型違いはエラーになる。`aichat` / `llm` 内の未知キーは拡張用に保持される。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。
+
+## 動かす
+
 ```sh
 cargo run -p ai
 # または設定パスを指定
 AI_CONFIG=/path/to/config.toml cargo run -p ai
 ```
+
+`memoryDir` に TS 版の `memory.json` がある場合は初回起動時に SQLite (`memory.sqlite3`) へ自動インポートされる。インポート後も `memory.json` は残るが、Rust 版の正データは SQLite で、JSON へは書き戻さない。
 
 ## Docker
 
@@ -50,15 +108,21 @@ docker build -t ai-rs .
 docker run -v ./data:/data -v ./config.toml:/config.toml:ro ai-rs
 ```
 
-## ロードマップ (設計書 §10)
+ランタイムは musl 静的バイナリ + distroless nonroot。シェル・パッケージマネージャ・Node.js は入らない。stdio MCP を同コンテナで動かす用途には向かないため、remote MCP (streamable HTTP) を使う。
 
-- [x] Phase 0: 骨格 + 技術スパイク基盤
-- [ ] Phase 1: 単純モジュール一括移植 (dice/fortune/time-signal/timer/...)
-- [ ] Phase 2: 中規模モジュール (keyword/talk/reminder/...)
-- [ ] Phase 3: 描画基盤 (`ai-render`) + maze/chart/kiatsu
-- [ ] Phase 4: reversi
-- [ ] Phase 5: earthquake_warning (`ai-earthquake` + actor)
-- [ ] Phase 6: weather
-- [ ] Phase 7: aichat
-- [ ] Phase 8: 本番移行
- (feat: Phase 0 — workspace骨格・コアランタイム・Misskeyクライアント・SQLite永続化)
+## 開発・検証
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+```
+
+CI は fmt / clippy(-D warnings) / doc(-D warnings) / test / boot smoke / release build を実行する。詳しい開発規約は [AGENTS.md](AGENTS.md)。
+
+## ドキュメント
+
+- [TypeScript 版との違いと機能一覧](docs/typescript-comparison.md)
+- [地震レンダラー設計書](docs/earthquake-renderer-design.md) — 実装済み機能の設計背景・データソース・法的制約
+- [Phase 0 技術スパイク報告](docs/spikes.md) — 描画/MCP/形態素解析の初期検証記録 (歴史資料)

@@ -2,9 +2,9 @@
 //! ハイブリッド TL から固有名詞を形態素解析で抽出し、30 分毎に 1 つ学習投稿する。
 //!
 //! TS 版は mecab バイナリを子プロセス起動するが、設計書 §4 の方針通り
-//! lindera (純 Rust) に置き換える。辞書は embedded ipadic を既定とし、
-//! `mecab.dictionaryPath` が設定されていれば外部辞書 (ipadic-neologd 等) を
-//! そこからロードする (neologd は固有名詞をまとめて認識でき精度が上がる)。
+//! lindera (純 Rust) に置き換える。辞書は embedded ipadic-neologd を優先し、
+//! 失敗時は embedded ipadic に縮退する。`mecab.dictionaryPath` が設定されていれば
+//! 外部辞書 (ipadic-neologd 等) をそこからロードする。
 
 use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
@@ -125,7 +125,7 @@ impl KeywordModule {
                     d
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, path, "keyword: external dictionary load failed, falling back to embedded ipadic");
+                    tracing::warn!(error = %e, path, "keyword: external dictionary load failed, falling back to embedded dictionaries");
                     embedded_fallback()?
                 }
             }

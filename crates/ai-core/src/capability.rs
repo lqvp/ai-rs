@@ -95,7 +95,7 @@ pub struct CapabilityExecutionContext {
 }
 
 impl CapabilityExecutionContext {
-    /// テストや aichat 未実装期間向けの最小コンテキスト。
+    /// テストや capability 単体実行向けの最小コンテキスト。
     pub fn for_user(user_id: impl Into<String>) -> Self {
         Self {
             is_master: false,

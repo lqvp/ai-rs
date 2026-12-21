@@ -1,4 +1,4 @@
-//! ai-modules: モジュール群。設計書付録 A の Phase 順で移植していく。
+//! ai-modules: モジュール群。TS 版 registry.ts の 33 モジュールを搭載する。
 
 pub mod aichat;
 pub mod birthday;
@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 /// 搭載モジュールの一覧。登録順 = 反応優先度かつ初期化順 (TS 版 registry.ts 互換)。
 pub fn create_modules() -> Vec<Arc<dyn Module>> {
-    // TS 版の配列順を維持しながら移植する:
+    // TS 版の配列順を維持する:
     // core, aichat, misskey-actions, reminder, reaction-config, talk,
     // check-custom-emojis, emoji, emoji-react, fortune, guessing-game,
     // kazutori, reversi, timer, dice, ping, welcome, server, follow,
@@ -63,7 +63,6 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         guessing_game::GuessingGameModule::new(),
         kazutori::KazutoriModule::new(),
         reversi::ReversiModule::new(),
-        // reversi は未マージ — マージ後にここへ挿入する
         timer::TimerModule::new(),
         dice::DiceModule::new(),
         ping::PingModule::new(),
@@ -78,10 +77,8 @@ pub fn create_modules() -> Vec<Arc<dyn Module>> {
         sleep_report::SleepReportModule::new(),
         noting::NotingModule::new(),
         poll::PollModule::new(),
-        // earthquake_warning は未マージ — マージ後にここへ挿入する
         earthquake_warning::EarthquakeWarningModule::new(),
         kiatsu::KiatsuModule::new(),
-        // earthquake_warning/kiatsu は未マージ — マージ後にここへ挿入する
         weather::WeatherModule::new(),
         time_signal::TimeSignalModule::new(),
         info::InfoModule::new(),

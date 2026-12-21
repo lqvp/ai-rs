@@ -1,0 +1,98 @@
+# TypeScript 版 `lqvp/ai` との違い
+
+`ai-rs` は TypeScript 版 `lqvp/ai` の Rust 再実装。モジュールの登録順・反応文言・確率・レート制限・無効化条件などのユーザーから見える挙動は TS 版を基準に合わせる一方、内部実装は Rust の所有権・非同期実行・単一バイナリ配布に合わせて組み替えている。
+
+## 機能カバレッジ
+
+TS 版 `src/modules/registry.ts` に登録されている 33 モジュールはすべて Rust 版にも登録されている。登録順も反応優先度として TS 版と同じ順序を維持する。
+
+| モジュール | 機能 | Rust 版メモ |
+|---|---|---|
+| `core` | 記憶引継ぎ、呼び名設定、`modules`、バージョン応答 | 転送コードは使い捨てで、TS より厳密にダイレクトノートでのみ送受信する。friend 記憶は単一ストアスレッド上で直列化して移す。先頭メンションを除去してコマンド判定し、引継ぎ入力は 32 桁 hex 形式だけをコードとみなす。呼び名確認は依頼者本人だけが完了できる |
+| `aichat` | OpenAI 互換 LLM による会話、長期記憶、親愛度、自律反応・投稿、MCP/ツール実行 | playbook・presence reaction・wander・guardrails・会話収束制御を搭載。MCP 制約は後述 |
+| `misskey-actions` | フォロー、ノート、リアクション等の高権限操作 | master 確認フローと確認待ち TTL 5 分を移植 |
+| `reminder` | やることリマインド | 12 時間毎の催促を永続化 |
+| `reaction-config` | ユーザー毎の自動リアクション on/off | 設定は friend 単位で保持 |
+| `talk` | 挨拶、褒め、なでなで等の会話反応 | 親愛度で応答が変わる |
+| `check-custom-emojis` | 新着カスタム絵文字の日次まとめ | `checkEmojisAtOnce` 対応 |
+| `emoji` | 顔文字・福笑い風の組み合わせ | TS 版の語彙・組み立てを移植 |
+| `emoji-react` | homeTimeline への自動リアクション | reaction-config と連動 |
+| `fortune` | 日付+ユーザー ID の決定論的おみくじ | 再起動しても同じ結果になるよう固定シード RNG を使用 |
+| `guessing-game` | 0〜100 の数当て | 返信コンテキストで進行 |
+| `kazutori` | 数取りゲーム | ユニーク最大数字の勝者判定 |
+| `reversi` | カスタム盤面対応リバーシ | TS 版の子プロセス思考ではなく tokio タスクでインプロセス実行 |
+| `timer` | 単発タイマー | SQLite 永続化タイマーで再起動に耐える |
+| `dice` | `nDm` ダイスロール | mention と capability の両方から実行可能 |
+| `ping` | 疎通・レイテンシ確認 | 投稿取得まで含めた詳細計測 |
+| `welcome` | 初投稿ユーザーの歓迎 | リノート+リアクション |
+| `server` | サーバー負荷監視 | serverStats チャンネル監視 |
+| `follow` | フォロバ、master 強制フォロー、非フォロワー整理 | allowedHosts / excludeInstances に対応 |
+| `birthday` | 誕生日祝い | 親愛度 3 以上の friend が対象 |
+| `valentine` | バレンタインチョコ配布 | 親愛度 5 以上の friend が対象 |
+| `keyword` | タイムライン固有名詞の学習投稿 | 外部 MeCab ではなく lindera を使用 |
+| `maze` | 日次/指定シードの迷路画像 | UHEPRNG をビット互換移植し、4096px PNG を pure Rust で描画 |
+| `chart` | インスタンス投稿数チャート | tiny-skia で積み上げ棒グラフを描画 |
+| `sleep-report` | スリープ/停止からの復帰報告 | 稼働時刻を 5 分毎に記録 |
+| `noting` | ランダム独り言 | 10 分毎 4% の TS 版挙動を維持 |
+| `poll` | ランダムアンケートと結果発表 | 1 時間毎 10%、15 分後集計 |
+| `earthquake_warning` | EEW、地震情報、津波、南海トラフ等特別情報 | TS 版の通知移植に加え、後述する画像マップ生成を Rust 側で拡張 |
+| `kiatsu` | 気圧低下警報・気圧予報表 | Open-Meteo MSM 気圧取得と表画像描画を移植 |
+| `weather` | 天気メンション応答・毎朝の自動投稿 | Open-Meteo geocoding/forecast |
+| `time-signal` | 日付変わりの投稿 | JST 0 時 |
+| `info` | 稼働情報・master 向け詳細診断 | Node 固有指標の代わりに RSS/ホストメモリ/load average/DB/モジュール状態を返す |
+| `update-checker` | 新リリース通知 | 監視対象は `lqvp/ai` ではなく `lqvp/ai-rs` のリリース系列 |
+
+## 内部アーキテクチャの主な違い
+
+| 領域 | TypeScript 版 | Rust 版 |
+|---|---|---|
+| 実行基盤 | Node.js 22 + pnpm | Rust + tokio。musl 静的リンクした単一バイナリを distroless nonroot で実行できる |
+| Misskey SDK | `misskey-js` / `mfm-js` | 必要機能に絞った内製クライアント。HTTP/WebSocket の User-Agent を設定でき、API 型は未知フィールドを許容する。冪等な読み取りだけ 429/5xx を再試行し、`notes/create` は二重投稿防止のため自動再試行しない |
+| MFM | `mfm-js` による汎用パース | bot が必要とする MFM ビルダと MFM 構文検出のみ内製。汎用 MFM AST パーサではない |
+| 永続化 | LokiJS `memory.json` | SQLite `memory.sqlite3` (WAL)。起動時に `memory.json` を一度だけインポートし、以後 JSON には書き戻さない |
+| データ更新 | LokiJS の共有参照を直接更新 | 単一ストアスレッドで read-modify-write し、friend/module data の競合更新を防ぐ |
+| モジュール実行 | JS オブジェクトの hook | `Module` trait + `CancellationToken`。install 失敗モジュールだけを縮退させ、SIGINT/SIGTERM で graceful shutdown する |
+| 返信待ち・タイマー | LokiJS 永続化 | SQLite の contexts/timers テーブルに永続化。TTL クリーンアップあり |
+| 形態素解析 | 外部 `mecab` コマンド (オプション) | pure Rust の lindera。embedded ipadic-neologd を優先し、失敗時は ipadic、`mecab.dictionaryPath` 指定時は外部辞書を使う |
+| 画像描画 | `@napi-rs/canvas` (Node native module) | tiny-skia + cosmic-text + fontdb の pure Rust 描画。地図アセットはコンパイル時埋め込み |
+| フォント | `font.ttf` を手動配置 | `./font.ttf` を優先しつつ、なければ BIZ UDPゴシックを `./fonts/` へ自動取得 |
+| せりふ | TypeScript のネストした関数 | 埋め込み TOML のフラットキー+テンプレート。`memoryDir/serifs.toml` でキー単位 override |
+| TLS | Node/OpenSSL 系の証明書解決 | rustls 統一。webpki root certs をバイナリに同梱し、distroless でもシステム証明書ストアへ依存しない |
+| 設定検証 | TypeScript schema | 不明なトップレベルセクションと既知キーの型違いは起動時エラー。拡張性の高い aichat 配下は既知キーを型付けしつつ未知キーを保持する |
+
+## Rust 側で追加・強化された機能
+
+### 地震画像レンダリング
+
+TS 版の `earthquake_warning` は通知文生成が中心だが、Rust 版では `docs/earthquake-renderer-design.md` に基づく画像生成まで実装されている。
+
+- 震源・震度情報マップ: P2P `DetailScale` の観測点震度ドット、震央、自動ズーム
+- 震度速報マップ: P2P `ScalePrompt` の細分区域塗り分け
+- EEW 波到達予測マップ: Wolfx `jma_eew` の震源・発生時刻から P/S 波の到達円と警報区域を描画
+- 気象庁公式配色、日本地図アセット埋め込み、投稿計測値の home+localOnly リプライ
+- 強震モニタ観測値オーバーレイと揺れ検知は `kyoshinEnabled` で厳格ゲート。公開/連合する bot で有効化しない
+
+### 並行実行と障害分離
+
+Node 版は単一プロセスの JS オブジェクトとしてモジュールを実行するが、Rust 版はモジュールの背景処理を `CancellationToken` 連動の tokio タスクとして登録できる。install や個別 hook が失敗してもプロセス全体を落とさず、そのモジュール/処理だけを縮退させる方向に寄せている。
+
+### SQLite の直列化更新
+
+LokiJS では参照共有に依存していた friend/module data を、Rust 版では SQLite ストアスレッド上で read-modify-write する。複数メンションが並行処理されても親愛度やゲーム状態の更新順が制御され、後勝ちで消えにくい。
+
+## 既知の差分・制約
+
+- **チャット入力は未配線**: `is_chat` 対応の応答経路や chat 送信 API はあるが、main stream の `newChatMessage` / `chatUser` を現状購読していない。DM チャット会話ではなく、メンション・リプライ・ダイレクトノートが入力経路になる。
+- **renote への `love` リアクションは未配線**: TS 版の `handleRenote` にある、bot 投稿の renote へ `love` を付ける動作は Rust 版の入力パイプラインにまだない。
+- **MCP は streamable HTTP のみ**: Rust 版の MCP client は素の JSON-RPC で streamable HTTP を実装している。stdio と legacy SSE は現状接続しない (設定されてもログを出して無効扱い)。distroless イメージにはシェルや子プロセス実行環境がないため、stdio MCP を使う場合は実行イメージ側の設計も必要。
+- **画像入力は JPEG/PNG/WebP/GIF まで**: aichat はメンション本体と引用元ノートの画像を base64 化して渡せるが、AVIF/HEIC や動画などは対象外 (TS 版と同じ対象範囲)。
+- **汎用 MFM パーサではない**: bot 内部で必要な生成・検出はあるが、`mfm-js` 相当の完全な AST API は公開していない。
+- **aichat 設定スキーマは TS 版 HEAD と一部異なる**: 例えば Rust 版の wander は単一 `timeline` とフラットな `activeHoursStart` / `activeHoursEnd` を使う。TS 版の新しい `timelines` 配列やネストした `activeHours` をそのままコピーしても読めない。設定は Rust 版の `example.config.toml` を基準にする。
+- **TS 版 HEAD への逐語追従ではない**: TS 版は source of truth だが、Rust 版は安全性・配布形態を優先して内部挙動を調整している。新しい TS 側設定キーを使う場合は `example.config.toml` と照合する。
+
+## 移行時の注意
+
+1. `config.toml` のトップレベル構造は TS 版と近いが、Rust 版は不明なトップレベルキーを起動時に拒否する。まず `example.config.toml` を基準に合わせる。
+2. `memoryDir` に TS 版の `memory.json` がある場合、初回起動時に SQLite へ自動インポートされる。インポート後も `memory.json` は残るが、Rust 版は書き戻さない。
+3. `updateChecker.repository` は `lqvp/ai-rs` を指定する。TS 版の `lqvp/ai` を監視すると Rust 版と別系列の通知になる。
+4. 画像生成を使う公開 bot では `earthquakeWarning.kyoshinEnabled` を有効化しない。強震モニタ観測値の公開転載は NIED の利用条件に抵触する。

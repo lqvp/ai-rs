@@ -1,5 +1,7 @@
 # Phase 0 技術スパイク報告
 
+> これは移植開始時の検証記録であり、現在の実装ステータスではない。現在のステータスは `README.md` と `docs/typescript-comparison.md` を参照。
+
 設計書 §10 Phase 0 の技術スパイク 3 件の検証結果。
 検証日: 2026-12-19。検証コードは `ai-rs-spikes` / `ai-rs-spikes-lindera` (別ディレクトリ、本 repo には含めない)。
 
