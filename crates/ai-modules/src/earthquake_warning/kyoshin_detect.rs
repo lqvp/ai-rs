@@ -16,6 +16,10 @@ const MAX_SEARCH_DISTANCE_KM: f64 = 60.0;
 const PEAK_WEIGHT_DISTANCE_KM: f64 = 14.0;
 const ISOLATED_THRESHOLD: f64 = 1.0;
 const ISOLATED_DETECTION_DIFF: f64 = 1.4;
+/// 全近傍欠測 ( degraded ) 時の二段階検知: 単発ノイズを落とすため
+/// 通常より高い閾値を N フレーム連続で上回ることを要求する
+const DEGRADED_DETECTION_DIFF: f64 = 2.0;
+const DEGRADED_REQUIRED_FRAMES: u32 = 4;
 const SCORE_THRESHOLD_RATIO: f64 = 0.333333;
 const SCORE_INTENSITY_OFFSET: f64 = -0.8;
 const MIN_DETECTION_DIFF: f64 = 0.2;
@@ -120,6 +124,8 @@ struct PointState {
     has_valid_history: bool,
     is_tmp_disabled: bool,
     near_points: Vec<NearPoint>,
+    /// 全近傍欠測時に高閾値を連続で上回ったフレーム数 (二段階検知)
+    degraded_consecutive: u32,
     /// 所属イベント (events 内のインデックス)
     event: Option<usize>,
     evented_at_ms: i64,
@@ -140,6 +146,7 @@ impl PointState {
             has_valid_history: false,
             is_tmp_disabled: false,
             near_points: Vec::new(),
+            degraded_consecutive: 0,
             event: None,
             evented_at_ms: 0,
             evented_expire_at_ms: i64::MIN,
@@ -311,16 +318,30 @@ impl ShakeDetectionEngine {
             // 長期欠測点が離島判定を妨げ、逆に直近1フレームだけだと一時欠測で
             // 離島扱いに切り替わり単独ノイズが確定しうる (レビュー指摘2件の折衷)
             //
-            // ただし近傍点がすべて現在フレームで欠測している場合は、裏付けの
-            // 有無を判断できない。この状態で「重み 0 = 離島」と扱うと、
-            // 全点欠測後の 1 点ノイズが確定イベントとして誤投稿されるため、
-            // 近傍点が設定されているのに全欠測ならこの点は判定をスキップする。
+            // 近傍点がすべて現在フレームで欠測している場合は裏付けの有無を
+            // 判断できない ( degraded )。この状態で「重み 0 = 離島」扱いにすると
+            // 全点欠測後の 1 点ノイズが確定イベントとして誤投稿され、かといって
+            // 判定をスキップすると離島の実揺れを逃す (レビュー指摘のトレードオフ)。
+            // 二段階方式: degraded 時は通常より高い閾値を N フレーム連続で
+            // 上回った場合にだけ単独検知を許可する。単発ノイズは落ち、
+            // 実揺れ (継続する) は拾える。真の離島 (near_points が空) は
+            // もともと単独検知しか手段がないので従来どおり。
             let has_any_fresh_near = self.points[i]
                 .near_points
                 .iter()
                 .any(|n| self.points[n.index].latest().is_some());
-            if !self.points[i].near_points.is_empty() && !has_any_fresh_near {
-                continue;
+            let degraded = !self.points[i].near_points.is_empty() && !has_any_fresh_near;
+            if degraded {
+                if self.points[i].intensity_diff >= DEGRADED_DETECTION_DIFF {
+                    self.points[i].degraded_consecutive += 1;
+                } else {
+                    self.points[i].degraded_consecutive = 0;
+                }
+                if self.points[i].degraded_consecutive < DEGRADED_REQUIRED_FRAMES {
+                    continue;
+                }
+            } else {
+                self.points[i].degraded_consecutive = 0;
             }
             let available_total_weight: f64 = self.points[i]
                 .near_points
@@ -331,7 +352,12 @@ impl ShakeDetectionEngine {
 
             // 離島 (単独検知)
             if available_total_weight < ISOLATED_THRESHOLD {
-                if self.points[i].intensity_diff >= ISOLATED_DETECTION_DIFF {
+                let detection_diff = if degraded {
+                    DEGRADED_DETECTION_DIFF
+                } else {
+                    ISOLATED_DETECTION_DIFF
+                };
+                if self.points[i].intensity_diff >= detection_diff {
                     if self.points[i].event.is_none() {
                         let level =
                             EventLevel::from_intensity(self.points[i].latest().unwrap_or(-3.0));

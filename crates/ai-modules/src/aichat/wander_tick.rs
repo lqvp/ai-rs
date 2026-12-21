@@ -1026,26 +1026,28 @@ pub(super) async fn run_wander_tick(
     // 自律投稿のゲート (TS parity — postCooldownMinutes + postProbability + allowPoll)。
     // これらを無視すると TS 版より桁違いの頻度で投稿してしまう。
     let post_gate_ok = if let Some(post) = &decision.post {
-        let extra = ctx.runtime.config.aichat_wander().map(|c| &c.extra);
-        let cooldown_min = extra
-            .and_then(|e| e.get("postCooldownMinutes"))
-            .and_then(toml::Value::as_integer)
+        let wander_cfg = ctx.runtime.config.aichat_wander();
+        let cooldown_min = wander_cfg
+            .and_then(|c| c.post_cooldown_minutes)
             .unwrap_or(120)
             .max(0);
-        let base_prob = extra
-            .and_then(|e| e.get("postProbability"))
-            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        let base_prob = wander_cfg
+            .and_then(|c| c.post_probability)
             .unwrap_or(0.25)
             .clamp(0.0, 1.0);
-        let allow_poll = extra
-            .and_then(|e| e.get("allowPoll"))
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false);
-        let last_post_at = {
+        let allow_poll_cfg = wander_cfg.and_then(|c| c.allow_poll).unwrap_or(false);
+        let max_polls_per_day = wander_cfg
+            .and_then(|c| c.max_polls_per_day)
+            .unwrap_or(1)
+            .max(0);
+        let (last_post_at, poll_count_day, poll_count_today) = {
             let guard = state_ref.lock().await;
             match guard.as_ref() {
-                Some(st) => st.wander_store.load().await.last_post_at,
-                None => None,
+                Some(st) => {
+                    let ws = st.wander_store.load().await;
+                    (ws.last_post_at, ws.poll_count_day, ws.poll_count_today)
+                }
+                None => (None, None, 0),
             }
         };
         let last_post_ms = last_post_at
@@ -1059,9 +1061,29 @@ pub(super) async fn run_wander_tick(
         } else {
             base_prob
         };
+        // poll は allowPoll に加えて日次上限 (TS maxPollsPerDay parity)
+        let today = chrono::Utc::now()
+            .with_timezone(&chrono_tz::Asia::Tokyo)
+            .format("%Y-%m-%d")
+            .to_string();
+        let poll_count_effective = if poll_count_day.as_deref() == Some(today.as_str()) {
+            poll_count_today
+        } else {
+            0
+        };
+        // TS parity: wanderPoll feature flag も要求する
+        let wander_poll_feature = {
+            let guard = state_ref.lock().await;
+            guard.as_ref().is_none_or(|st| {
+                st.safety_controller
+                    .is_feature_enabled("wanderPoll", &guardrail_config)
+            })
+        };
+        let poll_allowed =
+            allow_poll_cfg && poll_count_effective < max_polls_per_day && wander_poll_feature;
         elapsed_min >= cooldown_min as f64
             && rand::rng().random::<f64>() < effective_prob
-            && (post.poll.is_none() || allow_poll)
+            && (post.poll.is_none() || poll_allowed)
     } else {
         false
     };
@@ -1198,6 +1220,8 @@ pub(super) async fn run_wander_tick(
                     replied_accts,
                     reacted_accts,
                     used_emojis,
+                    poll_posted: posted_this_tick
+                        && decision.post.as_ref().is_some_and(|p| p.poll.is_some()),
                 })
                 .await;
         }

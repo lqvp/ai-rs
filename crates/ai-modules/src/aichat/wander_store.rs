@@ -56,6 +56,12 @@ pub struct WanderState {
     pub user_no_response_until: HashMap<String, i64>,
     #[serde(rename = "recentEmojis", default)]
     pub recent_emojis: Vec<String>,
+    /// poll 投稿の日次カウント (TS wander.ts pollCountDay/pollCountToday parity。
+    /// TS はインメモリだが Rust 版は永続化 — 再起動でリセットされない分だけ厳格)
+    #[serde(rename = "pollCountDay", default)]
+    pub poll_count_day: Option<String>,
+    #[serde(rename = "pollCountToday", default)]
+    pub poll_count_today: i64,
 }
 
 fn create_default_state() -> WanderState {
@@ -70,6 +76,8 @@ fn create_default_state() -> WanderState {
         user_last_react_at: HashMap::new(),
         user_no_response_until: HashMap::new(),
         recent_emojis: Vec::new(),
+        poll_count_day: None,
+        poll_count_today: 0,
     }
 }
 
@@ -89,6 +97,8 @@ pub struct RecordActionsParams {
     pub replied_accts: Vec<String>,
     pub reacted_accts: Vec<String>,
     pub used_emojis: Vec<String>,
+    /// この tick で poll 付き投稿が実際に成功したか (日次上限のカウント用)
+    pub poll_posted: bool,
 }
 
 impl WanderStore {
@@ -234,6 +244,23 @@ impl WanderStore {
                     emojis = emojis[emojis.len() - MAX_RECENT_EMOJIS..].to_vec();
                 }
                 state.recent_emojis = emojis;
+
+                // poll 日次カウント (TS pollCountDay/pollCountToday parity)
+                if p.poll_posted {
+                    let today = chrono::DateTime::from_timestamp_millis(p.now_ms).map_or_else(
+                        String::new,
+                        |d| {
+                            d.with_timezone(&chrono_tz::Asia::Tokyo)
+                                .format("%Y-%m-%d")
+                                .to_string()
+                        },
+                    );
+                    if state.poll_count_day.as_deref() != Some(today.as_str()) {
+                        state.poll_count_day = Some(today);
+                        state.poll_count_today = 0;
+                    }
+                    state.poll_count_today += 1;
+                }
 
                 if p.last_post_at.is_some() {
                     state.last_post_at = p.last_post_at.clone();
