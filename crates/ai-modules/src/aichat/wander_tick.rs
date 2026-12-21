@@ -165,6 +165,10 @@ pub(super) async fn run_wander_tick(
         #[allow(dead_code)]
         username: String,
         acct: String,
+        /// リモートユーザーのノートか — host の有無で判定する。
+        /// acct の '@' 含有で判定するとローカルユーザー (@username) も
+        /// リモート扱いになり localOnly 絵文字が使えなくなる。
+        is_remote: bool,
         text: String,
         can_react: bool,
         can_reply: bool,
@@ -337,6 +341,7 @@ pub(super) async fn run_wander_tick(
                 user_id,
                 username,
                 acct,
+                is_remote: host.is_some(),
                 text,
                 can_react,
                 can_reply,
@@ -662,7 +667,7 @@ pub(super) async fn run_wander_tick(
             match guard.as_ref() {
                 Some(st) => {
                     st.emoji_catalog
-                        .validate_reaction(Some(emoji), candidate.acct.contains('@'), Some("👍"))
+                        .validate_reaction(Some(emoji), candidate.is_remote, Some("👍"))
                         .await
                 }
                 None => Some(emoji.clone()),
