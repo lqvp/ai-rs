@@ -3,7 +3,7 @@
 
 use ai_core::{InstallOutcome, Module, ModuleContext};
 use async_trait::async_trait;
-use rand::Rng;
+use rand::RngExt;
 use std::sync::Arc;
 
 use crate::vocabulary::gen_item;

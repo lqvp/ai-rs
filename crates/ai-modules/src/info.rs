@@ -174,12 +174,19 @@ impl InfoModule {
         }
 
         // ホスト情報 (sysinfo)
-        let mut sys = sysinfo::System::new();
-        sys.refresh_memory();
-        sys.refresh_cpu_usage();
-        let total_mem = sys.total_memory();
-        let used_mem = sys.used_memory();
-        let load = sysinfo::System::load_average();
+        let (used_mem, total_mem, cpu_count) = match sysinfo::System::new() {
+            Ok(mut sys) => {
+                sys.refresh_memory();
+                sys.refresh_cpu_usage();
+                (sys.used_memory(), sys.total_memory(), sys.cpus().len())
+            }
+            Err(_) => (0, 0, 0),
+        };
+        let load = sysinfo::System::load_average().unwrap_or(sysinfo::LoadAvg {
+            one: 0.0,
+            five: 0.0,
+            fifteen: 0.0,
+        });
         let mem_ratio = used_mem as f64 / total_mem.max(1) as f64;
 
         // ヘルス評価 (TS 版 evaluateInfoHealth の Rust 適応版)
@@ -242,7 +249,7 @@ impl InfoModule {
                 sysinfo::System::name().unwrap_or_default(),
                 sysinfo::System::os_version().unwrap_or_default(),
             ));
-            lines.push(format!("- CPU: {}コア", sys.cpus().len()));
+            lines.push(format!("- CPU: {}コア", cpu_count));
             lines.push(format!(
                 "- kernel: {}",
                 sysinfo::System::kernel_version().unwrap_or_default()

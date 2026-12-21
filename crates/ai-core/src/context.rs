@@ -212,7 +212,7 @@ impl ModuleContext {
 }
 
 fn random_hex32() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     (0..32)
         .map(|_| format!("{:x}", rng.random_range(0..16u8)))

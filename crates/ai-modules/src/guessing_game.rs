@@ -92,7 +92,7 @@ impl Module for GuessingGameModule {
             return Ok(MentionResult::Pass);
         }
 
-        use rand::Rng;
+        use rand::RngExt;
         let secret = rand::rng().random_range(0..100i64);
         let now = chrono::Utc::now().timestamp_millis();
         let user_id = msg.user_id.clone();

@@ -3,7 +3,7 @@
 
 use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
-use rand::Rng;
+use rand::RngExt;
 use std::sync::Arc;
 
 // 配列要素は (前, 後) のペアまたは単一 (両側同じ) — TS parity

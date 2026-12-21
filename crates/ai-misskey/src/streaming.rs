@@ -371,10 +371,10 @@ fn reconnect_backoff(attempt: u32) -> Duration {
 }
 
 fn random_id() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     (0..16)
-        .map(|_| format!("{:x}", rng.random_range(0..16u8)))
+        .map(|_| format!("{:x}", rng.random_range(0u8..16)))
         .collect()
 }
 

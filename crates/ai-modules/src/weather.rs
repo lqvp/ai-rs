@@ -511,7 +511,7 @@ pub fn format_weather_to_mfm(place: &str, forecast: &WeatherForecast, greeting: 
     if !greeting.is_empty() {
         body += &format!("{greeting}\n");
     }
-    use rand::Rng;
+    use rand::RngExt;
     let idx = rand::rng().random_range(0..CLOSING_MESSAGES.len());
     body += CLOSING_MESSAGES[idx];
     body += &format!("\n{OPEN_METEO_ATTRIBUTION}");

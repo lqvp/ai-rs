@@ -25,16 +25,16 @@ emojis = "0.9"
 unicode-segmentation = "1"
 rand.workspace = true
 reqwest.workspace = true
-sysinfo = "0.33"
+sysinfo = "0.40"
 lindera = { version = "7", features = ["embed-ipadic", "embed-ipadic-neologd"] }
-xmltree = "0.10"
+xmltree = "0.12"
 tokio-tungstenite.workspace = true
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-gif = "0.13"
+gif = "0.14"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

@@ -37,14 +37,17 @@ fn download_one_font(name: &'static str) -> Option<Vec<u8>> {
     const BASE: &str = "https://github.com/google/fonts/raw/main/ofl/bizudpgothic";
     // 初回描画を長時間ブロックしないよう短めに打ち切る (並列取得なので
     // 最悪でもこの時間で打ち切られる)
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(8))
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
         .build();
+    let agent = ureq::Agent::new_with_config(config);
     let url = format!("{BASE}/{name}");
     match agent.get(&url).call() {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let mut bytes = Vec::new();
-            if resp.into_reader().read_to_end(&mut bytes).is_ok() && bytes.len() > 1_000_000 {
+            if resp.body_mut().as_reader().read_to_end(&mut bytes).is_ok()
+                && bytes.len() > 1_000_000
+            {
                 Some(bytes)
             } else {
                 tracing::warn!(file = name, "render: font download incomplete");
@@ -121,7 +124,7 @@ pub fn warm_font_cache() {
 }
 
 /// 日本語グリフを持つフォントがシステムに存在するかの簡易判定
-fn has_cjk_font(db: &fontdb::Database) -> bool {
+fn has_cjk_font(db: &cosmic_text::fontdb::Database) -> bool {
     db.faces().any(|f| {
         f.families.iter().any(|(fam, _)| {
             fam.contains("CJK")
@@ -137,7 +140,7 @@ fn has_cjk_font(db: &fontdb::Database) -> bool {
 }
 
 /// fontdb の face から最初のファミリ名を取り出す
-fn first_family_of_new_faces(db: &fontdb::Database, before: usize) -> Option<String> {
+fn first_family_of_new_faces(db: &cosmic_text::fontdb::Database, before: usize) -> Option<String> {
     db.faces()
         .nth(before)
         .and_then(|f| f.families.first().map(|(name, _)| name.clone()))
@@ -146,7 +149,7 @@ fn first_family_of_new_faces(db: &fontdb::Database, before: usize) -> Option<Str
 fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
     let mut guard = FONT_SYSTEM.lock().unwrap();
     if guard.is_none() {
-        let mut db = fontdb::Database::new();
+        let mut db = cosmic_text::fontdb::Database::new();
         db.load_system_fonts();
         // 優先フォントの解決。システムフォントはフォールバック用途にとどめ、
         // generic sans-serif の解決先を明示的に固定しないとシステムの
@@ -219,7 +222,7 @@ pub fn measure_text_ex(text: &str, size_px: f32, bold: bool) -> f32 {
         if bold {
             attrs = attrs.weight(cosmic_text::Weight::BOLD);
         }
-        buffer.set_text(fs, text, attrs, Shaping::Advanced);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(fs, false);
         let mut width = 0f32;
         for run in buffer.layout_runs() {
@@ -255,7 +258,7 @@ pub fn draw_text_ex(
         if bold {
             attrs = attrs.weight(cosmic_text::Weight::BOLD);
         }
-        buffer.set_text(fs, text, attrs, Shaping::Advanced);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(fs, false);
 
         // layout run の y オフセットを考慮するため run.line_y を使う

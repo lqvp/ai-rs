@@ -317,7 +317,7 @@ impl ChartModule {
             }
         } else {
             // random ダミーデータ (TS parity — Math.random ベースで再現不要)
-            use rand::Rng;
+            use rand::RngExt;
             let mut rng = rand::rng();
             let suffixes = ["の売り上げ", "の消費", "の生産"];
             let limit = 30;
