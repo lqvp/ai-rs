@@ -165,6 +165,11 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
         });
     }
 
+    // match 応答の game を保持 (TS _init_ 相当) — 即時終了時の参照用
+    let _ = cmd_tx
+        .send(back::SessionCommand::Init { game: game.clone() })
+        .await;
+
     // 初期化はストリームの started イベントで行う。
     // match API 応答の game は black=null (先攻は両者 ready 後にサーバが
     // 決定する) であり、ここで初期化すると bot の色を常に白と誤認して
@@ -202,9 +207,7 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
                             });
                         match game {
                             Some(game) => {
-                                let _ = cmd_tx
-                                    .send(back::SessionCommand::Started { game })
-                                    .await;
+                                let _ = cmd_tx.send(back::SessionCommand::Started { game }).await;
                             }
                             None => tracing::warn!("reversi: started event without parseable game"),
                         }
