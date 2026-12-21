@@ -25,21 +25,16 @@ jobs:
       - name: Get version change
         id: check
         run: |
-          CURRENT_VERSION=$(git show HEAD^:Cargo.toml 2>/dev/null | grep -m1 '^version = ' | cut -d'"' -f2 || echo "")
           NEW_VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 
-          if [ "$CURRENT_VERSION" != "$NEW_VERSION" ] && [ -n "$NEW_VERSION" ]; then
-            if git ls-remote --tags origin | grep -q "refs/tags/v$NEW_VERSION"; then
-              echo "Tag v$NEW_VERSION already exists — skipping"
-              echo "changed=false" >> $GITHUB_OUTPUT
-              echo "version=" >> $GITHUB_OUTPUT
-            else
-              echo "Version changed from $CURRENT_VERSION to $NEW_VERSION"
-              echo "changed=true" >> $GITHUB_OUTPUT
-              echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
-            fi
+          # HEAD^ との差分ではなくタグの存在で判定する:
+          # 複数コミットの push や手動 dispatch でも、未リリースのバージョンなら作る (冪等)
+          if [ -n "$NEW_VERSION" ] && ! git ls-remote --tags origin | grep -q "refs/tags/v$NEW_VERSION\$"; then
+            echo "Version $NEW_VERSION has no release yet"
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
           else
-            echo "No version change detected"
+            echo "No unreleased version"
             echo "changed=false" >> $GITHUB_OUTPUT
             echo "version=" >> $GITHUB_OUTPUT
           fi
@@ -78,7 +73,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'docker-build.yml',
-              ref: 'master',
+              ref: 'refs/tags/v${{ needs.create-release.outputs.version }}',
               inputs: {
                 tag: '${{ needs.create-release.outputs.version }}'
               }
