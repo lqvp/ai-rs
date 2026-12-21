@@ -175,7 +175,8 @@ async fn main() -> Result<()> {
                             {
                                 let kind = event.event_type.as_str();
                                 // TS 版 handleIncomingNote の二重処理防止:
-                                // - mention イベント: 先頭メンションが必須 (requireMention)
+                                // - mention イベント: 先頭メンションが必須 (requireMention)。
+                                //   ダイレクトノートは本文にメンション記法がなくても宛先なら受け付ける
                                 // - reply イベント: 先頭メンションがあるなら mention 側で処理されるので無視
                                 let Some(msg) = note_to_message(&event.body, self_id.as_deref()) else {
                                     continue;
@@ -187,8 +188,12 @@ async fn main() -> Result<()> {
                                         &server_host,
                                     )
                                 });
+                                let direct_to_bot = msg.visibility.as_deref() == Some("specified")
+                                    && self_id.as_deref().is_some_and(|id| {
+                                        msg.visible_user_ids.iter().any(|visible| visible == id)
+                                    });
                                 let accept = if kind == "mention" {
-                                    leading
+                                    leading || direct_to_bot
                                 } else {
                                     !leading
                                 };

@@ -170,17 +170,13 @@ impl CoreModule {
             return Ok(false);
         };
         let code = friend.generate_transfer_code().await?;
+        let text = ctx
+            .runtime
+            .serifs
+            .get("core.transferCode", &[("code", &code)]);
         ctx.runtime
             .api
-            .create_note(ai_misskey::CreateNote {
-                text: Some(
-                    ctx.runtime
-                        .serifs
-                        .get("core.transferCode", &[("code", &code)]),
-                ),
-                reply_id: Some(msg.id.clone()),
-                ..Default::default()
-            })
+            .create_note(direct_reply_note(msg, text))
             .await?;
         Ok(true)
     }
@@ -195,6 +191,19 @@ impl CoreModule {
         let Some(code) = extract_transfer_code(text) else {
             return Ok(false);
         };
+        if !transfer_note_is_private(
+            msg.visibility.as_deref(),
+            &msg.visible_user_ids,
+            ctx.runtime.self_user_id.as_deref(),
+            &msg.user_id,
+        ) {
+            let text = ctx.runtime.serifs.get("core.transferNeedDirect", &[]);
+            ctx.runtime
+                .api
+                .create_note(direct_reply_note(msg, text))
+                .await?;
+            return Ok(true);
+        }
         let Some(mut friend) = Self::load_friend(ctx, msg).await? else {
             return Ok(false);
         };
@@ -209,11 +218,7 @@ impl CoreModule {
         };
         ctx.runtime
             .api
-            .create_note(ai_misskey::CreateNote {
-                text: Some(text),
-                reply_id: Some(msg.id.clone()),
-                ..Default::default()
-            })
+            .create_note(direct_reply_note(msg, text))
             .await?;
         Ok(true)
     }
@@ -337,6 +342,40 @@ impl CoreModule {
     }
 }
 
+fn direct_reply_note(msg: &Message, text: String) -> ai_misskey::CreateNote {
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "visibleUserIds".to_string(),
+        serde_json::json!([msg.user_id]),
+    );
+    ai_misskey::CreateNote {
+        text: Some(text),
+        reply_id: Some(msg.id.clone()),
+        visibility: Some("specified".to_string()),
+        extra,
+        ..Default::default()
+    }
+}
+
+fn transfer_note_is_private(
+    visibility: Option<&str>,
+    visible_user_ids: &[String],
+    bot_user_id: Option<&str>,
+    sender_user_id: &str,
+) -> bool {
+    if visibility != Some("specified") {
+        return false;
+    }
+    let Some(bot_user_id) = bot_user_id else {
+        return false;
+    };
+    !visible_user_ids.is_empty()
+        && visible_user_ids.iter().any(|id| id == bot_user_id)
+        && visible_user_ids
+            .iter()
+            .all(|id| id == bot_user_id || id == sender_user_id)
+}
+
 fn strip_leading_bot_mention<'a>(
     text: &'a str,
     bot_username: Option<&str>,
@@ -406,7 +445,10 @@ async fn save_friend_name(ctx: &ModuleContext, user_id: &str, name: &str) -> any
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_transfer_code, safe_for_interpolate, strip_leading_bot_mention};
+    use super::{
+        extract_transfer_code, safe_for_interpolate, strip_leading_bot_mention,
+        transfer_note_is_private,
+    };
 
     #[test]
     fn transfer_code_uses_inner_quoted_text() {
@@ -436,6 +478,53 @@ mod tests {
             strip_leading_bot_mention("version", Some("ai"), "example.com"),
             "version"
         );
+    }
+
+    #[test]
+    fn transfer_note_must_be_direct_to_bot_only() {
+        let bot = Some("bot");
+        assert!(transfer_note_is_private(
+            Some("specified"),
+            &["bot".to_string()],
+            bot,
+            "sender"
+        ));
+        assert!(transfer_note_is_private(
+            Some("specified"),
+            &["bot".to_string(), "sender".to_string()],
+            bot,
+            "sender"
+        ));
+        assert!(!transfer_note_is_private(
+            Some("specified"),
+            &["bot".to_string(), "other".to_string()],
+            bot,
+            "sender"
+        ));
+        assert!(!transfer_note_is_private(
+            Some("public"),
+            &["bot".to_string()],
+            bot,
+            "sender"
+        ));
+        assert!(!transfer_note_is_private(
+            Some("specified"),
+            &[],
+            bot,
+            "sender"
+        ));
+        assert!(!transfer_note_is_private(
+            Some("specified"),
+            &["sender".to_string()],
+            bot,
+            "sender"
+        ));
+        assert!(!transfer_note_is_private(
+            Some("specified"),
+            &[],
+            None,
+            "sender"
+        ));
     }
 
     #[test]
