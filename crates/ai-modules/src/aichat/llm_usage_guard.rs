@@ -90,8 +90,9 @@ impl LlmUsageGuard {
                 normalize_usage_state,
                 false,
             )),
-            // 負値や 0 をそのまま使うと上限が実質無効・無限バックオフになる。
-            max_calls_per_day: max_calls_per_day.max(1),
+            // 負値は巨大値キャストを防ぐため 0 に丸める。
+            // 0 は「全呼び出しを止める」という TS 版の意味論 (callsToday >= 0 は常に真)。
+            max_calls_per_day: max_calls_per_day.max(0),
             max_consecutive_errors: max_consecutive_errors.max(1),
             error_backoff_ms: error_backoff_minutes.max(1) * 60_000,
             enabled,
