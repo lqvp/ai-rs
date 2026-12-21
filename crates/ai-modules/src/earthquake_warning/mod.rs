@@ -956,10 +956,9 @@ fn apply_earthquake_info_baseline(
             .get(&entry.event_id)
             .cloned();
         let current_signature = earthquake_info_signature(entry);
-        let resume_pending = existing.as_ref().is_some_and(|event| {
-            should_resume_wolfx_fallback(event, now)
-                && event.fallback_pending_signature.as_deref() == Some(current_signature.as_str())
-        });
+        let resume_pending = existing
+            .as_ref()
+            .is_some_and(|event| should_resume_wolfx_fallback(event, now));
         if resume_pending {
             reschedule.push(entry.clone());
         }
@@ -3721,9 +3720,34 @@ mod tests {
                 ..Default::default()
             },
         );
-        let rescheduled = apply_earthquake_info_baseline(&mut baselined, &[entry], 1_060_000)
-            .expect("first baseline initializes");
+        let rescheduled =
+            apply_earthquake_info_baseline(&mut baselined, std::slice::from_ref(&entry), 1_060_000)
+                .expect("first baseline initializes");
         assert!(rescheduled.is_empty());
+
+        let mut corrected = entry.clone();
+        corrected.magnitude = "4.4".into();
+        assert_ne!(signature, earthquake_info_signature(&corrected));
+        let mut correcting = EqState::default();
+        correcting.persisted.earthquake_info_events.insert(
+            entry.event_id.clone(),
+            EarthquakeInfoEvent {
+                event_id: entry.event_id.clone(),
+                signature: signature.clone(),
+                initial_post_id: None,
+                last_update: 1_000_000,
+                fallback_pending_signature: Some(signature),
+                ..Default::default()
+            },
+        );
+        let rescheduled = apply_earthquake_info_baseline(
+            &mut correcting,
+            std::slice::from_ref(&corrected),
+            1_060_000,
+        )
+        .expect("first baseline initializes");
+        assert_eq!(rescheduled.len(), 1);
+        assert_eq!(rescheduled[0].magnitude, "4.4");
     }
 
     #[test]
