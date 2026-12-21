@@ -144,7 +144,7 @@ pub fn build_query(options: &OpenMeteoOptions) -> Vec<(String, String)> {
 
 /// 予報を取得して正規化する。エラーは Err(String) で返す
 pub async fn fetch_forecast(options: &OpenMeteoOptions) -> Result<HourlyForecast, String> {
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(
             options.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         ))

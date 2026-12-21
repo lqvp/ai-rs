@@ -43,7 +43,7 @@ fn v1_headers() -> reqwest::header::HeaderMap {
 }
 
 fn client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+    ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .unwrap_or_default()

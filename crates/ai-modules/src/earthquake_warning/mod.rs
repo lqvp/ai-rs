@@ -943,7 +943,7 @@ async fn initialize_earthquake_info_baseline(ctx: &ModuleContext, state: &Arc<Mu
         .earthquake_warning_section()
         .and_then(|k| k.wolfx_earthquake_info_snapshot_url.clone())
         .unwrap_or_else(|| "https://api.wolfx.jp/jma_eqlist.json".to_string());
-    let client = match reqwest::Client::builder()
+    let client = match ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .user_agent(user_agent_http(ctx))
         .build()
@@ -1273,7 +1273,7 @@ async fn initialize_wolfx_special_eq_baseline(ctx: &ModuleContext, state: &Arc<M
         .earthquake_warning_section()
         .and_then(|k| k.wolfx_special_eq_snapshot_url.clone())
         .unwrap_or_else(|| "https://api.wolfx.jp/jma_special_eq.json".to_string());
-    let client = match reqwest::Client::builder()
+    let client = match ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .user_agent(user_agent_http(ctx))
         .build()
@@ -2193,7 +2193,7 @@ fn entry_from_json(v: &serde_json::Value) -> JmaXmlFeedEntry {
 }
 
 async fn fetch_text(ctx: &ModuleContext, url: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .user_agent(user_agent_http(ctx))
         .build()
@@ -2567,7 +2567,7 @@ async fn run_shake_detection_loop(ctx: ModuleContext) {
     use kyoshin_detect::ShakeDetectionEngine;
 
     let mut engine = ShakeDetectionEngine::new();
-    let client = match reqwest::Client::builder()
+    let client = match ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(2500))
         .build()
     {

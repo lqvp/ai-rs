@@ -619,7 +619,7 @@ impl StreamableHttpMcpClient {
     }
 
     async fn post(&self, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let client = reqwest::Client::builder()
+        let client = ai_misskey::bundled_roots_client_builder()
             .timeout(std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3))
             .build()
             .map_err(|e| e.to_string())?;

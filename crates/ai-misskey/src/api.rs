@@ -38,7 +38,7 @@ impl ApiClient {
         token: SecretString,
         user_agent: Option<&str>,
     ) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
+        let http = crate::bundled_roots_client_builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .user_agent(user_agent.unwrap_or(DEFAULT_USER_AGENT))

@@ -118,7 +118,7 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
     }
 
     // リダイレクト先もローカルアドレスでないか検証する (TS beforeRedirect parity)
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if url_is_blocked(attempt.url().as_str()) {

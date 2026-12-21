@@ -58,7 +58,7 @@ async fn check(ctx: &ModuleContext) -> anyhow::Result<()> {
     };
 
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .user_agent("ai-update-checker (misskey bot version check)")
         .timeout(std::time::Duration::from_secs(10))
         .build()?;

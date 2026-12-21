@@ -28,7 +28,7 @@ fn truncate(value: &str, max: usize) -> String {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(EXA_TIMEOUT_SECS))
         .build()
         .unwrap_or_default()

@@ -350,7 +350,7 @@ async fn get_json<T: for<'de> Deserialize<'de>>(
     url: &str,
     params: &[(&str, String)],
 ) -> anyhow::Result<T> {
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
         .build()?;
     let res = client.get(url).query(params).send().await?;

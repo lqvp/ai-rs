@@ -241,7 +241,7 @@ pub async fn call_structured_json(
     let settings: OpenaiSettings = resolve_openai_settings(ctx);
     let timeout = options.timeout_ms.unwrap_or(settings.timeout_ms);
 
-    let client = match reqwest::Client::builder()
+    let client = match ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(timeout))
         .build()
     {

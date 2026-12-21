@@ -203,7 +203,7 @@ pub async fn fetch_intensity_map_at(
 /// 失敗時は None (呼び出し側は画像なしではなくオーバーレイなしで続行する)
 pub async fn fetch_realtime_intensities(max_back_seconds: i64) -> Option<Vec<KyoshinSample>> {
     let now_jst = chrono::Utc::now() + chrono::Duration::hours(9);
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(2500))
         .build()
         .ok()?;
