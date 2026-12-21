@@ -1,8 +1,9 @@
 //! earthquake_warning モジュール。TS 版 `src/modules/earthquake_warning/` の移植。
 //!
 //! Wolfx (jma_eew/jma_eqlist/jma_tsunami/jma_special_eq) + P2PQuake + 気象庁XML
-//! の計6経路から地震/津波情報を受けて投稿する。状態機械・イベントライフサイクル・
-//! 重複排除・スレッド返信の仕様はすべて TS parity。
+//! の計6経路から地震/津波情報を受けて投稿する。EEW/津波の状態機械・
+//! イベントライフサイクル・重複排除はTS parity。震度速報と震源・震度情報は
+//! ユーザー指定により返信ツリーへ繋がず、P2P画像付き独立ノートを正本とする。
 //!
 //! TS 版はチャネルごとに Promise チェーンで直列化していたが、Rust 版は
 //! 全状態を1つの tokio Mutex で保持する。TS より強い直列化だが、
@@ -51,6 +52,9 @@ const STALE_NEW_EVENT_MS: i64 = 10 * 60 * 1000;
 const TERMINAL_EVENT_TTL_MS: i64 = 60 * 60 * 1000;
 const ACTIVE_EVENT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 const EARTHQUAKE_INFO_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Wolfx のテキスト fallback までの猶予。通常は数秒以内に届く P2P の
+/// 画像付き投稿を優先し、P2P 欠損時だけ遅れて Wolfx を投げる。
+const WOLFX_INFO_FALLBACK_DELAY_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EarthquakeEvent {
@@ -153,13 +157,18 @@ struct PersistedData {
     wolfx_special_eq_events: HashMap<String, WolfxSpecialEqEvent>,
     #[serde(rename = "detailedEarthquakePosts", default)]
     detailed_earthquake_posts: HashMap<String, String>,
-    /// 震度速報の投稿記録 (key = 発表時刻の分までの数字列)。
+    /// P2P 由来で投稿済みの地震情報キー。Wolfx fallback の抑止に使う。
+    /// Wolfx 側の投稿とは混ぜない (従来 detailedEarthquakePosts を共有すると
+    /// テキスト fallback が画像付き投稿済みと誤認する)
+    #[serde(rename = "p2pInfoPostedKeys", default)]
+    p2p_info_posted_keys: HashMap<String, i64>,
+    /// 震度速報の投稿記録 (key = 発生時刻の分までの数字列)。
     /// 同じ分に別々の地震が起きうるため Vec で保持し区域照合で区別する。
-    /// DetailScale 到着時に時間近傍で引いて返信チェインする
+    /// 投稿自体は独立ノートだが、Wolfx fallback 抑止と発生時刻照合に使う
     #[serde(rename = "scalepromptPosts", default)]
     scaleprompt_posts: HashMap<String, Vec<ScalepromptPost>>,
-    /// 地震ごとの描画済み画像ファイル (key = "発生時刻分|kind")。
-    /// 続報では再描画・再アップロードせず同じ drive file を再利用する
+    /// 報文ごとの描画済み画像ファイル (key = "発生時刻分|kind|識別子|発表時刻分")。
+    /// 同一報文の再送では再描画・再アップロードせず同じ drive file を再利用する
     #[serde(rename = "quakeRenderedFiles", default)]
     quake_rendered_files: HashMap<String, RenderedQuakeFile>,
     #[serde(rename = "processedJmaXmlIds", default)]
@@ -194,9 +203,11 @@ struct EqState {
     wolfx_tsunami_trusted_until: i64,
     has_wolfx_special_eq_baseline: bool,
     has_earthquake_info_baseline: bool,
+    /// eventId+title ごとの Wolfx fallback 予約世代。古い遅延投稿を無効化する
+    wolfx_info_fallback_generations: HashMap<String, u64>,
 }
 
-/// 描画済み地震マップ画像 (チェイン内で再利用)
+/// 描画済み地震マップ画像 (同一地震内で再利用)
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct RenderedQuakeFile {
     pub file_id: String,
@@ -216,7 +227,7 @@ pub struct RenderPerf {
 pub struct ScalepromptPost {
     pub post_id: String,
     pub posted_at: i64,
-    /// 発生時刻 (P2P earthquake.time — DetailScale との時刻照合に使う)
+    /// 発生時刻 (P2P earthquake.time — DetailScale の文脈判定に使う)
     #[serde(default)]
     pub occurrence_time: String,
     /// 震度速報に含まれた細分区域名のリスト (照合の補助)
@@ -370,9 +381,9 @@ async fn post_perf_stats(
     }
 }
 
-/// 画像A (震源・震度情報マップ) — チェイン内では描画済みファイルを再利用する。
-/// 毎回の続報で再描画+再アップロードするのは無駄なので、同一地震の続報では
-/// 最初に描画した drive file をそのまま添付する (テキスト側が最新情報を持つ)
+/// 画像A (震源・震度情報マップ) — 同一報文では描画済みファイルを再利用する。
+/// 独立ノートでは画像もその報文時点の内容である必要があるため、訂正・続報では
+/// issue.time をキーに含めて描き直す
 async fn render_and_upload_quake_map(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
@@ -394,9 +405,14 @@ async fn render_and_upload_quake_map(
             .filter(char::is_ascii_digit)
             .take(12)
             .collect();
-        // 同分の別地震と区別するため震源地もキーに含める
+        // 同分の別地震と区別するため震源地もキーに含める。
+        // 訂正・続報は独立ノートの本文と画像を一致させるため issue 時刻まで見る
         let hypo = eq.hypocenter.as_ref().map_or("", |h| h.name.as_str());
-        format!("{digits}|detail|{hypo}")
+        let issue_digits = data
+            .issue
+            .as_ref()
+            .map_or(String::new(), |issue| earthquake_minute_digits(&issue.time));
+        format!("{digits}|detail|{hypo}|{issue_digits}")
     });
     if let Some(key) = &cache_key {
         let st = state.lock().await;
@@ -985,6 +1001,135 @@ async fn initialize_earthquake_info_baseline(ctx: &ModuleContext, state: &Arc<Mu
     }
 }
 
+fn earthquake_minute_digits(time: &str) -> String {
+    time.chars().filter(char::is_ascii_digit).take(12).collect()
+}
+
+fn p2p_scaleprompt_posted_key(time: &str) -> String {
+    format!("scaleprompt|{}", earthquake_minute_digits(time))
+}
+
+fn p2p_detail_posted_key(time: &str, location: &str) -> String {
+    format!("detail|{}|{}", earthquake_minute_digits(time), location)
+}
+
+fn wolfx_fallback_p2p_key(entry: &WolfxEarthquakeListEntry) -> Option<String> {
+    let time = if entry.time_full.is_empty() {
+        &entry.time
+    } else {
+        &entry.time_full
+    };
+    if earthquake_minute_digits(time).len() != 12 {
+        return None;
+    }
+    match entry.title.as_str() {
+        "震度速報" => Some(p2p_scaleprompt_posted_key(time)),
+        "震源・震度情報" => Some(p2p_detail_posted_key(time, &entry.location)),
+        _ => None,
+    }
+}
+
+async fn schedule_wolfx_info_fallback(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    entry: &WolfxEarthquakeListEntry,
+    signature: String,
+) {
+    let Some(p2p_key) = wolfx_fallback_p2p_key(entry) else {
+        return;
+    };
+    let generation_key = format!("{}|{}", entry.event_id, entry.title);
+    let generation = {
+        let mut st = state.lock().await;
+        if st.persisted.p2p_info_posted_keys.contains_key(&p2p_key) {
+            return;
+        }
+        let next = st
+            .wolfx_info_fallback_generations
+            .get(&generation_key)
+            .map_or(1, |v| v + 1);
+        st.wolfx_info_fallback_generations
+            .insert(generation_key.clone(), next);
+        next
+    };
+
+    let state2 = state.clone();
+    let entry2 = entry.clone();
+    ctx.later(
+        std::time::Duration::from_millis(WOLFX_INFO_FALLBACK_DELAY_MS),
+        move |task_ctx| async move {
+            run_wolfx_info_fallback(
+                &task_ctx,
+                &state2,
+                &entry2,
+                &generation_key,
+                generation,
+                &signature,
+                &p2p_key,
+            )
+            .await;
+        },
+    );
+}
+
+async fn run_wolfx_info_fallback(
+    ctx: &ModuleContext,
+    state: &Arc<Mutex<EqState>>,
+    entry: &WolfxEarthquakeListEntry,
+    generation_key: &str,
+    generation: u64,
+    signature: &str,
+    p2p_key: &str,
+) {
+    let should_post = {
+        let mut st = state.lock().await;
+        if st.wolfx_info_fallback_generations.get(generation_key) != Some(&generation) {
+            return;
+        }
+        st.wolfx_info_fallback_generations.remove(generation_key);
+        // 別title (震度速報→震源・震度情報) の到着で event 全体の signature が
+        // 更新されても速報 fallback は残す。同titleの訂正だけ generation で無効化する。
+        // 速報が欠損しても詳細画像が既に出ていれば、遅れて速報テキストを返さない。
+        let time = if entry.time_full.is_empty() {
+            &entry.time
+        } else {
+            &entry.time_full
+        };
+        let detail_prefix = format!("detail|{}|", earthquake_minute_digits(time));
+        !st.persisted.p2p_info_posted_keys.contains_key(p2p_key)
+            && (entry.title != "震度速報"
+                || !st
+                    .persisted
+                    .p2p_info_posted_keys
+                    .keys()
+                    .any(|key| key.starts_with(&detail_prefix)))
+    };
+    if !should_post {
+        tracing::info!(location = %entry.location, "earthquake: wolfx fallback suppressed by p2p post");
+        return;
+    }
+
+    let text = generate_earthquake_info_message(entry);
+    match post_note(ctx, &text, None).await {
+        Ok(post_id) => {
+            let mut st = state.lock().await;
+            st.persisted.earthquake_info_events.insert(
+                entry.event_id.clone(),
+                EarthquakeInfoEvent {
+                    event_id: entry.event_id.clone(),
+                    signature: signature.to_string(),
+                    initial_post_id: Some(post_id),
+                    last_update: now_ms(),
+                    suppressed_by_detail: false,
+                },
+            );
+            persist_state(ctx, &st).await;
+            tracing::info!(location = %entry.location, "earthquake: wolfx fallback info posted");
+        }
+        Err(e) => tracing::warn!(error = %e, "earthquake: wolfx fallback info post failed"),
+    }
+}
+
 async fn process_earthquake_info_entry(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
@@ -1002,128 +1147,39 @@ async fn process_earthquake_info_entry(
         return;
     }
 
-    let detail_key = earthquake_minute_location_key(
-        if entry.time_full.is_empty() {
-            &entry.time
-        } else {
-            &entry.time_full
-        },
-        &entry.location,
-    );
-    let detail_post_id = {
-        let st = state.lock().await;
-        st.persisted
-            .detailed_earthquake_posts
-            .get(&detail_key)
-            .cloned()
-    };
-
-    // 詳細投稿済みならそちらへ集約 (TS parity — suppressedByDetail)
-    if detail_post_id.is_some()
-        && existing
-            .as_ref()
-            .and_then(|e| e.initial_post_id.clone())
-            .is_none()
-        && !existing.as_ref().is_some_and(|e| e.suppressed_by_detail)
     {
         let mut st = state.lock().await;
-        st.persisted.detailed_earthquake_posts.insert(
-            format!("event:{}", entry.event_id),
-            detail_post_id.clone().unwrap(),
-        );
         st.persisted.earthquake_info_events.insert(
             entry.event_id.clone(),
             EarthquakeInfoEvent {
                 event_id: entry.event_id.clone(),
-                signature,
-                initial_post_id: detail_post_id,
-                last_update: now_ms(),
-                suppressed_by_detail: true,
-            },
-        );
-        persist_state(ctx, &st).await;
-        return;
-    }
-
-    let earthquake_thread_post_id = {
-        let st = state.lock().await;
-        st.persisted
-            .active_events
-            .get(&entry.event_id)
-            .and_then(|e| {
-                if !e.latest_post_id.is_empty() {
-                    Some(e.latest_post_id.clone())
-                } else if !e.initial_post_id.is_empty() {
-                    Some(e.initial_post_id.clone())
-                } else {
-                    None
-                }
-            })
-    };
-
-    // EEW初報ID確定前は保留 (TS parity)
-    let has_active_event = {
-        let st = state.lock().await;
-        st.persisted.active_events.contains_key(&entry.event_id)
-    };
-    if has_active_event && earthquake_thread_post_id.is_none() {
-        tracing::info!(event_id = %entry.event_id, "earthquake: info deferred until EEW initial post");
-        return;
-    }
-
-    let thread_post_id = existing
-        .as_ref()
-        .and_then(|e| e.initial_post_id.clone())
-        .or(earthquake_thread_post_id);
-    let threshold = report_threshold(ctx);
-    let should_post = thread_post_id.is_some() || should_report_earthquake_info(entry, &threshold);
-
-    if !should_post {
-        let mut st = state.lock().await;
-        st.persisted.earthquake_info_events.insert(
-            entry.event_id.clone(),
-            EarthquakeInfoEvent {
-                event_id: entry.event_id.clone(),
-                signature,
+                signature: signature.clone(),
                 initial_post_id: existing.as_ref().and_then(|e| e.initial_post_id.clone()),
                 last_update: now_ms(),
                 suppressed_by_detail: existing.as_ref().is_some_and(|e| e.suppressed_by_detail),
             },
         );
         persist_state(ctx, &st).await;
+    }
+
+    if entry.title == "震度速報"
+        && ctx
+            .runtime
+            .config
+            .earthquake_warning_section()
+            .and_then(|k| k.scaleprompt_enabled)
+            == Some(false)
+    {
+        return;
+    }
+    let threshold = report_threshold(ctx);
+    // 震度速報 fallback は P2P ScalePrompt の代替なので、P2P 側と同じく
+    // 通常の地震情報しきい値を適用しない (速報自体が震度3以上でのみ発表される)
+    if entry.title != "震度速報" && !should_report_earthquake_info(entry, &threshold) {
         tracing::info!(location = %entry.location, "earthquake: info below threshold, skipped");
         return;
     }
-
-    let text = generate_earthquake_info_message(entry);
-    match post_note(ctx, &text, thread_post_id.clone()).await {
-        Ok(post_id) => {
-            let thread = thread_post_id.unwrap_or(post_id);
-            let mut st = state.lock().await;
-            st.persisted.earthquake_info_events.insert(
-                entry.event_id.clone(),
-                EarthquakeInfoEvent {
-                    event_id: entry.event_id.clone(),
-                    signature,
-                    initial_post_id: Some(thread.clone()),
-                    last_update: now_ms(),
-                    suppressed_by_detail: false,
-                },
-            );
-            st.persisted
-                .detailed_earthquake_keys
-                .insert(detail_key.clone(), now_ms());
-            st.persisted
-                .detailed_earthquake_posts
-                .insert(detail_key, thread.clone());
-            st.persisted
-                .detailed_earthquake_posts
-                .insert(format!("event:{}", entry.event_id), thread);
-            persist_state(ctx, &st).await;
-            tracing::info!(location = %entry.location, "earthquake: info posted");
-        }
-        Err(e) => tracing::warn!(error = %e, "earthquake: info post failed"),
-    }
+    schedule_wolfx_info_fallback(ctx, state, entry, signature).await;
 }
 
 async fn process_earthquake_info_data(
@@ -1641,46 +1697,18 @@ async fn handle_p2p_scaleprompt(
     }
     let text = lines.join("\n");
 
-    // 同一地震の速報続報 (訂正・追加) は初報への返信として繋ぐ。
-    // key は発生時刻の分 — 同一イベントの更新は発生時刻を共有する
+    // 速報はEEWツリーにも速報ツリーにも繋がず、常に独立ノートにする。
+    // key は発生時刻の分 — 投稿記録と画像キャッシュの対応付けに使う
     let key: String = eq
         .time
         .chars()
         .filter(char::is_ascii_digit)
         .take(12)
         .collect();
-    // 同一地震判定: 発生時刻は気象庁の公開情報では分精度 (秒は常に00) なので
-    // 同分の別地震と区別する実効的な判別子は区域の重なりのみとなる。
-    // 区域に重なりがない場合は別スレッドとする — 誤ったスレッド混在より
-    // 分割のほうが読者にとって正直 (訂正報で区域が全置換される稀なケースでは
-    // チェインが切れるトレードオフを受け入れる)
-    let new_areas: std::collections::HashSet<String> = data.points.as_ref().map_or_default(|pts| {
-        pts.iter()
-            .filter(|p| p.is_area)
-            .map(|p| p.addr.clone())
-            .collect()
-    });
-    let reply_to = {
-        let st = state.lock().await;
-        st.persisted
-            .scaleprompt_posts
-            .get(&key)
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .filter(|p| {
-                        !p.areas.is_empty()
-                            && !new_areas.is_empty()
-                            && p.areas.iter().any(|a| new_areas.contains(a))
-                    })
-                    .max_by_key(|p| p.posted_at)
-                    .map(|p| p.post_id.clone())
-            })
-    };
     let (file_id, perf) = render_and_upload_scaleprompt_map(ctx, state, data).await;
     let has_image = file_id.is_some();
     let post_start = std::time::Instant::now();
-    match post_note_with_file(ctx, &text, reply_to, file_id).await {
+    match post_note_with_file(ctx, &text, None, file_id).await {
         Ok(post_id) => {
             let post_ms = post_start.elapsed().as_millis() as u64;
             let total_ms = started.elapsed().as_millis() as u64;
@@ -1712,7 +1740,10 @@ async fn handle_p2p_scaleprompt(
                     });
                 }
             }
-            // TTL 整理 — 2時間以上前の速報投稿はチェイン対象外なので捨てる
+            st.persisted
+                .p2p_info_posted_keys
+                .insert(p2p_scaleprompt_posted_key(&eq.time), now_ms());
+            // TTL 整理 — 2時間以上前の速報投稿はフォールバック抑止対象外なので捨てる
             let cutoff = now_ms() - 2 * 3600 * 1000;
             st.persisted.scaleprompt_posts.retain(|_, entries| {
                 entries.retain(|p| p.posted_at > cutoff);
@@ -1756,7 +1787,7 @@ async fn handle_p2p_scaleprompt(
     }
 }
 
-/// 震度速報マップ (画像B) — detail と同じくチェイン内で再利用
+/// 震度速報マップ (画像B) — detail と同じく同一報文内で再利用
 async fn render_and_upload_scaleprompt_map(
     ctx: &ModuleContext,
     state: &Arc<Mutex<EqState>>,
@@ -1784,7 +1815,11 @@ async fn render_and_upload_scaleprompt_map(
             .filter(char::is_ascii_digit)
             .take(12)
             .collect();
-        format!("{digits}|scaleprompt|{first_area}")
+        let issue_digits = data
+            .issue
+            .as_ref()
+            .map_or(String::new(), |issue| earthquake_minute_digits(&issue.time));
+        format!("{digits}|scaleprompt|{first_area}|{issue_digits}")
     });
     if let Some(key) = &cache_key {
         let st = state.lock().await;
@@ -1958,27 +1993,15 @@ async fn handle_p2p_quake_earthquake_data(
                 .cloned(),
         )
     };
-    // 返信チェイン優先順位: wolfx EEW イベント → 直前の DetailScale → 震度速報
-    // (ScalePrompt 速報を立てていれば、その続報として返信で繋ぐ)
+    // EEW/速報/前回詳細の存在は投稿要否の文脈としてだけ使い、返信ツリーには繋がない。
     let scaleprompt_reply = {
         let st = state.lock().await;
         find_matching_scaleprompt_post(&st, &data)
     };
-    let reply_id = matched_event
-        .as_ref()
-        .and_then(|e| {
-            if !e.latest_post_id.is_empty() {
-                Some(e.latest_post_id.clone())
-            } else if !e.initial_post_id.is_empty() {
-                Some(e.initial_post_id.clone())
-            } else {
-                None
-            }
-        })
-        .or(detail_post)
-        .or(scaleprompt_reply);
+    let has_prior_context =
+        matched_event.is_some() || detail_post.is_some() || scaleprompt_reply.is_some();
     let threshold = report_threshold(ctx);
-    let should_post = reply_id.is_some() || should_report_p2p_quake_earthquake(&data, &threshold);
+    let should_post = has_prior_context || should_report_p2p_quake_earthquake(&data, &threshold);
 
     {
         let mut st = state.lock().await;
@@ -2001,7 +2024,7 @@ async fn handle_p2p_quake_earthquake_data(
     let (file_id, perf) = render_and_upload_quake_map(ctx, state, &data).await;
     let has_image = file_id.is_some();
     let post_start = std::time::Instant::now();
-    match post_note_with_file(ctx, &text, reply_id, file_id).await {
+    match post_note_with_file(ctx, &text, None, file_id).await {
         Ok(post_id) => {
             let post_ms = post_start.elapsed().as_millis() as u64;
             let total_ms = started.elapsed().as_millis() as u64;
@@ -2009,6 +2032,9 @@ async fn handle_p2p_quake_earthquake_data(
             st.persisted
                 .detailed_earthquake_posts
                 .insert(detail_key, post_id.clone());
+            st.persisted
+                .p2p_info_posted_keys
+                .insert(p2p_detail_posted_key(&eq.time, &hypocenter.name), now_ms());
             persist_state(ctx, &st).await;
             drop(st);
             tracing::info!(
@@ -2565,6 +2591,17 @@ async fn cleanup_state(ctx: &ModuleContext, state: &Arc<Mutex<EqState>>) {
         st.persisted.detailed_earthquake_posts.remove(&key);
     }
 
+    let expired_p2p_info_keys: Vec<String> = st
+        .persisted
+        .p2p_info_posted_keys
+        .iter()
+        .filter(|(_, t)| now - *t > EARTHQUAKE_INFO_TTL_MS)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired_p2p_info_keys {
+        st.persisted.p2p_info_posted_keys.remove(&key);
+    }
+
     let ts_keys: Vec<String> = st.persisted.wolfx_tsunami_events.keys().cloned().collect();
     for key in ts_keys {
         let expired = st
@@ -3071,6 +3108,36 @@ mod tests {
             find_matching_scaleprompt_post(&st, &data),
             Some("note2".to_string())
         );
+    }
+
+    #[test]
+    fn wolfx_fallback_keys_match_p2p_posted_keys() {
+        let mut entry = WolfxEarthquakeListEntry {
+            title: "震源・震度情報".into(),
+            event_id: "20261221155403".into(),
+            time: "2026/12/21 15:54".into(),
+            time_full: "2026/12/21 15:54:00".into(),
+            location: "千葉県東方沖".into(),
+            magnitude: "4.3".into(),
+            shindo: "3".into(),
+            depth: "20km".into(),
+            latitude: "35.8".into(),
+            longitude: "140.9".into(),
+            info: String::new(),
+            pref: String::new(),
+            addr: String::new(),
+            scale: 0,
+            is_area: None,
+        };
+        let detail_key = p2p_detail_posted_key("2026/12/21 15:54:00", "千葉県東方沖");
+        assert_eq!(wolfx_fallback_p2p_key(&entry), Some(detail_key));
+
+        entry.title = "震度速報".into();
+        let scale_key = p2p_scaleprompt_posted_key("2026/12/21 15:54:00");
+        assert_eq!(wolfx_fallback_p2p_key(&entry), Some(scale_key));
+
+        entry.title = "震源に関する情報".into();
+        assert_eq!(wolfx_fallback_p2p_key(&entry), None);
     }
 
     #[test]

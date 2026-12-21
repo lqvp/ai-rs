@@ -609,4 +609,23 @@ mod tests {
         assert!(png.len() > 10000);
         std::fs::write("/tmp/quake_scaleprompt.png", &png).unwrap();
     }
+
+    #[test]
+    fn render_chiba_scaleprompt_real_payload() {
+        let data = load_fixture("scaleprompt_chiba_20261221.json");
+        let png = render_scaleprompt_map(&data).expect("renders real scaleprompt");
+        assert!(png.len() > 10000);
+        std::fs::write("/tmp/quake_scaleprompt_chiba_20261221.png", &png).unwrap();
+    }
+
+    #[test]
+    fn render_chiba_detailscale_real_payload() {
+        let data = load_fixture("detailscale_chiba_20261221.json");
+        let points = resolve_points(&data);
+        assert_eq!(points.len(), 78);
+        assert!(points.iter().any(|p| p.lat.is_some()));
+        let png = render_quake_map(&data).expect("renders real detailscale");
+        assert!(png.len() > 10000);
+        std::fs::write("/tmp/quake_detailscale_chiba_20261221.png", &png).unwrap();
+    }
 }

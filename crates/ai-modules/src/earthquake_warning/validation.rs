@@ -58,7 +58,11 @@ pub fn validate_tsunami_data(data: &serde_json::Value) -> bool {
     let Some(obj) = data.as_object() else {
         return false;
     };
-    if !obj.get("id").is_some_and(serde_json::Value::is_string) {
+    if !obj
+        .get("id")
+        .or_else(|| obj.get("_id"))
+        .is_some_and(serde_json::Value::is_string)
+    {
         return false;
     }
     if obj.get("code").and_then(serde_json::Value::as_i64) != Some(552) {
@@ -94,7 +98,10 @@ pub fn validate_p2p_quake_earthquake_data(data: &serde_json::Value) -> bool {
     let Some(obj) = data.as_object() else {
         return false;
     };
-    if !obj.get("id").is_some_and(serde_json::Value::is_string)
+    if !obj
+        .get("id")
+        .or_else(|| obj.get("_id"))
+        .is_some_and(serde_json::Value::is_string)
         || obj.get("code").and_then(serde_json::Value::as_i64) != Some(551)
     {
         return false;
@@ -405,6 +412,33 @@ mod tests {
         let mut bad = good.clone();
         bad.as_object_mut().unwrap().remove("Hypocenter");
         assert!(!validate_earthquake_data(&bad));
+    }
+
+    #[test]
+    fn validate_p2p_websocket_underscore_id() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/quakes/detailscale_chiba_20261221.json"
+        ))
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        let id = obj.remove("id").unwrap();
+        obj.insert("_id".to_string(), id);
+
+        assert!(validate_p2p_quake_earthquake_data(&value));
+        let data: P2PQuakeEarthquakeData = serde_json::from_value(value).unwrap();
+        assert_eq!(data.id, "6b28cddf719739069125474d");
+    }
+
+    #[test]
+    fn validate_p2p_scaleprompt_real_payload() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/quakes/scaleprompt_chiba_20261221.json"
+        ))
+        .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        let id = obj.remove("id").unwrap();
+        obj.insert("_id".to_string(), id);
+        assert!(validate_p2p_quake_earthquake_data(&value));
     }
 
     #[test]

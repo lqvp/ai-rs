@@ -1,0 +1,41 @@
+{
+  "code": 551,
+  "comments": {
+    "freeFormComment": ""
+  },
+  "earthquake": {
+    "domesticTsunami": "Checking",
+    "foreignTsunami": "Unknown",
+    "hypocenter": {
+      "depth": -1,
+      "latitude": -200,
+      "longitude": -200,
+      "magnitude": -1,
+      "name": ""
+    },
+    "maxScale": 30,
+    "time": "2026/12/21 15:54:00"
+  },
+  "id": "6b28cd75719739069125474b",
+  "issue": {
+    "correct": "None",
+    "source": "気象庁",
+    "time": "2026/12/21 15:55:47",
+    "type": "ScalePrompt"
+  },
+  "points": [
+    {
+      "addr": "千葉県北東部",
+      "isArea": true,
+      "pref": "千葉県",
+      "scale": 30
+    }
+  ],
+  "time": "2026/12/21 15:55:49.129",
+  "timestamp": {
+    "convert": "2026/12/21 15:55:49.112",
+    "register": "2026/12/21 15:55:49.129"
+  },
+  "user_agent": "jmaxml-seis-parser-go, relay, register-api",
+  "ver": "20231023"
+}
