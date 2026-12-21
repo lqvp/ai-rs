@@ -73,7 +73,7 @@ pub struct UrlPreviewResult {
 
 /// Misskey サーバーの /url プレビュー (utils/url2json.ts parity)
 async fn fetch_url_preview(server_host: &str, url: &str) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;

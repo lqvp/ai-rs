@@ -1,6 +1,6 @@
 //! モジュール共通ユーティリティ。
 
-use rand::RngCore;
+use rand::rand_core::{Infallible, TryRng};
 
 /// 完全に決定論的なシード付き RNG (xorshift128+)。
 ///
@@ -35,12 +35,8 @@ impl SeededRng {
     }
 }
 
-impl RngCore for SeededRng {
-    fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
-    }
-
-    fn next_u64(&mut self) -> u64 {
+impl SeededRng {
+    fn next_u64_inner(&mut self) -> u64 {
         let mut x = self.state[0];
         let y = self.state[1];
         self.state[0] = y;
@@ -48,14 +44,27 @@ impl RngCore for SeededRng {
         self.state[1] = x ^ y ^ (x >> 17) ^ (y >> 26);
         self.state[1].wrapping_add(y)
     }
+}
 
-    fn fill_bytes(&mut self, mut dest: &mut [u8]) {
-        while !dest.is_empty() {
-            let bytes = self.next_u64().to_le_bytes();
-            let n = dest.len().min(8);
-            dest[..n].copy_from_slice(&bytes[..n]);
-            dest = &mut dest[n..];
+impl TryRng for SeededRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok((self.next_u64_inner() >> 32) as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.next_u64_inner())
+    }
+
+    fn try_fill_bytes(&mut self, mut dst: &mut [u8]) -> Result<(), Self::Error> {
+        while !dst.is_empty() {
+            let bytes = self.next_u64_inner().to_le_bytes();
+            let n = dst.len().min(8);
+            dst[..n].copy_from_slice(&bytes[..n]);
+            dst = &mut dst[n..];
         }
+        Ok(())
     }
 }
 
@@ -364,14 +373,14 @@ pub fn or_match(text: &str, words: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::Rng;
+    use rand::RngExt;
 
     #[test]
     fn seeded_rng_is_deterministic() {
         let mut a = SeededRng::from_seed("2026/12/19@user1");
         let mut b = SeededRng::from_seed("2026/12/19@user1");
         for _ in 0..100 {
-            assert_eq!(a.next_u64(), b.next_u64());
+            assert_eq!(a.try_next_u64().unwrap(), b.try_next_u64().unwrap());
         }
     }
 
@@ -379,7 +388,7 @@ mod tests {
     fn seeded_rng_differs_by_seed() {
         let mut a = SeededRng::from_seed("2026/12/19@user1");
         let mut b = SeededRng::from_seed("2026/12/19@user2");
-        assert_ne!(a.next_u64(), b.next_u64());
+        assert_ne!(a.try_next_u64().unwrap(), b.try_next_u64().unwrap());
     }
 
     #[test]

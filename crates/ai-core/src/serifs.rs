@@ -76,7 +76,7 @@ impl Serifs {
 
     /// 配列せりふからランダムに 1 件選ぶ (TS 版の配列ランダム選択相当)。
     pub fn get_random(&self, key: &str) -> Option<String> {
-        use rand::Rng;
+        use rand::RngExt;
         let list = self.arrays.get(key)?;
         if list.is_empty() {
             return None;

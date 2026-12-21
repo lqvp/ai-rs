@@ -153,7 +153,7 @@ pub fn format_intensity_badge(intensity: &str) -> String {
 }
 
 pub fn random_choice(items: &[&str]) -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     items[rng.random_range(0..items.len())].to_string()
 }

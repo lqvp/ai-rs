@@ -187,7 +187,7 @@ pub(super) async fn handle_reaction_notification(
         .and_then(|s| s.probability)
         .unwrap_or(0.25);
     {
-        use rand::Rng;
+        use rand::RngExt;
         if rand::rng().random::<f64>() >= probability {
             return;
         }
@@ -216,7 +216,7 @@ pub(super) async fn handle_reaction_notification(
     let delay_ms = if delay_seconds <= 0 {
         0u64
     } else {
-        use rand::Rng;
+        use rand::RngExt;
         let jitter = rand::rng().random::<f64>() * 4.0 - 2.0;
         ((delay_seconds as f64 + jitter).max(0.0) * 1000.0) as u64
     };

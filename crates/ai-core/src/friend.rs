@@ -212,7 +212,7 @@ impl Friend {
 
     /// 転送コード発行 (TS 版 generateTransferCode)。暗号学的乱数。
     pub async fn generate_transfer_code(&mut self) -> Result<String, StoreError> {
-        use rand::Rng;
+        use rand::RngExt;
         let mut rng = rand::rng();
         let bytes: Vec<u8> = (0..16).map(|_| rng.random::<u8>()).collect();
         let code: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

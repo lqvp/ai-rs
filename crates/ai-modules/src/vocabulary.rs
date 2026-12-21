@@ -460,10 +460,10 @@ pub const AND: &[&str] = &[
     "が上に乗った",
 ];
 
-use rand::Rng;
+use rand::RngExt;
 
 /// TS 版 genItem の移植。`rng` は呼び出し側で用意する (seeded かどうかは用途次第)。
-pub fn gen_item<R: Rng + ?Sized>(rng: &mut R) -> String {
+pub fn gen_item<R: RngExt + ?Sized>(rng: &mut R) -> String {
     let mut item = String::new();
     if rng.random_range(0..5) != 0 {
         item += ITEM_PREFIXES[rng.random_range(0..ITEM_PREFIXES.len())];

@@ -350,7 +350,7 @@ async fn get_json<T: for<'de> Deserialize<'de>>(
     url: &str,
     params: &[(&str, String)],
 ) -> anyhow::Result<T> {
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
         .build()?;
     let res = client.get(url).query(params).send().await?;
@@ -511,7 +511,7 @@ pub fn format_weather_to_mfm(place: &str, forecast: &WeatherForecast, greeting: 
     if !greeting.is_empty() {
         body += &format!("{greeting}\n");
     }
-    use rand::Rng;
+    use rand::RngExt;
     let idx = rand::rng().random_range(0..CLOSING_MESSAGES.len());
     body += CLOSING_MESSAGES[idx];
     body += &format!("\n{OPEN_METEO_ATTRIBUTION}");

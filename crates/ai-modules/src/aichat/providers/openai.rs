@@ -202,7 +202,7 @@ async fn post_chat_completion(
             .map_err(|e| e.to_string())?,
     };
 
-    let client = reqwest::Client::builder()
+    let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()
         .map_err(|e| e.to_string())?;
