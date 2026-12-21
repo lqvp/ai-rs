@@ -1413,6 +1413,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lindera-ipadic-neologd"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d905e114b723ac03490220491eb8a0d2d5fda09646c411601f2fd9ea13c7cd"
+dependencies = [
+ "lindera-dictionary",
+]
+
+[[package]]
 name = "lindera-segmenter"
 version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1421,6 +1430,7 @@ dependencies = [
  "anyhow",
  "lindera-dictionary",
  "lindera-ipadic",
+ "lindera-ipadic-neologd",
  "log",
  "percent-encoding",
  "serde",

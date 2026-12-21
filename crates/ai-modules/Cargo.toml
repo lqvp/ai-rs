@@ -26,7 +26,7 @@ unicode-segmentation = "1"
 rand.workspace = true
 reqwest.workspace = true
 sysinfo = "0.33"
-lindera = { version = "7", features = ["embed-ipadic"] }
+lindera = { version = "7", features = ["embed-ipadic", "embed-ipadic-neologd"] }
 xmltree = "0.10"
 tokio-tungstenite.workspace = true
 futures-util = "0.3"

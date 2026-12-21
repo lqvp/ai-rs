@@ -95,13 +95,22 @@ impl KeywordModule {
             .mecab_section()
             .and_then(|m| m.dictionary_path.clone());
 
+        // デフォルトは embedded の ipadic-neologd — 固有名詞をまとめて認識でき
+        // キーワード抽出精度が上がる (バイナリへの同梱サイズは増えるが
+        // distroless 運用で外部辞書を配備できないため)。失敗時は ipadic に縮退
         let embedded_fallback = || {
-            lindera::dictionary::load_dictionary("embedded://ipadic")
-                .map_err(|e| {
-                    tracing::error!(error = %e, "keyword: embedded dictionary load failed");
-                    e
-                })
-                .ok()
+            for uri in ["embedded://ipadic-neologd", "embedded://ipadic"] {
+                match lindera::dictionary::load_dictionary(uri) {
+                    Ok(d) => {
+                        tracing::info!(uri, "keyword: embedded dictionary loaded");
+                        return Some(d);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, uri, "keyword: embedded dictionary load failed");
+                    }
+                }
+            }
+            None
         };
 
         // load_dictionary は file:// URI または裸のパスを受け付ける
