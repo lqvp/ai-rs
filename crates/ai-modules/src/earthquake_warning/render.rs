@@ -615,7 +615,8 @@ mod tests {
         let data = load_fixture("scaleprompt_chiba_20261221.json");
         let png = render_scaleprompt_map(&data).expect("renders real scaleprompt");
         assert!(png.len() > 10000);
-        std::fs::write("/tmp/quake_scaleprompt_chiba_20261221.png", &png).unwrap();
+        assert_eq!(png[0], 0x89);
+        assert_eq!(&png[1..4], b"PNG");
     }
 
     #[test]
@@ -623,9 +624,12 @@ mod tests {
         let data = load_fixture("detailscale_chiba_20261221.json");
         let points = resolve_points(&data);
         assert_eq!(points.len(), 78);
-        assert!(points.iter().any(|p| p.lat.is_some()));
+        let located = points.iter().filter(|p| p.lat.is_some()).count();
+        let ratio = located as f64 / points.len() as f64;
+        assert!(ratio > 0.95, "located ratio={ratio}");
         let png = render_quake_map(&data).expect("renders real detailscale");
         assert!(png.len() > 10000);
-        std::fs::write("/tmp/quake_detailscale_chiba_20261221.png", &png).unwrap();
+        assert_eq!(png[0], 0x89);
+        assert_eq!(&png[1..4], b"PNG");
     }
 }

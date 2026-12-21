@@ -5,6 +5,27 @@ use super::types::{
     P2PQuakeEarthquakeData, WolfxEarthquakeData, WolfxEarthquakeListEntry, WolfxTsunamiData,
 };
 
+/// P2P の `id` / `_id` を serde で一意に deserialize できる形へ正規化する。
+/// `id` が文字列なら `id` を優先して `_id` を除去し、`id` が無く `_id` が
+/// 文字列なら `id` へ移す。どちらも文字列でなければ false。
+pub fn normalize_p2p_id_fields(value: &mut serde_json::Value) -> bool {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    match (obj.get("id").cloned(), obj.get("_id").cloned()) {
+        (Some(id), _) if id.is_string() => {
+            obj.remove("_id");
+            true
+        }
+        (None, Some(id)) if id.is_string() => {
+            obj.remove("_id");
+            obj.insert("id".to_string(), id);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 必須フィールドと型の検証 (TS parity — validateEarthquakeData)
 pub fn validate_earthquake_data(data: &serde_json::Value) -> bool {
     let Some(record) = data.as_object() else {
@@ -385,6 +406,7 @@ pub fn earthquake_info_signature(entry: &WolfxEarthquakeListEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::earthquake_warning::types::P2PQuakeTsunamiData;
 
     #[test]
     fn minute_location_key() {
@@ -439,6 +461,65 @@ mod tests {
         let id = obj.remove("id").unwrap();
         obj.insert("_id".to_string(), id);
         assert!(validate_p2p_quake_earthquake_data(&value));
+        let data: P2PQuakeEarthquakeData = serde_json::from_value(value).unwrap();
+        assert_eq!(data.id, "6b28cd75719739069125474b");
+    }
+
+    #[test]
+    fn normalize_p2p_id_fields_handles_both_and_underscore_only() {
+        let mut both: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/quakes/detailscale_chiba_20261221.json"
+        ))
+        .unwrap();
+        let original_id = both
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_string();
+        both.as_object_mut()
+            .unwrap()
+            .insert("_id".to_string(), serde_json::json!("ws-id"));
+        assert!(normalize_p2p_id_fields(&mut both));
+        assert_eq!(
+            both.get("id").and_then(serde_json::Value::as_str),
+            Some(original_id.as_str())
+        );
+        assert!(both.get("_id").is_none());
+        assert!(validate_p2p_quake_earthquake_data(&both));
+        let data: P2PQuakeEarthquakeData = serde_json::from_value(both).unwrap();
+        assert_eq!(data.id, original_id);
+
+        let mut underscore = serde_json::json!({
+            "_id": "ws-id",
+            "code": 551
+        });
+        assert!(normalize_p2p_id_fields(&mut underscore));
+        assert_eq!(
+            underscore.get("id").and_then(serde_json::Value::as_str),
+            Some("ws-id")
+        );
+        assert!(underscore.get("_id").is_none());
+
+        let mut neither = serde_json::json!({"code": 551});
+        assert!(!normalize_p2p_id_fields(&mut neither));
+        let mut invalid_id = serde_json::json!({"id": null, "_id": "ws-id"});
+        assert!(!normalize_p2p_id_fields(&mut invalid_id));
+    }
+
+    #[test]
+    fn validate_and_deserialize_p2p_tsunami_underscore_id() {
+        let mut value = serde_json::json!({
+            "_id": "tsunami-ws-id",
+            "code": 552,
+            "time": "2026/12/21 15:54:00",
+            "cancelled": false,
+            "issue": {"time": "2026/12/21 15:55:00", "type": "Other"}
+        });
+        assert!(validate_tsunami_data(&value));
+        assert!(normalize_p2p_id_fields(&mut value));
+        assert!(validate_tsunami_data(&value));
+        let data: P2PQuakeTsunamiData = serde_json::from_value(value).unwrap();
+        assert_eq!(data.id, "tsunami-ws-id");
     }
 
     #[test]
