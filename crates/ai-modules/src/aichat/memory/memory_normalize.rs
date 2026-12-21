@@ -87,7 +87,31 @@ pub fn contains_secret_like_content(text: &str) -> bool {
     let re = regex::Regex::new(
         r"(?i)(?:api[_-]?key|access[_-]?token|secret|password|bearer\s+[a-z0-9._~-]{12,}|[a-z0-9_-]{32,})"
     ).unwrap();
-    re.is_match(text)
+    if re.is_match(text) {
+        return true;
+    }
+    // 既知トークン接頭辞 — 大文字混じり・ドット/ハイフンを含む実トークンは
+    // 上の小文字32+では検出できない (ghp_/AKIA/JWT 等)。誤検知方向は
+    // 記憶が捨てられるだけで安全側なので広めに取る
+    let token_re = regex::Regex::new(
+        r"(?ix)
+        ghp_[a-z0-9]{20,} |
+        gho_[a-z0-9]{20,} |
+        ghu_[a-z0-9]{20,} |
+        ghs_[a-z0-9]{20,} |
+        ghr_[a-z0-9]{20,} |
+        github_pat_[a-z0-9_]{20,} |
+        sk-[a-z0-9_-]{20,} |
+        akia[a-z0-9]{16} |
+        asia[a-z0-9]{16} |
+        xox[baprs]-[a-z0-9-]{10,} |
+        ya29\.[a-z0-9_-]{10,} |
+        aiza[a-z0-9_-]{20,} |
+        eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{4,}
+        ",
+    )
+    .unwrap();
+    token_re.is_match(text)
 }
 
 /// 価値の低い内容の検出 (TS LOW_VALUE_RE parity)

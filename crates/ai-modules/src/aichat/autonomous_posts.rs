@@ -52,7 +52,7 @@ async fn gen_simple_text(
         extra_system_sections: Vec::new(),
         misskey_api: None,
     };
-    let sink = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let result =
         gen_text_by_openai_detailed(ctx, ai_chat, &[], &provider_ctx, None, None, None, &sink)
             .await;

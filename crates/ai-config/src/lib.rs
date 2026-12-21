@@ -600,6 +600,14 @@ pub struct AichatWander {
     pub append_hashtag: Option<bool>,
     pub timeline: Option<WanderTimeline>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub post_cooldown_minutes: Option<i64>,
+    #[serde(default)]
+    pub post_probability: Option<f64>,
+    #[serde(default)]
+    pub allow_poll: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_polls_per_day: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_affinity: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub notes_limit: Option<i64>,

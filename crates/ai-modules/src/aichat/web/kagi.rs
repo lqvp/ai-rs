@@ -324,12 +324,10 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
     if urls.is_empty() {
         return "Error: kagi extract requires at least one URL.".to_string();
     }
-    for url in urls {
-        if !is_allowed_public_url(url) {
-            return format!(
-                "Error: kagi extract only accepts public http/https URLs (rejected: {url})."
-            );
-        }
+    // 1件の不正 URL でバッチ全体を失敗させず、安全な URL だけ抽出する
+    let urls: Vec<&String> = urls.iter().filter(|u| is_allowed_public_url(u)).collect();
+    if urls.is_empty() {
+        return "Error: kagi extract only accepts public http/https URLs.".to_string();
     }
     let max_characters =
         clamp_max_characters(options.max_characters, KAGI_DEFAULT_READ_MAX_CHARACTERS);
@@ -393,7 +391,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
             let page_url = item
                 .get("url")
                 .and_then(|u| u.as_str())
-                .or(urls.get(index).map(std::string::String::as_str))
+                .or(urls.get(index).map(|u| u.as_str()))
                 .unwrap_or("(no url)");
             if let Some(error) = item.get("error").and_then(|e| e.as_str()) {
                 return format!("URL: {page_url}\nError: kagi extract failed for URL: {error}");

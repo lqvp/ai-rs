@@ -240,6 +240,12 @@ where
                 Ok(q) => q,
                 Err(e) => return e,
             };
+            // capability 版 (MAX_EMOJI_CHARS=100) と同じ上限だけは適用する。
+            // 無制限だと巨大文字列で API エラーを誘発でき、エラー本文が
+            // LLM コンテキストへ流れる
+            if emoji.chars().count() > 100 {
+                return "Error: emoji is too long (max 100 characters).".to_string();
+            }
             // TS parity — 絵文字は正規化せずそのまま渡す
             call!(
                 "notes/reactions/create",

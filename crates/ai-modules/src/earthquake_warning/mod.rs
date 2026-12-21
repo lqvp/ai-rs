@@ -808,18 +808,32 @@ async fn process_earthquake_data(
             return;
         }
 
-        // 楽観ロック: プレースホルダを先に置く (TS parity)
-        {
+        // 楽観ロック: プレースホルダを先に置く (TS parity)。
+        // 競合して既に別タスクが claim 済みなら二重処理しない —
+        // 確認と挿入の間にロックを手放すと初報の同時到着で二重投稿しうる
+        let claimed = {
             let mut st = state.lock().await;
-            st.persisted.active_events.insert(
-                event_id.clone(),
-                EarthquakeEvent {
-                    event_id: event_id.clone(),
-                    ..Default::default()
-                },
+            if st.persisted.active_events.contains_key(&event_id) {
+                false
+            } else {
+                st.persisted.active_events.insert(
+                    event_id.clone(),
+                    EarthquakeEvent {
+                        event_id: event_id.clone(),
+                        ..Default::default()
+                    },
+                );
+                true
+            }
+        };
+        if claimed {
+            process_new_earthquake(ctx, state, data).await;
+        } else {
+            tracing::info!(
+                event_id,
+                "earthquake: concurrent first report already claimed"
             );
         }
-        process_new_earthquake(ctx, state, data).await;
         return;
     };
 
@@ -1541,10 +1555,14 @@ async fn handle_p2p_scaleprompt(
         return;
     }
     {
-        let st = state.lock().await;
+        // check-and-claim を同一ロック内で (二重投稿防止 — DetailScale と同じ)
+        let mut st = state.lock().await;
         if st.persisted.processed_earthquake_ids.contains_key(&data.id) {
             return;
         }
+        st.persisted
+            .processed_earthquake_ids
+            .insert(data.id.clone(), now_ms());
     }
     let Some(eq) = &data.earthquake else { return };
 
@@ -1712,6 +1730,9 @@ async fn handle_p2p_scaleprompt(
             st.persisted
                 .quake_rendered_files
                 .retain(|k, _| !k.starts_with(&key));
+            // claim をロールバック — 失敗したまま処理済みが残ると再送されても
+            // 破棄され、読者に届かない (重複防止とのトレードオフは失敗時は再試行優先)
+            st.persisted.processed_earthquake_ids.remove(&data.id);
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: scaleprompt post failed");
         }
@@ -1899,10 +1920,14 @@ async fn handle_p2p_quake_earthquake_data(
     }
 
     {
-        let st = state.lock().await;
+        // check-and-claim を同一ロック内で行う — 別々だと同時到着で二重投稿する
+        let mut st = state.lock().await;
         if st.persisted.processed_earthquake_ids.contains_key(&data.id) {
             return;
         }
+        st.persisted
+            .processed_earthquake_ids
+            .insert(data.id.clone(), now_ms());
     }
 
     let detail_key = earthquake_minute_location_key(&eq.time, &hypocenter.name);
@@ -2001,6 +2026,8 @@ async fn handle_p2p_quake_earthquake_data(
             st.persisted
                 .quake_rendered_files
                 .retain(|k, _| !k.starts_with(&cache_prefix));
+            // scaleprompt と同じく claim をロールバックし再送でのリトライを許可
+            st.persisted.processed_earthquake_ids.remove(&data.id);
             persist_state(ctx, &st).await;
             tracing::warn!(error = %e, "earthquake: p2p detail post failed");
         }
@@ -2180,6 +2207,20 @@ async fn process_jma_xml_entry(
         st.persisted
             .processed_jma_xml_ids
             .insert(entry.id.clone(), now_ms());
+    }
+
+    // feed の href を無検証で GET すると任意 URL フェッチに使えるため
+    // JMA の配信ドメイン + https に限定する (EQ-CORE-12)
+    let url_ok = url::Url::parse(&entry.url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| {
+                let h = h.to_lowercase();
+                h == "data.jma.go.jp" || h == "www.data.jma.go.jp"
+            })
+    });
+    if !url_ok {
+        tracing::warn!(url = %entry.url, "earthquake: JMA XML entry URL is not a trusted JMA host, skipping");
+        return;
     }
 
     let report = match fetch_text(ctx, &entry.url).await {

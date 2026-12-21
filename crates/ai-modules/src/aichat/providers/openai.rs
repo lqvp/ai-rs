@@ -294,7 +294,7 @@ pub async fn gen_text_by_openai_detailed(
     memory_executor: Option<&ToolExecutor>,
     misskey_executor: Option<&ToolExecutor>,
     capability_executor: Option<&ToolExecutor>,
-    private_memory_sink: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    private_memory_sink: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) -> ProviderDetailedResponse {
     let settings = resolve_openai_settings(ctx);
     let _ = &settings;
@@ -410,12 +410,13 @@ pub async fn gen_text_by_openai_detailed(
     let private_memory_contents = std::sync::Arc::clone(private_memory_sink);
 
     let build_success_response = |text: String| -> ProviderDetailedResponse {
-        // TS parity — 非チャット公開返信での private memory 漏えい検査
-        // async コンテキスト内での blocking_lock は panic するため try_lock。
-        // 取得できない場合は空として扱う (executor 側の書き込みは await 完了後なので競合しない)
+        // TS parity — 非チャット公開返信での private memory 漏えい検査。
+        // try_lock 失敗で空扱いにすると検査がバイパスされるため std Mutex で確実に読む
+        // (クリティカルセクションは clone のみ)。poison 時は中身を回復して検査を継続する
         let contents = private_memory_contents
-            .try_lock()
-            .map_or_default(|g| g.clone());
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let stripped = strip_thinking_tags(&text);
         let leaks = !provider.is_chat && contains_private_memory_leak(&stripped, &contents);
         success_response(if leaks {
