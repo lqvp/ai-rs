@@ -177,7 +177,7 @@ async fn main() -> Result<()> {
                                 // TS 版 handleIncomingNote の二重処理防止:
                                 // - mention イベント: 先頭メンションが必須 (requireMention)。
                                 //   ダイレクトノートは本文にメンション記法がなくても宛先なら受け付ける
-                                // - reply イベント: 先頭メンションがあるなら mention 側で処理されるので無視
+                                // - reply イベント: 先頭メンションまたはダイレクト宛てなら mention 側で処理されるので無視
                                 let Some(msg) = note_to_message(&event.body, self_id.as_deref()) else {
                                     continue;
                                 };
@@ -195,7 +195,7 @@ async fn main() -> Result<()> {
                                 let accept = if kind == "mention" {
                                     leading || direct_to_bot
                                 } else {
-                                    !leading
+                                    !leading && !direct_to_bot
                                 };
                                 if !accept {
                                     continue;
