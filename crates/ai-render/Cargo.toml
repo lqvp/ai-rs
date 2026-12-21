@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tiny-skia = "0.11"
+tiny-skia = "0.12"
 cosmic-text = "0.12"
 fontdb = "0.16"
 png = "0.17"
