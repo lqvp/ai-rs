@@ -24,11 +24,11 @@ impl PresenceReactionConfig {
             thinking_emoji: config
                 .aichat_presence_reaction()
                 .and_then(|s| s.thinking_emoji.as_deref())
-                .map(|s| s.to_string()),
+                .map(std::string::ToString::to_string),
             searching_emoji: config
                 .aichat_presence_reaction()
                 .and_then(|s| s.searching_emoji.as_deref())
-                .map(|s| s.to_string()),
+                .map(std::string::ToString::to_string),
         }
     }
 }
@@ -111,7 +111,7 @@ impl PresenceSignaler {
         // 既に同じ絵文字が付いていれば何もしない (TS parity)
         {
             let active = self.active_reactions.lock().await;
-            if active.get(note_id).map(|e| e == emoji).unwrap_or(false) {
+            if active.get(note_id).is_some_and(|e| e == emoji) {
                 return;
             }
         }

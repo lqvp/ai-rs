@@ -211,7 +211,7 @@ fn validate_value(value: &Value, schema: &Value, path: &str, issues: &mut Vec<St
         }
     }
     if let Some(n) = value.as_f64() {
-        if let Some(min) = schema.get("minimum").and_then(|v| v.as_f64()) {
+        if let Some(min) = schema.get("minimum").and_then(serde_json::Value::as_f64) {
             if n < min {
                 issues.push(format!(
                     "{path} は {} 以上である必要があります",
@@ -219,7 +219,7 @@ fn validate_value(value: &Value, schema: &Value, path: &str, issues: &mut Vec<St
                 ));
             }
         }
-        if let Some(max) = schema.get("maximum").and_then(|v| v.as_f64()) {
+        if let Some(max) = schema.get("maximum").and_then(serde_json::Value::as_f64) {
             if n > max {
                 issues.push(format!(
                     "{path} は {} 以下である必要があります",
@@ -229,24 +229,24 @@ fn validate_value(value: &Value, schema: &Value, path: &str, issues: &mut Vec<St
         }
     }
     if let Some(s) = value.as_str() {
-        if let Some(min) = schema.get("minLength").and_then(|v| v.as_u64()) {
+        if let Some(min) = schema.get("minLength").and_then(serde_json::Value::as_u64) {
             if (s.chars().count() as u64) < min {
                 issues.push(format!("{path} は {min} 文字以上である必要があります"));
             }
         }
-        if let Some(max) = schema.get("maxLength").and_then(|v| v.as_u64()) {
+        if let Some(max) = schema.get("maxLength").and_then(serde_json::Value::as_u64) {
             if (s.chars().count() as u64) > max {
                 issues.push(format!("{path} は {max} 文字以下である必要があります"));
             }
         }
     }
     if let Some(arr) = value.as_array() {
-        if let Some(min) = schema.get("minItems").and_then(|v| v.as_u64()) {
+        if let Some(min) = schema.get("minItems").and_then(serde_json::Value::as_u64) {
             if (arr.len() as u64) < min {
                 issues.push(format!("{path} は {min} 件以上である必要があります"));
             }
         }
-        if let Some(max) = schema.get("maxItems").and_then(|v| v.as_u64()) {
+        if let Some(max) = schema.get("maxItems").and_then(serde_json::Value::as_u64) {
             if (arr.len() as u64) > max {
                 issues.push(format!("{path} は {max} 件以下である必要があります"));
             }
@@ -545,11 +545,7 @@ impl CapabilityRegistry {
             .read()
             .await
             .values()
-            .filter(|c| {
-                allowed_risks
-                    .map(|risks| risks.contains(&c.risk()))
-                    .unwrap_or(true)
-            })
+            .filter(|c| allowed_risks.is_none_or(|risks| risks.contains(&c.risk())))
             .cloned()
             .collect()
     }
@@ -587,7 +583,7 @@ mod tests {
             .any(|i| i.contains("5 文字以下である必要があります")));
         let issues =
             validate_capability_arguments(&schema, &serde_json::json!({"text": "abc", "times": 3}));
-        assert!(issues.is_empty());
+        assert_eq!(issues, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -630,6 +626,6 @@ mod tests {
         assert!(issues.is_empty(), "0.0 should be valid integer: {issues:?}");
         // 真の小数は拒否
         let issues = validate_capability_arguments(&schema, &serde_json::json!({"minutes": 1.5}));
-        assert!(!issues.is_empty());
+        assert_ne!(issues, [] as [std::string::String; 0]);
     }
 }

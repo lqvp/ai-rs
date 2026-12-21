@@ -147,7 +147,7 @@ impl KazutoriModule {
         // 勝者の呼び名を friends から引く (TS 版 lookupFriend)
         let winner_name = if let Some(w) = winner {
             match ai_core::Friend::load(&ctx.runtime.store, &w.user_id).await {
-                Ok(Some(f)) => f.name().map(|s| s.to_string()),
+                Ok(Some(f)) => f.name().map(std::string::ToString::to_string),
                 _ => None,
             }
         } else {
@@ -274,7 +274,7 @@ impl Module for KazutoriModule {
         let digits: String = extracted
             .chars()
             .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
             .collect();
         if digits.is_empty() {
             return Ok(ContextResult::handled_with_reaction("hmm"));

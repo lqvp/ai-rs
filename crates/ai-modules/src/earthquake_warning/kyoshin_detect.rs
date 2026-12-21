@@ -83,7 +83,7 @@ impl EventLevel {
 
 fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     // 簡易球面距離 — 検知用途 (数百km 以内) には十分な精度
-    let lat = (lat1 + lat2) / 2.0;
+    let lat = f64::midpoint(lat1, lat2);
     let dx = (lon1 - lon2).to_radians() * lat.to_radians().cos();
     let dy = (lat1 - lat2).to_radians();
     (dx * dx + dy * dy).sqrt() * 6371.0
@@ -129,8 +129,8 @@ struct PointState {
 impl PointState {
     fn new(p: &KyoshinPoint) -> Self {
         Self {
-            lat: p.lat as f64,
-            lon: p.lon as f64,
+            lat: f64::from(p.lat),
+            lon: f64::from(p.lon),
             region: p.region.clone(),
             suspended: p.suspended,
             history: [None; HISTORY_COUNT],
@@ -155,7 +155,7 @@ impl PointState {
     /// 切り替わり単独ノイズが確定しうるが、永続的な欠測は除外したい
     /// (レビュー指摘の折衷)
     fn has_recent_data(&self) -> bool {
-        self.history.iter().any(|h| h.is_some())
+        self.history.iter().any(std::option::Option::is_some)
     }
 
     /// C# の LatestIntensity setter 相当: リングに格納し、上昇量と平均を更新。
@@ -211,8 +211,8 @@ impl DetectedEvent {
 
     pub fn center(&self) -> (f64, f64) {
         (
-            (self.top_left.0 + self.bottom_right.0) / 2.0,
-            (self.top_left.1 + self.bottom_right.1) / 2.0,
+            f64::midpoint(self.top_left.0, self.bottom_right.0),
+            f64::midpoint(self.top_left.1, self.bottom_right.1),
         )
     }
 
@@ -409,8 +409,7 @@ impl ShakeDetectionEngine {
                     .copied()
                     .min_by_key(|&id| {
                         self.event_index(id)
-                            .map(|e| self.events[e].created_at_ms)
-                            .unwrap_or(i64::MAX)
+                            .map_or(i64::MAX, |e| self.events[e].created_at_ms)
                     })
                     .unwrap();
                 for &id in &ids {
@@ -664,7 +663,7 @@ impl ShakeDetectionEngine {
 
     /// events の並び替え・削除後に全観測点のイベント参照を張り直す
     fn reindex_events(&mut self) {
-        for point in self.points.iter_mut() {
+        for point in &mut self.points {
             point.event = None;
         }
         for (idx, evt) in self.events.iter().enumerate() {
@@ -860,7 +859,7 @@ pub fn render_detection_map(
     let mut sy = header_h + 16.0;
     canvas.fill_rect(side_x, sy, side_w, 64.0, "#B40068");
     canvas.draw_centered_text(
-        &format!("最大 震度{:.1}程度", max_intensity),
+        &format!("最大 震度{max_intensity:.1}程度"),
         side_x,
         sy,
         side_w,
@@ -923,7 +922,7 @@ mod tests {
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                distance_km(p.lat as f64, p.lon as f64, lat, lon) < radius && !p.suspended
+                distance_km(f64::from(p.lat), f64::from(p.lon), lat, lon) < radius && !p.suspended
             })
             .map(|(i, _)| i)
             .collect()

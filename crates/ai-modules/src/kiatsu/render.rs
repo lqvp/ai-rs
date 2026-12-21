@@ -117,12 +117,11 @@ fn build_forecast_columns(
 ) -> Vec<ForecastColumn> {
     let start_point = hours.get(start_index);
     let start_owned;
-    let start = match base {
-        Some(b) => Some(b),
-        None => {
-            start_owned = start_point.and_then(|p| parse_hourly_time(&p.time_local));
-            start_owned.as_ref()
-        }
+    let start = if let Some(b) = base {
+        Some(b)
+    } else {
+        start_owned = start_point.and_then(|p| parse_hourly_time(&p.time_local));
+        start_owned.as_ref()
     };
 
     let mut columns = Vec::new();
@@ -539,9 +538,7 @@ pub fn render_kiatsu_image(forecast: &HourlyForecast, options: &RenderKiatsuOpti
                         style.background,
                     );
                     canvas.stroke_rect(badge_x, badge_y, badge_width, badge_height, 1.0, "#cfdae6");
-                    let text = delta
-                        .map(format_delta_hpa)
-                        .unwrap_or_else(|| "—".to_string());
+                    let text = delta.map_or_else(|| "—".to_string(), format_delta_hpa);
                     canvas.draw_centered_text(
                         &text,
                         badge_x,
@@ -626,8 +623,8 @@ mod tests {
         for i in 0..24 {
             hours.push(HourlyPoint {
                 time_local: format!("2026-01-10T{:02}:00", i % 24),
-                pressure_msl: Some(1010.0 - i as f64 * 0.3),
-                temperature_c: Some(5.0 + i as f64 * 0.2),
+                pressure_msl: Some(1010.0 - f64::from(i) * 0.3),
+                temperature_c: Some(5.0 + f64::from(i) * 0.2),
                 weather_code: Some(if i % 5 == 0 { 95.0 } else { 1.0 }),
             });
         }

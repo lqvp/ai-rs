@@ -161,41 +161,38 @@ where
             }
         };
 
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(parsed) => {
-                inner.state = Some((inner.normalize)(strip_dangerous_keys(parsed)));
-                inner.last_stat = Some(sig);
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            inner.state = Some((inner.normalize)(strip_dangerous_keys(parsed)));
+            inner.last_stat = Some(sig);
+            inner.corrupted_on_disk = false;
+            inner.last_corrupt_sig = None;
+            Ok(())
+        } else {
+            // 破損 — シグネチャが同じなら再ログしない (TS parity)
+            let corrupt_sig = format!("{}:{}", sig.mtime_ms, sig.size);
+            if inner.last_corrupt_sig.as_deref() != Some(&corrupt_sig) {
+                tracing::warn!(path = %path.display(), "json store corrupted");
+                inner.last_corrupt_sig = Some(corrupt_sig);
+            }
+            inner.corrupted_on_disk = true;
+            if reset_on_corrupt {
+                inner.state = Some((inner.normalize)(
+                    serde_json::to_value(create_default()).unwrap_or_default(),
+                ));
                 inner.corrupted_on_disk = false;
-                inner.last_corrupt_sig = None;
-                Ok(())
+            } else if inner.state.is_none() {
+                inner.state = Some((inner.normalize)(
+                    serde_json::to_value(create_default()).unwrap_or_default(),
+                ));
             }
-            Err(_) => {
-                // 破損 — シグネチャが同じなら再ログしない (TS parity)
-                let corrupt_sig = format!("{}:{}", sig.mtime_ms, sig.size);
-                if inner.last_corrupt_sig.as_deref() != Some(&corrupt_sig) {
-                    tracing::warn!(path = %path.display(), "json store corrupted");
-                    inner.last_corrupt_sig = Some(corrupt_sig);
-                }
-                inner.corrupted_on_disk = true;
-                if reset_on_corrupt {
-                    inner.state = Some((inner.normalize)(
-                        serde_json::to_value(create_default()).unwrap_or_default(),
-                    ));
-                    inner.corrupted_on_disk = false;
-                } else if inner.state.is_none() {
-                    inner.state = Some((inner.normalize)(
-                        serde_json::to_value(create_default()).unwrap_or_default(),
-                    ));
-                }
-                inner.last_stat = Some(sig);
-                if strict && inner.corrupted_on_disk {
-                    return Err(format!(
-                        "破損状態の {} への更新を中止しました（手動修正待ち）",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
-                Ok(())
+            inner.last_stat = Some(sig);
+            if strict && inner.corrupted_on_disk {
+                return Err(format!(
+                    "破損状態の {} への更新を中止しました（手動修正待ち）",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
             }
+            Ok(())
         }
     }
 

@@ -50,15 +50,14 @@ pub fn is_canonical_timer_command(text: &str) -> bool {
     // 各パートは順番に、数字+単位が揃った時だけ消費する (省略は常に許可)。
     let mut rest = t;
     for unit in ["時間", "分", "秒"] {
-        let digit_count = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        let digit_count = rest.chars().take_while(char::is_ascii_digit).count();
         if digit_count == 0 {
             continue;
         }
         let byte_len = rest
             .char_indices()
             .nth(digit_count)
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
+            .map_or(rest.len(), |(i, _)| i);
         if let Some(after) = rest[byte_len..].strip_prefix(unit) {
             rest = after;
         }
@@ -118,9 +117,9 @@ pub fn parse_timer_text(text: &str) -> TimerParse {
     // ラベルは「入力に現れた表記」を時間→分→秒順で連結 (TS 互換)
     let label = format!(
         "{}{}{}",
-        hours.map(|h| format!("{h}時間")).unwrap_or_default(),
-        minutes.map(|m| format!("{m}分")).unwrap_or_default(),
-        seconds.map(|s| format!("{s}秒")).unwrap_or_default(),
+        hours.map_or_default(|h| format!("{h}時間")),
+        minutes.map_or_default(|m| format!("{m}分")),
+        seconds.map_or_default(|s| format!("{s}秒")),
     );
     TimerParse::Spec(TimerSpec { ms: spec.ms, label })
 }
@@ -236,7 +235,7 @@ impl Module for TimerModule {
         let Some(data) = data else { return Ok(()) };
         let is_chat = data
             .get("isChat")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         let msg_id = data.get("msgId").and_then(|v| v.as_str()).unwrap_or("");
         let user_id = data.get("userId").and_then(|v| v.as_str()).unwrap_or("");
@@ -244,16 +243,15 @@ impl Module for TimerModule {
         let visibility = data
             .get("visibility")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .map(std::string::ToString::to_string);
         let visible_user_ids: Vec<String> = data
             .get("visibleUserIds")
             .and_then(|v| v.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         let friend_name = ctx
             .runtime

@@ -79,8 +79,7 @@ fn build_transcript(input: &MemoryExtractionInput) -> Transcript {
         }
         let stamp = item
             .at
-            .map(|at| format!("[{} JST] ", format_history_timestamp(at)))
-            .unwrap_or_default();
+            .map_or_default(|at| format!("[{} JST] ", format_history_timestamp(at)));
         let is_owner_user_turn = role == "user"
             && item.context_only != Some(true)
             && (item.speaker_user_id.as_deref() == Some(input.user_id.as_str())
@@ -160,8 +159,7 @@ fn normalize_candidate(raw: &serde_json::Value) -> Option<MemoryCandidate> {
     let evidence = obj
         .get("evidence")
         .and_then(|e| e.as_str())
-        .map(normalize_whitespace)
-        .unwrap_or_default();
+        .map_or_default(normalize_whitespace);
     if evidence.is_empty() {
         return None;
     }
@@ -179,12 +177,11 @@ fn normalize_candidate(raw: &serde_json::Value) -> Option<MemoryCandidate> {
     let tags = normalize_tags(
         &obj.get("tags")
             .and_then(|t| t.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
-                    .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                    .filter_map(|t| t.as_str().map(std::string::ToString::to_string))
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+            }),
     );
     Some(MemoryCandidate {
         scope,
@@ -194,17 +191,17 @@ fn normalize_candidate(raw: &serde_json::Value) -> Option<MemoryCandidate> {
         tags,
         importance: clamp_importance(
             obj.get("importance")
-                .and_then(|i| i.as_f64())
+                .and_then(serde_json::Value::as_f64)
                 .unwrap_or(f64::NAN),
         ),
         confidence: clamp_confidence(
             obj.get("confidence")
-                .and_then(|c| c.as_f64())
+                .and_then(serde_json::Value::as_f64)
                 .unwrap_or(f64::NAN),
             0.5,
         ),
         evidence,
-        expires_at: obj.get("expiresAt").and_then(|e| e.as_i64()),
+        expires_at: obj.get("expiresAt").and_then(serde_json::Value::as_i64),
     })
 }
 
@@ -373,7 +370,7 @@ impl AichatMemoryExtractor {
                     && entry.scope != "bot"
                     && entry.status == "active"
                     && entry.superseded_by.is_none()
-                    && entry.expires_at.map(|e| e > now).unwrap_or(true)
+                    && entry.expires_at.is_none_or(|e| e > now)
                     && ["fact", "preference", "relationship", "project"]
                         .contains(&entry.kind.as_str())
             })
@@ -417,8 +414,7 @@ impl AichatMemoryExtractor {
         let existing_revision = file
             .profile_summaries
             .get(user_id)
-            .map(|s| s.revision)
-            .unwrap_or(0);
+            .map_or(0, |s| s.revision);
         self.store
             .set_profile_summary(super::types::UserProfileSummary {
                 user_id: user_id.to_string(),

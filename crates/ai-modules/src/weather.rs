@@ -19,12 +19,10 @@ const DATE_LABELS: &[&str] = &["今日", "明日", "明後日"];
 pub fn summarize_forecast(location_name: &str, forecast: &WeatherForecast) -> String {
     let max = forecast
         .temp_max
-        .map(|t| format!("{}℃", t.round()))
-        .unwrap_or_else(|| "不明".to_string());
+        .map_or_else(|| "不明".to_string(), |t| format!("{}℃", t.round()));
     let min = forecast
         .temp_min
-        .map(|t| format!("{}℃", t.round()))
-        .unwrap_or_else(|| "不明".to_string());
+        .map_or_else(|| "不明".to_string(), |t| format!("{}℃", t.round()));
     let rain = match &forecast.rain {
         None => "降水確率データなし".to_string(),
         Some(r) => [
@@ -38,8 +36,7 @@ pub fn summarize_forecast(location_name: &str, forecast: &WeatherForecast) -> St
             format!(
                 "{}:{}",
                 label,
-                v.map(|x| format!("{}%", x.round() as i64))
-                    .unwrap_or_else(|| "-".to_string())
+                v.map_or_else(|| "-".to_string(), |x| format!("{}%", x.round() as i64))
             )
         })
         .collect::<Vec<_>>()
@@ -305,7 +302,7 @@ pub fn to_rain_chance(hourly: Option<&HourlyPrecipitation>, date: &str) -> Optio
         }
     }
 
-    if buckets.iter().all(|b| b.is_empty()) {
+    if buckets.iter().all(std::vec::Vec::is_empty) {
         return None;
     }
     let max = |v: &Vec<f64>| {
@@ -336,8 +333,7 @@ fn to_forecasts(data: &ForecastResponse) -> Vec<WeatherForecast> {
             date: date.clone(),
             date_label: DATE_LABELS
                 .get(index)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{index}日後")),
+                .map_or_else(|| format!("{index}日後"), std::string::ToString::to_string),
             weather: wmo_info(*daily.weathercode.get(index).unwrap_or(&-1)),
             temp_max: daily.temperature_2m_max.get(index).copied().flatten(),
             temp_min: daily.temperature_2m_min.get(index).copied().flatten(),
@@ -457,8 +453,7 @@ fn mfm_color(s: &str, hex: &str) -> String {
 }
 
 fn fmt_temp(v: Option<f64>) -> String {
-    v.map(|t| format!("{}℃", t.round() as i64))
-        .unwrap_or_else(|| "?".to_string())
+    v.map_or_else(|| "?".to_string(), |t| format!("{}℃", t.round() as i64))
 }
 
 fn format_temp_block(forecast: &WeatherForecast) -> String {
@@ -478,7 +473,7 @@ fn format_rain_block(rain: &RainChance) -> String {
     .map(|(label, value)| {
         let (text, color) = match value {
             None => ("-".to_string(), "777777"),
-            Some(v) => (format!("{}%", v), rain_color(*v)),
+            Some(v) => (format!("{v}%"), rain_color(*v)),
         };
         format!("{label}:{}", mfm_color(&text, color))
     })
@@ -584,12 +579,11 @@ impl WeatherModule {
 
     async fn post_auto_note(ctx: &ModuleContext) {
         let place = default_place(ctx);
-        let location = match search_location(&place).await {
-            Ok(Some(l)) => l,
-            _ => {
-                tracing::info!("weather: auto-note location not found");
-                return;
-            }
+        let location = if let Ok(Some(l)) = search_location(&place).await {
+            l
+        } else {
+            tracing::info!("weather: auto-note location not found");
+            return;
         };
         let forecasts = fetch_daily_forecasts(location.latitude, location.longitude).await;
         let Some(today) = forecasts.into_iter().next() else {

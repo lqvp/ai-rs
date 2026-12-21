@@ -149,7 +149,7 @@ pub fn open(path: &Path) -> Result<StoreHandle, StoreError> {
     apply_pragmas(&conn)?;
     schema::create_tables(&conn)?;
     schema::migrate(&conn)?;
-    spawn(conn)
+    Ok(spawn(conn))
 }
 
 /// インメモリ (テスト用)。
@@ -158,7 +158,7 @@ pub fn open_in_memory() -> Result<StoreHandle, StoreError> {
     apply_pragmas(&conn)?;
     schema::create_tables(&conn)?;
     schema::migrate(&conn)?;
-    spawn(conn)
+    Ok(spawn(conn))
 }
 
 fn apply_pragmas(conn: &Connection) -> Result<(), StoreError> {
@@ -169,7 +169,7 @@ fn apply_pragmas(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn spawn(conn: Connection) -> Result<StoreHandle, StoreError> {
+fn spawn(conn: Connection) -> StoreHandle {
     let (tx, mut rx) =
         mpsc::unbounded_channel::<(Command, Option<oneshot::Sender<Result<(), StoreError>>>)>();
     let tx_clone = tx.clone();
@@ -193,11 +193,11 @@ fn spawn(conn: Connection) -> Result<StoreHandle, StoreError> {
             }
         }
     });
-    Ok(StoreHandle {
+    StoreHandle {
         store: Store { tx },
         join,
         shutdown_tx: tx_clone,
-    })
+    }
 }
 
 impl StoreHandle {
@@ -489,7 +489,7 @@ impl Store {
                 rusqlite::params![
                     doc.module,
                     doc.key,
-                    doc.is_chat as i64,
+                    i64::from(doc.is_chat),
                     doc.target_id,
                     doc.data.map(|d| d.to_string()),
                     doc.created_at,
@@ -519,7 +519,7 @@ impl Store {
                 "SELECT module, key, is_chat, target_id, data_json, created_at, expires_at
                  FROM contexts WHERE target_id = ?1 AND is_chat = ?2",
             )?;
-            let rows = stmt.query_map(rusqlite::params![target_id, is_chat as i64], |row| {
+            let rows = stmt.query_map(rusqlite::params![target_id, i64::from(is_chat)], |row| {
                 let data_json: Option<String> = row.get(4)?;
                 Ok(ContextDoc {
                     module: row.get(0)?,
@@ -562,7 +562,7 @@ impl Store {
         target_id: &str,
     ) -> Result<(), StoreError> {
         let module = module.to_string();
-        let key = key.map(|k| k.to_string());
+        let key = key.map(std::string::ToString::to_string);
         let target_id = target_id.to_string();
         self.exec(move |conn| {
             if let Some(key) = key {
@@ -639,7 +639,7 @@ fn save_friend_doc(conn: &Connection, doc: &FriendDoc) -> Result<(), StoreError>
             doc.user_id,
             user_json,
             doc.love,
-            doc.married as i64,
+            i64::from(doc.married),
             doc.name,
             doc.last_interacted_at,
             per_modules,

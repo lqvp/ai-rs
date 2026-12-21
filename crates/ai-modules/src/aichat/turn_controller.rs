@@ -94,8 +94,7 @@ impl SessionTurnController {
         let slots = self.slots.lock().await;
         slots
             .get(session_key)
-            .map(|s| s.generation_phase)
-            .unwrap_or(TurnPhase::Idle)
+            .map_or(TurnPhase::Idle, |s| s.generation_phase)
     }
 
     /// GENERATING 中のセッションを中断する (TS tryAbortGenerating parity)

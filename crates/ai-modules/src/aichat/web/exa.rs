@@ -87,8 +87,7 @@ pub async fn exa_contents(
             let text = item
                 .and_then(|i| i.get("text"))
                 .and_then(|t| t.as_str())
-                .map(|t| t.trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|t| t.trim().to_string());
             if item.is_none() || text.is_empty() {
                 return "exa contents returned no content.".to_string();
             }
@@ -152,8 +151,7 @@ pub async fn exa_search(
             let items: Vec<&serde_json::Value> = data
                 .get("results")
                 .and_then(|r| r.as_array())
-                .map(|arr| arr.iter().take(num_results).collect())
-                .unwrap_or_default();
+                .map_or_default(|arr| arr.iter().take(num_results).collect());
             if items.is_empty() {
                 return "exa search returned no results.".to_string();
             }
@@ -167,12 +165,11 @@ pub async fn exa_search(
                 let highlights: Vec<String> = item
                     .get("highlights")
                     .and_then(|h| h.as_array())
-                    .map(|arr| {
+                    .map_or_default(|arr| {
                         arr.iter()
-                            .filter_map(|h| h.as_str().map(|s| s.to_string()))
+                            .filter_map(|h| h.as_str().map(std::string::ToString::to_string))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 let summary = item.get("summary").and_then(|s| s.as_str()).unwrap_or("");
                 let text = item.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 let snippet = if !highlights.is_empty() {

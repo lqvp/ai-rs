@@ -71,8 +71,7 @@ pub fn index_of_local_hour(hours: &[HourlyPoint], target_hour_key: &str) -> i64 
     hours
         .iter()
         .position(|p| p.time_local == target_hour_key)
-        .map(|i| i as i64)
-        .unwrap_or(-1)
+        .map_or(-1, |i| i as i64)
 }
 
 /// target_index の点と k 個前の点の気圧差。欠測・範囲外は null (TS parity)

@@ -36,7 +36,7 @@ impl Module for WelcomeModule {
                 let is_first = event
                     .body
                     .get("isFirstNote")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 if !is_first {
                     continue;
@@ -45,7 +45,7 @@ impl Module for WelcomeModule {
                     .body
                     .get("id")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .map(std::string::ToString::to_string)
                 else {
                     continue;
                 };

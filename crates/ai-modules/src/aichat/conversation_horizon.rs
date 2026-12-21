@@ -102,11 +102,7 @@ pub fn evaluate_conversation_horizon(params: &HorizonParams) -> ConversationHori
 
     let recent_window: Vec<&ChatHistoryItem> = history
         .iter()
-        .filter(|item| {
-            item.at
-                .map(|at| now_ms - at <= TEN_MINUTES_MS)
-                .unwrap_or(true)
-        })
+        .filter(|item| item.at.is_none_or(|at| now_ms - at <= TEN_MINUTES_MS))
         .collect();
     let consecutive_bot_turns = recent_window
         .iter()
@@ -127,10 +123,10 @@ pub fn evaluate_conversation_horizon(params: &HorizonParams) -> ConversationHori
             .count(),
         None => 0,
     };
-    let multi_party_ratio = if !user_items.is_empty() {
-        non_owner_count as f64 / user_items.len() as f64
-    } else {
+    let multi_party_ratio = if user_items.is_empty() {
         0.0
+    } else {
+        non_owner_count as f64 / user_items.len() as f64
     };
 
     let user_retraction_signal = is_user_retraction_text(params.current_text);

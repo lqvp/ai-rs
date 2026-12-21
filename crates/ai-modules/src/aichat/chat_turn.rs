@@ -282,7 +282,7 @@ async fn build_capability_state(
                 s.get("function")
                     .and_then(|f| f.get("name"))
                     .and_then(|n| n.as_str())
-                    .map(|x| x.to_string())
+                    .map(std::string::ToString::to_string)
             })
             .collect();
         // spec Value → OpenaiFunctionTool へ変換
@@ -297,7 +297,7 @@ async fn build_capability_state(
                         description: f
                             .get("description")
                             .and_then(|d| d.as_str())
-                            .map(|x| x.to_string()),
+                            .map(std::string::ToString::to_string),
                         parameters: f
                             .get("parameters")
                             .cloned()
@@ -340,15 +340,14 @@ fn detect_memory_reference_and_third_party_context(
         });
     let has_third_party_reply_chain = timeline_context
         .and_then(|tc| tc.reply_chain.as_ref())
-        .map(|chain| {
+        .is_some_and(|chain| {
             chain.iter().any(|note| match &note.user_id {
                 None => true,
                 Some(id) if *id == user_id => false,
                 Some(id) if id.as_str() == bot_user_id && !bot_user_id.is_empty() => false,
                 Some(_) => true,
             })
-        })
-        .unwrap_or(false);
+        });
     let has_quoted_context = history_items.iter().any(|item| {
         item.role == "user"
             && item
@@ -658,7 +657,7 @@ impl AichatModule {
                             v.get("noteId")
                                 .or_else(|| v.get("note_id"))
                                 .and_then(|x| x.as_str())
-                                .map(|s| s.to_string())
+                                .map(std::string::ToString::to_string)
                         })
                     {
                         step2
@@ -718,7 +717,7 @@ impl AichatModule {
                             .and_then(|v| {
                                 v.get("user")
                                     .and_then(|u| u.as_str())
-                                    .map(|s| s.to_string())
+                                    .map(std::string::ToString::to_string)
                             })
                             .unwrap_or_default();
                         let affinity2 = affinity.clone();
@@ -739,7 +738,7 @@ impl AichatModule {
                                 .and_then(|v| {
                                     v.get("user")
                                         .and_then(|u| u.as_str())
-                                        .map(|s| s.to_string())
+                                        .map(std::string::ToString::to_string)
                                 })
                                 .unwrap_or_default();
                         let affinity3 = affinity.clone();
@@ -915,7 +914,7 @@ impl AichatModule {
                                     Err(_) => (
                                         "error".to_string(),
                                         raw.strip_prefix("Error: ")
-                                            .map(|s| s.to_string())
+                                            .map(std::string::ToString::to_string)
                                             .unwrap_or(raw),
                                     ),
                                 };
@@ -1179,7 +1178,7 @@ impl AichatModule {
             )
             .await;
         }
-        if msg.quote_id.is_some() && exist.history.as_ref().map(|h| h.is_empty()).unwrap_or(true) {
+        if msg.quote_id.is_some() && exist.history.as_ref().is_none_or(std::vec::Vec::is_empty) {
             if let Some(quoted_item) = super::note_context::fetch_quoted_note_context(
                 &ctx.runtime.api,
                 msg.quote_id.as_deref().unwrap_or(""),
@@ -1534,7 +1533,7 @@ impl AichatModule {
         );
         let gen_result = tokio::select! {
             biased;
-            _ = cancel_token.cancelled() => None,
+            () = cancel_token.cancelled() => None,
             r = gen_future => Some(r),
         };
         let Some(result) = gen_result else {
@@ -1680,7 +1679,7 @@ impl AichatModule {
             if outgoing_text.chars().count() > budget {
                 outgoing_text = outgoing_text.chars().take(budget).collect();
             }
-            outgoing_text = format!("{}\n{}", outgoing_text, suffix);
+            outgoing_text = format!("{outgoing_text}\n{suffix}");
         }
 
         // 返信投稿
@@ -1722,8 +1721,7 @@ impl AichatModule {
         // セッション更新 (TS applyPostReplyUpdate parity)
         let reply_id = posted
             .ok()
-            .map(|n| n.id)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), |n| n.id);
         let update = apply_post_reply_update(
             &exist,
             &prep.model_question,

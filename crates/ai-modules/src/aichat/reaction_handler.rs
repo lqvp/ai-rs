@@ -35,7 +35,7 @@ pub(super) async fn handle_reaction_notification(
     let self_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
     let reactor_is_bot = reactor
         .get("isBot")
-        .and_then(|v| v.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if reactor_id == self_id || reactor_is_bot {
         return;
@@ -55,11 +55,11 @@ pub(super) async fn handle_reaction_notification(
     let reactor_host = reactor
         .get("host")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(std::string::ToString::to_string);
     let is_master = {
         let msg = Message {
             id: String::new(),
-            user_id: reactor_id.to_string(),
+            user_id: reactor_id.clone(),
             username: reactor_username.clone(),
             host: reactor_host.clone(),
             text: None,

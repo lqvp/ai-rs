@@ -122,8 +122,7 @@ pub fn parse_jma_xml_feed(xml: &str) -> Vec<JmaXmlFeedEntry> {
             let is_xml_link = link
                 .attributes
                 .get("type")
-                .map(|t| t == "application/xml")
-                .unwrap_or(true);
+                .is_none_or(|t| t == "application/xml");
             if is_xml_link {
                 if let Some(href) = link.attributes.get("href") {
                     url = href.clone();

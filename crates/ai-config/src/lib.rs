@@ -27,9 +27,7 @@ pub enum ConfigError {
 
 /// 設定ファイルのパス解決。`AI_CONFIG` 環境変数を優先 (現行 TS 版互換)。
 pub fn config_path() -> PathBuf {
-    std::env::var("AI_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("./config.toml"))
+    std::env::var("AI_CONFIG").map_or_else(|_| PathBuf::from("./config.toml"), PathBuf::from)
 }
 
 pub fn load() -> Result<Config, ConfigError> {
@@ -168,7 +166,7 @@ pub struct UpdateCheckerConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ServerConfig {
-    /// 例: "https://misskey.example.com"
+    /// 例: `"https://misskey.example.com"`
     pub host: String,
     #[serde(default)]
     pub name: Option<String>,

@@ -38,3 +38,6 @@ gif = "0.14"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

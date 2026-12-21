@@ -70,7 +70,10 @@ fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String>
         username = stripped.to_string();
     }
     let mut host = optional_string(args, "host");
-    let parts: Vec<String> = username.split('@').map(|p| p.to_string()).collect();
+    let parts: Vec<String> = username
+        .split('@')
+        .map(std::string::ToString::to_string)
+        .collect();
     if parts.len() > 2 {
         return Err("username は @user@host 形式で指定してください。".to_string());
     }
@@ -465,7 +468,7 @@ impl CreateNoteCapability {
         }
         let local_only = args
             .get("localOnly")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
         let mut params = json!({"text": text});

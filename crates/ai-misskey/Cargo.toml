@@ -21,3 +21,6 @@ rand.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
 wiremock = "0.6"
+
+[lints]
+workspace = true

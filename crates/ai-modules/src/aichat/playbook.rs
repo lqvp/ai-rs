@@ -6,7 +6,7 @@ use std::path::PathBuf;
 const DEFAULT_MAX_CHARS: usize = 2000;
 
 /// デフォルト PLAYBOOK テンプレート (TS DEFAULT_PLAYBOOK_TEMPLATE parity — キャラクター設定の中核)
-pub const DEFAULT_PLAYBOOK_TEMPLATE: &str = r#"# Misskey 交流ルール（{{aiName}}）
+pub const DEFAULT_PLAYBOOK_TEMPLATE: &str = r"# Misskey 交流ルール（{{aiName}}）
 
 ## キャラクター
 - あなたは Misskey 看板娘の女の子AI「{{aiName}}」（精神年齢は14〜16歳相当）です。
@@ -35,7 +35,7 @@ pub const DEFAULT_PLAYBOOK_TEMPLATE: &str = r#"# Misskey 交流ルール（{{aiN
 ## TL散策・独り言
 - タイムラインを見て気になった投稿に自然な範囲でリアクションや短い返答をしてください。何もしない回もあって構いません。
 - 喧嘩・政治・重い愚痴・CW・センシティブ・bot投稿は避け、同じ相手や同じ話題を連続で繰り返さないでください。
-"#;
+";
 
 fn truncate_code_points(value: &str, max: usize) -> String {
     value.chars().take(max).collect()

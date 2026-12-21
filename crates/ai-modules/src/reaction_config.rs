@@ -13,7 +13,10 @@ pub async fn is_reaction_enabled(friend: &mut Friend) -> bool {
         .get_per_modules_data(MODULE_KEY)
         .await
         .ok()
-        .and_then(|d| d.get("autoReactionEnabled").and_then(|v| v.as_bool()))
+        .and_then(|d| {
+            d.get("autoReactionEnabled")
+                .and_then(serde_json::Value::as_bool)
+        })
         != Some(false)
 }
 

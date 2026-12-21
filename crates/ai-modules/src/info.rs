@@ -249,7 +249,7 @@ impl InfoModule {
                 sysinfo::System::name().unwrap_or_default(),
                 sysinfo::System::os_version().unwrap_or_default(),
             ));
-            lines.push(format!("- CPU: {}コア", cpu_count));
+            lines.push(format!("- CPU: {cpu_count}コア"));
             lines.push(format!(
                 "- kernel: {}",
                 sysinfo::System::kernel_version().unwrap_or_default()
@@ -342,7 +342,9 @@ impl Module for InfoModule {
 
         let body = self.render_master(ctx, kind);
         // master かつノート (チャットでない) なら指定公開ノートで送る (TS parity)
-        if !msg.is_chat {
+        if msg.is_chat {
+            crate::util::reply_note(ctx, msg, body, None).await?;
+        } else {
             ctx.runtime
                 .api
                 .create_note(ai_misskey::CreateNote {
@@ -362,8 +364,6 @@ impl Module for InfoModule {
                 None,
             )
             .await?;
-        } else {
-            crate::util::reply_note(ctx, msg, body, None).await?;
         }
         Ok(MentionResult::handled_with_reaction("💾"))
     }

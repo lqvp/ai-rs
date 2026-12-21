@@ -103,9 +103,9 @@ pub fn create_empty_memory_file() -> AichatMemoryFile {
         version: 1,
         updated_at: 0,
         entries: Vec::new(),
-        profile_summaries: Default::default(),
-        extraction_states: Default::default(),
-        memory_opt_out_users: Default::default(),
+        profile_summaries: std::collections::HashMap::default(),
+        extraction_states: std::collections::HashMap::default(),
+        memory_opt_out_users: std::collections::HashMap::default(),
         legacy_import_completed_at: None,
         bot_state: None,
     }

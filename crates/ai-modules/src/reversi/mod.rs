@@ -57,15 +57,15 @@ async fn match_reversi(sessions: &Sessions, ctx: &ModuleContext, user_id: &str) 
 /// 対局開始処理 (TS onReversiGameStart)
 async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGame) {
     let account_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
-    let opponent_id = if game.user1_id != account_id {
-        game.user1_id.clone()
-    } else {
+    let opponent_id = if game.user1_id == account_id {
         game.user2_id.clone()
-    };
-    let opponent = if game.user1_id != account_id {
-        game.user1.clone()
     } else {
+        game.user1_id.clone()
+    };
+    let opponent = if game.user1_id == account_id {
         game.user2.clone()
+    } else {
+        game.user1.clone()
     };
 
     // 強さ: friend の reversiStrength、なければ 4 (TS parity)
@@ -205,11 +205,10 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
                             .or_else(|| {
                                 serde_json::from_value::<ReversiGame>(event.body.clone()).ok()
                             });
-                        match game {
-                            Some(game) => {
-                                let _ = cmd_tx.send(back::SessionCommand::Started { game }).await;
-                            }
-                            None => tracing::warn!("reversi: started event without parseable game"),
+                        if let Some(game) = game {
+                            let _ = cmd_tx.send(back::SessionCommand::Started { game }).await;
+                        } else {
+                            tracing::warn!("reversi: started event without parseable game")
                         }
                     }
                     "ended" => {
@@ -217,7 +216,7 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
                             .body
                             .get("winnerId")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
+                            .map(std::string::ToString::to_string);
                         let game = event
                             .body
                             .get("game")
@@ -239,14 +238,18 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
                             .body
                             .get("id")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
+                            .map(std::string::ToString::to_string);
                         let operation = event
                             .body
                             .get("operation")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        let pos = event.body.get("pos").and_then(|v| v.as_i64()).unwrap_or(-1);
+                        let pos = event
+                            .body
+                            .get("pos")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(-1);
                         let _ = cmd_tx
                             .send(back::SessionCommand::Log { id, operation, pos })
                             .await;
@@ -258,7 +261,7 @@ async fn on_game_start(sessions: &Sessions, ctx: &ModuleContext, game: ReversiGa
                             let value = event
                                 .body
                                 .get("value")
-                                .and_then(|v| v.as_bool())
+                                .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(false);
                             stream
                                 .send_to_channel(&conn_id_r, "ready", serde_json::json!(!value))
@@ -330,7 +333,7 @@ impl Module for ReversiModule {
                                 .get("user")
                                 .and_then(|u| u.get("id"))
                                 .and_then(|v| v.as_str())
-                                .map(|s| s.to_string())
+                                .map(std::string::ToString::to_string)
                             {
                                 tracing::info!(user_id, "reversi: invited, matching");
                                 match_reversi(&sessions, &ctx2, &user_id).await;
@@ -370,7 +373,7 @@ impl Module for ReversiModule {
                         .get("user")
                         .and_then(|u| u.get("id"))
                         .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
+                        .map(std::string::ToString::to_string)
                     {
                         match_reversi(&sessions, &ctx3, &user_id).await;
                     }

@@ -101,10 +101,10 @@ pub fn prepare_chat_turn(
         .to_string();
 
     let is_empty_mention_invocation = question.is_empty();
-    let model_question = if !question.is_empty() {
-        question.clone()
-    } else {
+    let model_question = if question.is_empty() {
         EMPTY_MENTION_INVOCATION_TEXT.to_string()
+    } else {
+        question.clone()
     };
 
     let horizon = evaluate_conversation_horizon(&HorizonParams {
@@ -142,7 +142,7 @@ pub fn prepare_chat_turn(
         api: api_url.to_string(),
         key: api_key.to_string(),
         history: exist.history.clone(),
-        friend_name: friend_name.map(|s| s.to_string()),
+        friend_name: friend_name.map(std::string::ToString::to_string),
         from_mention: exist.from_mention,
         grounding: exist.grounding,
         timeline_context: exist.timeline_context.clone(),
@@ -253,7 +253,7 @@ pub fn apply_post_reply_update(
     session.history_entry_count = Some(
         exist
             .history_entry_count
-            .unwrap_or_else(|| exist.history.as_ref().map(|h| h.len()).unwrap_or(0))
+            .unwrap_or_else(|| exist.history.as_ref().map_or(0, std::vec::Vec::len))
             + 2,
     );
     session.history_snapshots = Some(next_snapshots);

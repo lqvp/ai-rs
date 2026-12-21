@@ -48,16 +48,16 @@ impl Mash {
             return 0.0;
         }
         for ch in data.chars() {
-            self.n += ch as u32 as f64;
+            self.n += f64::from(ch as u32);
             let mut h = 0.02519603282416938 * self.n;
-            self.n = to_uint32(h) as f64;
+            self.n = f64::from(to_uint32(h));
             h -= self.n;
             h *= self.n;
-            self.n = to_uint32(h) as f64;
+            self.n = f64::from(to_uint32(h));
             h -= self.n;
             self.n += h * 4294967296.0; // 2^32
         }
-        (to_uint32(self.n) as f64) * 2.3283064365386963e-10 // 2^-32
+        f64::from(to_uint32(self.n)) * 2.3283064365386963e-10 // 2^-32
     }
 }
 
@@ -91,7 +91,7 @@ impl UhePrng {
 
     fn init_state(&mut self, mash: &mut Mash) {
         mash.reset();
-        for slot in self.s.iter_mut() {
+        for slot in &mut self.s {
             *slot = mash.mash_str(" ");
         }
         self.c = 1.0;
@@ -110,7 +110,7 @@ impl UhePrng {
             let k = ch as u32;
             // 各文字を mash(k) — JS 版は数値を mash に渡す。
             // mash 内部で toString() されるため桁の文字列として処理される
-            for slot in self.s.iter_mut() {
+            for slot in &mut self.s {
                 *slot -= mash.mash_u32(k);
                 if *slot < 0.0 {
                     *slot += 1.0;
@@ -137,9 +137,9 @@ impl UhePrng {
         let hi = self.rawprng();
         let lo = self.rawprng();
         // (rawprng() * 0x200000 | 0) — trunc to int
-        let lo21 = (lo * 0x200000 as f64).trunc();
+        let lo21 = (lo * f64::from(0x200000)).trunc();
         let combined = hi + lo21 * 1.1102230246251565e-16; // 2^-53
-        (range as f64 * combined).floor() as u32
+        (f64::from(range) * combined).floor() as u32
     }
 }
 

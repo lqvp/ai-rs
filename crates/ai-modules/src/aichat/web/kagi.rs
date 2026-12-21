@@ -51,7 +51,7 @@ fn client(timeout_secs: u64) -> reqwest::Client {
 
 fn response_error(data: &serde_json::Value, prefix: &str) -> Option<String> {
     let error = data.get("error")?;
-    if error.is_array() && error.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+    if error.is_array() && error.as_array().is_none_or(std::vec::Vec::is_empty) {
         return None;
     }
     if error.is_null() {
@@ -179,8 +179,7 @@ pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
         .get("data")
         .and_then(|d| d.get(collection_key).or_else(|| d.get("search")))
         .and_then(|c| c.as_array())
-        .map(|arr| arr.iter().take(limit).cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|arr| arr.iter().take(limit).cloned().collect());
 
     let format_items = |results: &[serde_json::Value]| -> String {
         results
@@ -198,13 +197,11 @@ pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
                 let time = item
                     .get("time")
                     .and_then(|t| t.as_str())
-                    .map(|t| format!("\nTime: {t}"))
-                    .unwrap_or_default();
+                    .map_or_default(|t| format!("\nTime: {t}"));
                 let snippet = item
                     .get("snippet")
                     .and_then(|s| s.as_str())
-                    .map(|s| format!("\n{}", truncate(s, 2000)))
-                    .unwrap_or_default();
+                    .map_or_default(|s| format!("\n{}", truncate(s, 2000)));
                 format!("[{}] {title}\nURL: {url}{time}{snippet}", index + 1)
             })
             .collect::<Vec<_>>()
@@ -213,7 +210,11 @@ pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
 
     let mut seen_urls: std::collections::HashSet<String> = items
         .iter()
-        .filter_map(|i| i.get("url").and_then(|u| u.as_str()).map(|s| s.to_string()))
+        .filter_map(|i| {
+            i.get("url")
+                .and_then(|u| u.as_str())
+                .map(std::string::ToString::to_string)
+        })
         .collect();
     let mut unique_extras = |results: Option<&Vec<serde_json::Value>>| -> Vec<serde_json::Value> {
         let mut unique = Vec::new();
@@ -383,7 +384,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
             let page_url = item
                 .get("url")
                 .and_then(|u| u.as_str())
-                .or(urls.get(index).map(|u| u.as_str()))
+                .or(urls.get(index).map(std::string::String::as_str))
                 .unwrap_or("(no url)");
             if let Some(error) = item.get("error").and_then(|e| e.as_str()) {
                 return format!("URL: {page_url}\nError: kagi extract failed for URL: {error}");
@@ -457,7 +458,7 @@ pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) ->
         .get("data")
         .and_then(|d| d.get("references"))
         .and_then(|r| r.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|r| {
                     let title = r
@@ -468,8 +469,7 @@ pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) ->
                     Some(format!("- {title}\n  URL: {url}"))
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let answer = truncate(output, KAGI_DEFAULT_FASTGPT_MAX_CHARACTERS);
     if references.is_empty() {
         answer

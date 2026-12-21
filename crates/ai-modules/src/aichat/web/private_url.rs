@@ -35,7 +35,7 @@ fn ipv6_to_ipv4(ipv6: &str) -> Option<String> {
     Some(
         octets
             .iter()
-            .map(|o| o.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .join("."),
     )

@@ -54,12 +54,12 @@ fn pick_image_file_info(file: &serde_json::Value) -> Option<ImageFileInfo> {
             .get("url")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
+            .map(std::string::ToString::to_string),
         thumbnail_url: file
             .get("thumbnailUrl")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string()),
+            .map(std::string::ToString::to_string),
     })
 }
 
@@ -94,10 +94,7 @@ fn is_blocked_local_address(hostname: &str) -> bool {
 
 fn url_is_blocked(url: &str) -> bool {
     match reqwest::Url::parse(url) {
-        Ok(parsed) => parsed
-            .host_str()
-            .map(is_blocked_local_address)
-            .unwrap_or(true),
+        Ok(parsed) => parsed.host_str().is_none_or(is_blocked_local_address),
         Err(_) => true,
     }
 }
@@ -140,8 +137,7 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         // サイズ上限 (TS 20MB parity) — ヘッダで超過が分かれば早期中断
         if resp
             .content_length()
-            .map(|l| l as usize > MAX_BYTES)
-            .unwrap_or(false)
+            .is_some_and(|l| l as usize > MAX_BYTES)
         {
             continue;
         }

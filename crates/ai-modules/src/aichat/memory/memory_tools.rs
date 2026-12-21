@@ -92,7 +92,7 @@ pub fn build_memory_tool_specs() -> Vec<OpenaiFunctionTool> {
 fn is_retrievable(entry: &MemoryEntry, now: i64) -> bool {
     entry.status == "active"
         && entry.superseded_by.is_none()
-        && entry.expires_at.map(|e| e > now).unwrap_or(true)
+        && entry.expires_at.is_none_or(|e| e > now)
 }
 
 fn format_date_jst(timestamp: i64) -> String {
@@ -176,14 +176,12 @@ where
     let query = args
         .get("query")
         .and_then(|q| q.as_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim().to_string());
     let limit = args
         .get("limit")
-        .and_then(|l| l.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .filter(|l| *l >= 1)
-        .map(|l| l.min(MAX_RESULTS) as usize)
-        .unwrap_or(5);
+        .map_or(5, |l| l.min(MAX_RESULTS) as usize);
 
     let Some(resolved) = resolve_user.await else {
         return format!(
@@ -237,10 +235,10 @@ where
     filtered.sort_by(|a, b| {
         let diff = score_memory_for_query(b, &query_tokens, now)
             - score_memory_for_query(a, &query_tokens, now);
-        if diff != 0.0 {
-            diff.partial_cmp(&0.0).unwrap()
-        } else {
+        if diff == 0.0 {
             b.last_confirmed_at.cmp(&a.last_confirmed_at)
+        } else {
+            diff.partial_cmp(&0.0).unwrap()
         }
     });
     filtered.truncate(limit);

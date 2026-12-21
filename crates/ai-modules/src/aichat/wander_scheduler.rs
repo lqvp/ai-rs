@@ -137,7 +137,7 @@ fn select_disjoint_slots(
                     && slots.iter().all(|s| (x - s).abs() >= min_gap_minutes)
             })
             .collect();
-        remaining_compatible.sort();
+        remaining_compatible.sort_unstable();
 
         if slots.len() as i64 + 1 + max_disjoint_slots(&remaining_compatible, min_gap_minutes)
             >= target_count
@@ -145,7 +145,7 @@ fn select_disjoint_slots(
             slots.push(m);
         }
     }
-    slots.sort();
+    slots.sort_unstable();
     slots
 }
 
@@ -190,7 +190,7 @@ fn resolve_hour_progress(
             .copied()
             .filter(|s| *s >= 0 && *s <= tick_minute)
             .collect();
-        unique.sort();
+        unique.sort_unstable();
         unique.dedup();
         return HourProgress {
             tracked_executed_slots: Some(unique.clone()),
@@ -218,7 +218,7 @@ fn resolve_hour_progress(
                     }
                 }
             }
-            possible.sort();
+            possible.sort_unstable();
             possible.dedup();
             return HourProgress {
                 tracked_executed_slots: None,
@@ -277,7 +277,7 @@ pub fn decide_wander_tick(
     let hour = dt.format("%H").to_string().parse::<i64>().unwrap_or(0);
     let minute = dt.format("%M").to_string().parse::<i64>().unwrap_or(0);
     let second = dt.format("%S").to_string().parse::<i64>().unwrap_or(0);
-    let millis = dt.timestamp_subsec_millis() as i64;
+    let millis = i64::from(dt.timestamp_subsec_millis());
 
     if !is_within_active_hours(hour, start_hour, end_hour) {
         return WanderScheduleDecision {
@@ -347,7 +347,7 @@ pub fn decide_wander_tick(
 
         let mut merged_slots = progress.accounted_slots.clone();
         merged_slots.extend(future_slots);
-        merged_slots.sort();
+        merged_slots.sort_unstable();
         next_state = WanderScheduleState {
             hour: Some(hour_key.clone()),
             slots: Some(merged_slots),
@@ -372,8 +372,7 @@ pub fn decide_wander_tick(
         && final_state
             .slots
             .as_ref()
-            .map(|s| s.contains(&tick_minute))
-            .unwrap_or(false)
+            .is_some_and(|s| s.contains(&tick_minute))
     {
         if let Some(last_run) = last_run_at {
             if now_ms - last_run < min_gap_minutes * 60_000 {
@@ -387,7 +386,7 @@ pub fn decide_wander_tick(
         final_state.last_run_at = Some(now_ms);
         if let Some(executed) = &mut final_state.executed_slots {
             executed.push(tick_minute);
-            executed.sort();
+            executed.sort_unstable();
             executed.dedup();
         }
         return WanderScheduleDecision {
@@ -419,7 +418,7 @@ mod tests {
         let mut rng_calls = 0;
         let mut rng = move || {
             rng_calls += 1;
-            (rng_calls % 7) as f64 / 7.0
+            f64::from(rng_calls % 7) / 7.0
         };
         let slots = select_disjoint_slots(
             &[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55],

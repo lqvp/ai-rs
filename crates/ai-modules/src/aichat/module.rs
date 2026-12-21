@@ -222,8 +222,10 @@ impl Module for AichatModule {
             .aichat
             .as_ref()
             .and_then(|s| s.playbook_path.as_deref())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&memory_dir).join("PLAYBOOK.md"));
+            .map_or_else(
+                || PathBuf::from(&memory_dir).join("PLAYBOOK.md"),
+                PathBuf::from,
+            );
 
         let ignore_threshold = ctx
             .runtime
@@ -263,7 +265,7 @@ impl Module for AichatModule {
         // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
         let server_host = url::Url::parse(&ctx.runtime.config.server.host)
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
             .unwrap_or_else(|| ctx.runtime.config.server.host.clone());
         crate::capabilities::register_all_capabilities(
             ctx.runtime.clone(),
@@ -365,10 +367,7 @@ impl Module for AichatModule {
             let ctxm = ctx.clone();
             ctx.spawn(async move {
                 let current = store.load().await;
-                let already_done = current
-                    .ok()
-                    .map(|f| f.legacy_import_completed_at.is_some())
-                    .unwrap_or(false);
+                let already_done = current.is_ok_and(|f| f.legacy_import_completed_at.is_some());
                 if already_done {
                     return;
                 }
@@ -403,10 +402,10 @@ impl Module for AichatModule {
                                                     acct.clone(),
                                                     v.get("userId")
                                                         .and_then(|x| x.as_str())
-                                                        .map(|s| s.to_string()),
+                                                        .map(std::string::ToString::to_string),
                                                     v.get("notes")
                                                         .and_then(|x| x.as_str())
-                                                        .map(|s| s.to_string()),
+                                                        .map(std::string::ToString::to_string),
                                                 )
                                             })
                                             .collect();
@@ -444,7 +443,7 @@ impl Module for AichatModule {
                     let store_arc = std::sync::Arc::new(store.clone());
                     let extractor = super::memory::memory_extractor::AichatMemoryExtractor::new(store_arc);
                     for user_id in user_ids {
-                        let _ = extractor
+                        let () = extractor
                             .regenerate_profile_summary(&ctxm, &llm_guard, &user_id)
                             .await;
                     }
@@ -535,8 +534,9 @@ impl Module for AichatModule {
                     .config
                     .aichat_auto_note()
                     .and_then(|s| s.interval_minutes)
-                    .map(|m| (m as u64) * 60_000)
-                    .unwrap_or(AUTO_NOTE_INTERVAL_HOURS * 3_600_000);
+                    .map_or(AUTO_NOTE_INTERVAL_HOURS * 3_600_000, |m| {
+                        (m as u64) * 60_000
+                    });
                 // TS parity — interval + ランダムジッタ (interval6h/20 相当)
                 let jitter_ms = rand::random::<u64>() % (AUTO_NOTE_INTERVAL_HOURS * 3_600_000 / 20);
                 let state_ref = self.state.clone();
@@ -562,7 +562,7 @@ impl Module for AichatModule {
         // 覚えた単語の作文ノート (30分ごと評価・1日1回ランダム時刻 — TS parity)
         {
             let state_ref = self.state.clone();
-            ctx.every(Duration::from_secs(30 * 60), move |ctx2| {
+            ctx.every(Duration::from_mins(30), move |ctx2| {
                 let state_ref = state_ref.clone();
                 async move {
                     let guard = state_ref.lock().await;
@@ -774,7 +774,7 @@ impl Module for AichatModule {
                         )
                         .await
                         .ok()
-                        .and_then(|v| v.get("isFollowing").and_then(|x| x.as_bool()))
+                        .and_then(|v| v.get("isFollowing").and_then(serde_json::Value::as_bool))
                         .unwrap_or(false)
                 };
                 if !is_following {
@@ -902,7 +902,7 @@ impl Module for AichatModule {
                         )
                         .await
                         .ok()
-                        .and_then(|v| v.get("isFollowing").and_then(|x| x.as_bool()))
+                        .and_then(|v| v.get("isFollowing").and_then(serde_json::Value::as_bool))
                         .unwrap_or(false)
                 };
                 if !is_following {

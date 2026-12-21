@@ -1,7 +1,7 @@
 //! Module trait とランタイム型。設計書 §3.3。
 //!
 //! - 実行時フックはすべて `&self` (&mut self による並列性破綻の回避)
-//! - 可変状態はモジュール内部で Arc<State> + RwLock/DashMap/mpsc に持つ
+//! - 可変状態はモジュール内部で `Arc<State>` + RwLock/DashMap/mpsc に持つ
 //! - install 内で登録したタスクはモジュール単位の子 CancellationToken に紐付き、
 //!   dispose 時に自動停止する
 

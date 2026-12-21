@@ -132,7 +132,7 @@ impl Module for EmojiReactModule {
                 let emojis: Vec<String> = text
                     .graphemes(true)
                     .filter(|g| emojis::get(g).is_some())
-                    .map(|g| g.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect();
                 if !emojis.is_empty() {
                     if !emojis.iter().all(|e| e == &emojis[0]) {
@@ -197,7 +197,7 @@ impl Module for EmojiReactModule {
                 // bot の名前に反応
                 let names = task_ctx.runtime.config.bot.names.clone();
                 if !names.is_empty() {
-                    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                    let refs: Vec<&str> = names.iter().map(std::string::String::as_str).collect();
                     if crate::util::msg_includes(text, &refs) {
                         react(&task_ctx, note_id, "🙌", false).await;
                     }
@@ -221,7 +221,10 @@ mod tests {
             vec![":ablobcat:"]
         );
         // 空白に囲まれていないものは検出しない
-        assert!(extract_custom_emojis("x:supi:").is_empty());
+        assert_eq!(
+            extract_custom_emojis("x:supi:"),
+            [] as [std::string::String; 0]
+        );
         // 連続したもの
         assert_eq!(extract_custom_emojis(":a: :a:"), vec![":a:", ":a:"]);
     }

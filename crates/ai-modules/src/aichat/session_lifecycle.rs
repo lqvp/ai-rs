@@ -34,10 +34,10 @@ pub fn resolve_reply_session(
     msg: &MessageRef,
     prefer_linear_continuation: bool,
 ) -> ReplySessionResolution {
-    let reply_target_id = if !msg.is_chat {
-        msg.reply_id.clone()
-    } else {
+    let reply_target_id = if msg.is_chat {
         None
+    } else {
+        msg.reply_id.clone()
     };
     let latest_post_id = exist
         .latest_post_id
@@ -57,19 +57,16 @@ pub fn resolve_reply_session(
 
     let is_bot_reply_target = reply_target_id
         .as_ref()
-        .map(|id| bot_reply_target_ids.contains(id))
-        .unwrap_or(false);
+        .is_some_and(|id| bot_reply_target_ids.contains(id));
     let is_user_note_reply = reply_target_id.is_some() && !is_bot_reply_target;
     let is_different_user = exist
         .owner_user_id
         .as_ref()
-        .map(|o| o != &msg.user_id)
-        .unwrap_or(false);
+        .is_some_and(|o| o != &msg.user_id);
     let is_old_turn_reply = is_bot_reply_target
         && reply_target_id
             .as_ref()
-            .map(|id| id != &latest_post_id)
-            .unwrap_or(false);
+            .is_some_and(|id| id != &latest_post_id);
     let prefer_linear = prefer_linear_continuation && !is_different_user;
     let is_branch =
         reply_target_id.is_some() && (is_different_user || (is_old_turn_reply && !prefer_linear));

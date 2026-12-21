@@ -45,10 +45,9 @@ pub fn parse_audit_response(
 
     let delta = obj
         .get("delta")
-        .and_then(|d| d.as_f64())
+        .and_then(serde_json::Value::as_f64)
         .filter(|d| d.is_finite())
-        .map(|d| (d.trunc() as i64).clamp(-5, 5))
-        .unwrap_or(0);
+        .map_or(0, |d| (d.trunc() as i64).clamp(-5, 5));
 
     let note = if allow_note_update {
         obj.get("note")

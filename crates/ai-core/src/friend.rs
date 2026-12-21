@@ -213,9 +213,13 @@ impl Friend {
     /// 転送コード発行 (TS 版 generateTransferCode)。暗号学的乱数。
     pub async fn generate_transfer_code(&mut self) -> Result<String, StoreError> {
         use rand::RngExt;
+        use std::fmt::Write as _;
         let mut rng = rand::rng();
         let bytes: Vec<u8> = (0..16).map(|_| rng.random::<u8>()).collect();
-        let code: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut code = String::with_capacity(32);
+        for b in &bytes {
+            write!(code, "{b:02x}").unwrap();
+        }
         self.doc.transfer_code = Some(code.clone());
         self.save().await?;
         Ok(code)
@@ -227,10 +231,10 @@ impl Friend {
             return Ok(false);
         };
 
-        self.doc.name = src.name.clone();
+        self.doc.name.clone_from(&src.name);
         self.doc.love = src.love;
         self.doc.married = src.married;
-        self.doc.per_modules_data = src.per_modules_data.clone();
+        self.doc.per_modules_data.clone_from(&src.per_modules_data);
 
         // 合言葉は使い捨て: 転送元・転送先の双方で無効化
         src.transfer_code = None;
@@ -303,7 +307,7 @@ mod tests {
 
     #[tokio::test]
     async fn per_modules_data_roundtrip() {
-        let (_store, mut friend) = setup().await;
+        let (store, mut friend) = setup().await;
         friend
             .set_per_modules_data(
                 "valentine",
@@ -314,7 +318,7 @@ mod tests {
         let data = friend.get_per_modules_data("valentine").await.unwrap();
         assert_eq!(data["lastChocolated"], "2026/02/14");
         // 再ロードしても残っている
-        let mut reloaded = Friend::load(&_store, "u1").await.unwrap().unwrap();
+        let mut reloaded = Friend::load(&store, "u1").await.unwrap().unwrap();
         let data = reloaded.get_per_modules_data("valentine").await.unwrap();
         assert_eq!(data["lastChocolated"], "2026/02/14");
     }

@@ -170,7 +170,7 @@ impl Module for GuessingGameModule {
         }
 
         let games = Self::load_games(ctx).await;
-        if !games.games.get(&msg.user_id).is_some_and(|g| !g.is_ended) {
+        if games.games.get(&msg.user_id).is_none_or(|g| g.is_ended) {
             Self::unsubscribe(ctx, key, msg.is_chat).await;
             return Ok(ContextResult::handled());
         }
@@ -180,7 +180,7 @@ impl Module for GuessingGameModule {
         let digits: String = extracted
             .chars()
             .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
             .collect();
         let has_digits_before = extracted.chars().any(|c| c.is_ascii_digit());
 
@@ -210,10 +210,8 @@ impl Module for GuessingGameModule {
                         // cmp: -1=secret smaller (less), 0=hit, 1=secret bigger (grater)
                         let cmp = if game.secret < g {
                             -1i8
-                        } else if game.secret > g {
-                            1i8
                         } else {
-                            0i8
+                            i8::from(game.secret > g)
                         };
                         let end = cmp == 0;
                         if end {

@@ -53,7 +53,7 @@ fn string_at(value: &toml::Value, keys: &[&str]) -> Option<String> {
     for key in keys {
         cur = cur.get(*key)?;
     }
-    cur.as_str().map(|s| s.to_string())
+    cur.as_str().map(std::string::ToString::to_string)
 }
 
 fn int_at(value: &toml::Value, keys: &[&str]) -> Option<i64> {
@@ -364,7 +364,7 @@ pub async fn execute_web_tool_call(
                     safe_search: None,
                     extract_count: args
                         .get("extractCount")
-                        .and_then(|c| c.as_u64())
+                        .and_then(serde_json::Value::as_u64)
                         .map(|c| c as usize),
                     extract_max_characters: None,
                     timeout_seconds: None,

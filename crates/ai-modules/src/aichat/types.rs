@@ -66,7 +66,7 @@ pub struct AiChat {
     pub memory_context: Option<String>,
     /// Web検索・URLコンテキストツールをこのターンで許可するか
     pub allow_web_tools: Option<bool>,
-    /// [[IGNORE]] / [[REACT_ONLY]] センチネル出力を許可するか
+    /// `[[IGNORE]]` / `[[REACT_ONLY]]` センチネル出力を許可するか
     pub allow_sentinels: Option<bool>,
     /// このターンの発言が割り込み等の特殊経路で届いた場合のシステム補足
     pub turn_notice: Option<String>,

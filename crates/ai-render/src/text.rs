@@ -335,13 +335,13 @@ fn blend_mask(
                 continue;
             }
             let idx = (py as u32 * w as u32 + px as u32) as usize;
-            let a = (alpha as f32 / 255.0) * ca;
+            let a = (f32::from(alpha) / 255.0) * ca;
             let dst = pixmap.pixels_mut()[idx];
             let inv = 1.0 - a;
-            let r = (cr * a + dst.red() as f32 * inv) as u8;
-            let g = (cg * a + dst.green() as f32 * inv) as u8;
-            let b = (cb * a + dst.blue() as f32 * inv) as u8;
-            let out_a = (a + dst.alpha() as f32 / 255.0 * inv).min(1.0);
+            let r = (cr * a + f32::from(dst.red()) * inv) as u8;
+            let g = (cg * a + f32::from(dst.green()) * inv) as u8;
+            let b = (cb * a + f32::from(dst.blue()) * inv) as u8;
+            let out_a = (a + f32::from(dst.alpha()) / 255.0 * inv).min(1.0);
             pixmap.pixels_mut()[idx] =
                 tiny_skia::ColorU8::from_rgba(r, g, b, (out_a * 255.0) as u8).premultiply();
         }

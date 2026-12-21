@@ -103,8 +103,7 @@ impl FollowModule {
                 if !username.is_empty() {
                     let is_ai = username == bot_username
                         && (host.is_none()
-                            || host.as_deref().map(|h| h.to_lowercase())
-                                == Some(local_host.clone()));
+                            || host.as_deref().map(str::to_lowercase) == Some(local_host.clone()));
                     if !is_ai {
                         out.push((username, host));
                     }
@@ -210,7 +209,7 @@ impl FollowModule {
                 .last()
                 .and_then(|i| i.get("id"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(std::string::ToString::to_string);
             if until_id.is_none() {
                 break;
             }
@@ -225,7 +224,11 @@ impl FollowModule {
         let followers = Self::fetch_all_users(ctx, "users/followers").await;
         let follower_ids: std::collections::HashSet<String> = followers
             .iter()
-            .filter_map(|u| u.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter_map(|u| {
+                u.get("id")
+                    .and_then(|v| v.as_str())
+                    .map(std::string::ToString::to_string)
+            })
             .collect();
 
         let to_unfollow: Vec<&serde_json::Value> = following
@@ -285,7 +288,7 @@ impl Module for FollowModule {
             FollowModule::unfollow_non_followers(&first_ctx).await;
         });
         ctx.every(
-            std::time::Duration::from_secs(3 * 60 * 60),
+            std::time::Duration::from_hours(3),
             move |task_ctx| async move {
                 FollowModule::unfollow_non_followers(&task_ctx).await;
             },
@@ -365,6 +368,7 @@ impl Module for FollowModule {
         // orchestrator 有効時は対象 mention を含む場合など fallback へ委ねる。
         // 現在のポートでは orchestrator は常に無効 (is_orchestrator_enabled 参照) のため
         // この分岐は dead code だが、TS 版の構造を保持する
+        #[allow(clippy::overly_complex_bool_expr)]
         let defer_to_orchestrator = false
             && (!Self::extract_target_mentions(ctx, text).is_empty()
                 || (Self::is_verified_master_user_id(ctx, msg)
@@ -393,12 +397,12 @@ impl Module for FollowModule {
 
         let is_following = detailed
             .get("isFollowing")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         let host = detailed
             .get("host")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .map(std::string::ToString::to_string);
 
         let love = match ai_core::Friend::load(&ctx.runtime.store, &msg.user_id).await {
             Ok(Some(f)) => f.love(),

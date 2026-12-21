@@ -146,10 +146,10 @@ impl Module for ReminderModule {
             Some(i) if !bytes[i..].trim_start().is_empty() => bytes[i..].trim_start().to_string(),
             _ => String::new(),
         };
-        let separator_index = after_command
-            .find(' ')
-            .map(|i| i as i64)
-            .unwrap_or_else(|| after_command.find('\n').map(|i| i as i64).unwrap_or(-1));
+        let separator_index = after_command.find(' ').map_or_else(
+            || after_command.find('\n').map_or(-1, |i| i as i64),
+            |i| i as i64,
+        );
         // find はバイト境界を返すのでバイトスライスで切り出す
         let start = (separator_index + 1) as usize;
         let thing = if start <= after_command.len() {
@@ -259,14 +259,16 @@ impl Module for ReminderModule {
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|f| f.name().map(|s| s.to_string()));
+                    .and_then(|f| f.name().map(std::string::ToString::to_string));
                 let reply_text = match name {
                     Some(name) => ctx
                         .runtime
                         .serifs
                         .get_random("reminder.doneWithName")
-                        .map(|t| t.replace("{name}", &name))
-                        .unwrap_or_else(|| format!("よく出来ました、{name}♪")),
+                        .map_or_else(
+                            || format!("よく出来ました、{name}♪"),
+                            |t| t.replace("{name}", &name),
+                        ),
                     None => ctx
                         .runtime
                         .serifs
@@ -330,7 +332,7 @@ impl Module for ReminderModule {
             .flatten();
         let name = friend
             .as_ref()
-            .and_then(|f| f.name().map(|s| s.to_string()));
+            .and_then(|f| f.name().map(std::string::ToString::to_string));
 
         let reply_target_id: String;
         if remind.is_chat {

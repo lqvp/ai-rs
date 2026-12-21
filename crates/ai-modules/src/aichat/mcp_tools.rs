@@ -141,8 +141,7 @@ pub fn sanitize_mcp_input_schema(input: &serde_json::Value) -> serde_json::Value
     let mut out = sanitized.clone();
     if !out
         .get("properties")
-        .map(|p| p.is_object())
-        .unwrap_or(false)
+        .is_some_and(serde_json::Value::is_object)
     {
         out["properties"] = serde_json::json!({});
     }
@@ -199,13 +198,11 @@ fn should_expose_tool(config: &McpServerConfig, tool_name: &str) -> bool {
     let allowed = config
         .allow_tools
         .as_ref()
-        .map(|patterns| matches_any_pattern(patterns, tool_name))
-        .unwrap_or(true);
+        .is_none_or(|patterns| matches_any_pattern(patterns, tool_name));
     let denied = config
         .deny_tools
         .as_ref()
-        .map(|patterns| matches_any_pattern(patterns, tool_name))
-        .unwrap_or(false);
+        .is_some_and(|patterns| matches_any_pattern(patterns, tool_name));
     allowed && !denied
 }
 
@@ -259,21 +256,20 @@ fn content_block_summary(block: &serde_json::Value) -> serde_json::Value {
 
 /// MCP ツール結果のフォーマット (TS formatMcpToolResult parity)
 pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
-    if result.get("isError").and_then(|e| e.as_bool()) == Some(true) {
+    if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
         let content = result
             .get("content")
             .and_then(|c| c.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|b| {
                         b.get("text")
                             .and_then(|t| t.as_str())
-                            .map(|s| s.to_string())
+                            .map(std::string::ToString::to_string)
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
-            })
-            .unwrap_or_default();
+            });
         return format!(
             "Error: MCP tool error: {}",
             truncate(&content, MAX_TOOL_RESULT_CHARS)
@@ -289,7 +285,7 @@ pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
         .filter_map(|b| {
             b.get("text")
                 .and_then(|t| t.as_str())
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
         })
         .collect();
     let non_text: Vec<serde_json::Value> = blocks
@@ -457,7 +453,7 @@ impl StdioMcpClient {
                     continue;
                 }
                 // id のない通知や別 id のレスポンスは読み飛ばす
-                if parsed.get("id").and_then(|i| i.as_i64()) != Some(id) {
+                if parsed.get("id").and_then(serde_json::Value::as_i64) != Some(id) {
                     continue;
                 }
                 if let Some(error) = parsed.get("error") {

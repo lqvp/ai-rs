@@ -160,7 +160,7 @@ pub fn render_quake_map(data: &P2PQuakeEarthquakeData) -> Option<Vec<u8>> {
     let side_w = IMAGE_WIDTH as f32 - side_x - 16.0;
 
     // ---- ヘッダ
-    let info_type = data.issue.as_ref().map(|i| i.r#type.as_str()).unwrap_or("");
+    let info_type = data.issue.as_ref().map_or("", |i| i.r#type.as_str());
     let title = match info_type {
         "ScalePrompt" => "震度速報",
         "DetailScale" | "ScaleAndDestination" => "震源・震度情報",

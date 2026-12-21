@@ -88,9 +88,8 @@ impl Intensity {
             Self::I2 => 2,
             Self::I3 => 3,
             Self::I4 => 4,
-            Self::I5Lower => 5,
-            // 未入電推定は 5弱と同格扱いだが表示上はやや下に
-            Self::Estimated5LowerOrMore => 5,
+            // 未入電推定は 5弱と同格扱い
+            Self::I5Lower | Self::Estimated5LowerOrMore => 5,
             Self::I5Upper => 6,
             Self::I6Lower => 7,
             Self::I6Upper => 8,

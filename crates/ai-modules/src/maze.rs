@@ -35,7 +35,10 @@ pub enum CellType {
     Cross,
 }
 
-use CellType::*;
+use CellType::{
+    Bottom, Cross, Empty, Left, LeftBottom, LeftRight, LeftRightBottom, LeftRightTop, LeftTop,
+    LeftTopBottom, Right, RightBottom, RightTop, RightTopBottom, Top, TopBottom, Void,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
@@ -101,10 +104,7 @@ fn cross_through(cell: CellType, dir: Dir) -> bool {
     use Dir as D;
     matches!(
         (cell, dir),
-        (C::LeftRight, D::Top)
-            | (C::LeftRight, D::Bottom)
-            | (C::TopBottom, D::Left)
-            | (C::TopBottom, D::Right)
+        (C::LeftRight, D::Top | D::Bottom) | (C::TopBottom, D::Left | D::Right)
     )
 }
 

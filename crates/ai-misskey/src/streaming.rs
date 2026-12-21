@@ -297,10 +297,8 @@ async fn run_connection(
                     WsMessage::Text(text) => {
                         dispatch_message(&text, inner).await;
                     }
-                    WsMessage::Ping(_) | WsMessage::Pong(_) => {
-                        // tungstenite が ping へ自動応答する。受信自体が生存証明。
-                    }
                     WsMessage::Close(_) => break,
+                    // ping/pong も含め他は無視 — tungstenite が ping へ自動応答する
                     _ => {}
                 }
             }
@@ -372,10 +370,13 @@ fn reconnect_backoff(attempt: u32) -> Duration {
 
 fn random_id() -> String {
     use rand::RngExt;
+    use std::fmt::Write as _;
     let mut rng = rand::rng();
-    (0..16)
-        .map(|_| format!("{:x}", rng.random_range(0u8..16)))
-        .collect()
+    let mut s = String::with_capacity(16);
+    for _ in 0..16 {
+        write!(s, "{:x}", rng.random_range(0u8..16)).unwrap();
+    }
+    s
 }
 
 fn urlencoded(s: &str) -> String {
@@ -425,10 +426,9 @@ impl Drop for SharedConnection {
             tokio::time::sleep(POOL_DISPOSE_DELAY).await;
             let should_disconnect = {
                 let pools = inner.pools.lock().await;
-                pools
-                    .get(&channel)
-                    .map(|pool| pool.users == 0 && pool.generation == generation && pool.connected)
-                    .unwrap_or(false)
+                pools.get(&channel).is_some_and(|pool| {
+                    pool.users == 0 && pool.generation == generation && pool.connected
+                })
             };
             if should_disconnect {
                 {

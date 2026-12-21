@@ -1,5 +1,5 @@
 //! history-repository.ts の移植。会話セッション履歴の永続化。
-//! TS 版は loki + postId インデックスだが、Rust 版は JsonFileStore<Vec> に
+//! TS 版は loki + postId インデックスだが、Rust 版は `JsonFileStore<Vec>` に
 //! 全件保持しインメモリインデックスを参照時に再構築する
 //! (セッション数は数百規模で十分高速)。
 
@@ -119,8 +119,7 @@ impl ChatHistoryRepository {
             h.latest_post_id.as_deref() == Some(post_id)
                 || h.post_ids
                     .as_ref()
-                    .map(|ids| ids.contains(&post_id.to_string()))
-                    .unwrap_or(false)
+                    .is_some_and(|ids| ids.contains(&post_id.to_string()))
         })
     }
 

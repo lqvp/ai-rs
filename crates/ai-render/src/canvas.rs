@@ -161,7 +161,7 @@ impl Canvas {
         pb.close();
         let Some(path) = pb.finish() else { return };
         let mut color = parse_hex(hex);
-        color.set_alpha(alpha as f32 / 255.0);
+        color.set_alpha(f32::from(alpha) / 255.0);
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;

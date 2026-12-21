@@ -136,9 +136,8 @@ fn normalize_entry(raw: &serde_json::Value) -> AffinityEntry {
         .filter(|s| !s.is_empty());
     let score = raw
         .get("score")
-        .and_then(|s| s.as_f64())
-        .map(|v| clamp_int(v, SCORE_MIN, SCORE_MAX))
-        .unwrap_or(0);
+        .and_then(serde_json::Value::as_f64)
+        .map_or(0, |v| clamp_int(v, SCORE_MIN, SCORE_MAX));
     let notes = raw
         .get("notes")
         .and_then(|n| n.as_str())
@@ -148,14 +147,19 @@ fn normalize_entry(raw: &serde_json::Value) -> AffinityEntry {
         .get("last")
         .and_then(|l| l.as_str())
         .filter(|l| chrono::DateTime::parse_from_rfc3339(l).is_ok())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string());
+        .map_or_else(
+            || "1970-01-01T00:00:00.000Z".to_string(),
+            std::string::ToString::to_string,
+        );
     AffinityEntry {
         user_id,
         score,
         notes,
         last,
-        opted_out: raw.get("optedOut").and_then(|o| o.as_bool()).filter(|b| *b),
+        opted_out: raw
+            .get("optedOut")
+            .and_then(serde_json::Value::as_bool)
+            .filter(|b| *b),
     }
 }
 
@@ -324,8 +328,7 @@ impl AffinityStore {
             && users
                 .get(target_acct)
                 .and_then(|e| e.user_id.as_ref())
-                .map(|euid| Some(euid) != user.id.as_ref())
-                .unwrap_or(false);
+                .is_some_and(|euid| Some(euid) != user.id.as_ref());
         if occupied_by_other {
             if let Some(id) = &user.id {
                 return collision_key_for_user_id(id);
@@ -384,13 +387,16 @@ impl AffinityStore {
             return AffinityEntry::default();
         };
         let matched = Self::find_entry_in_users(&file.users, user);
-        let base = matched.map(|(_, e)| e).unwrap_or_else(|| AffinityEntry {
-            user_id: user.id.clone(),
-            score: Self::seed_score(initial_love_seed),
-            notes: String::new(),
-            last: now_iso(),
-            opted_out: None,
-        });
+        let base = matched.map_or_else(
+            || AffinityEntry {
+                user_id: user.id.clone(),
+                score: Self::seed_score(initial_love_seed),
+                notes: String::new(),
+                last: now_iso(),
+                opted_out: None,
+            },
+            |(_, e)| e,
+        );
         let score = if is_master {
             SCORE_MAX
         } else {
@@ -424,13 +430,7 @@ impl AffinityStore {
         let id_re = regex::Regex::new(r"^[a-z0-9][a-z0-9_-]{5,}$").unwrap();
         if id_re.is_match(direct_id) {
             for (key, entry) in &file.users {
-                if entry
-                    .user_id
-                    .as_deref()
-                    .map(|u| u.to_lowercase())
-                    .as_deref()
-                    == Some(direct_id)
-                {
+                if entry.user_id.as_deref().map(str::to_lowercase).as_deref() == Some(direct_id) {
                     return Some((entry.user_id.clone().unwrap(), key.clone()));
                 }
             }
@@ -486,7 +486,7 @@ impl AffinityStore {
         let decay_idle = self.decay_idle_days;
         let decay_interval = self.decay_interval_days;
         let latest_seq = self.latest_seq(&params.user);
-        let is_stale_turn = params.turn_seq.map(|s| s < latest_seq).unwrap_or(false);
+        let is_stale_turn = params.turn_seq.is_some_and(|s| s < latest_seq);
         let seed = params.initial_love_seed;
         let user = params.user.clone();
         let is_master = params.is_master;
@@ -499,17 +499,16 @@ impl AffinityStore {
             .update(|file| {
                 let mut users = file.users.clone();
                 let existing = Self::find_entry_in_users(&users, &user);
-                let current_entry =
-                    existing
-                        .clone()
-                        .map(|(_, e)| e)
-                        .unwrap_or_else(|| AffinityEntry {
-                            user_id: user.id.clone(),
-                            score: Self::seed_score(seed),
-                            notes: String::new(),
-                            last: "1970-01-01T00:00:00.000Z".to_string(),
-                            opted_out: None,
-                        });
+                let current_entry = existing.clone().map_or_else(
+                    || AffinityEntry {
+                        user_id: user.id.clone(),
+                        score: Self::seed_score(seed),
+                        notes: String::new(),
+                        last: "1970-01-01T00:00:00.000Z".to_string(),
+                        opted_out: None,
+                    },
+                    |(_, e)| e,
+                );
 
                 let write_key = Self::resolve_write_key(&users, &user, &target_acct);
                 if let Some((existing_key, _)) = &existing {
@@ -524,8 +523,7 @@ impl AffinityStore {
                     // inline decay (self borrowing 回避のため静的計算)
                     let score = current_entry.score;
                     let last_ms = chrono::DateTime::parse_from_rfc3339(&current_entry.last)
-                        .map(|d| d.timestamp_millis())
-                        .unwrap_or(0);
+                        .map_or(0, |d| d.timestamp_millis());
                     if score == 0 || last_ms <= 0 || now_ms_val <= last_ms {
                         score
                     } else {
@@ -551,8 +549,7 @@ impl AffinityStore {
                 let mut clamped_delta = delta.clamp(min_delta, max_delta);
 
                 let prev_last_ms = chrono::DateTime::parse_from_rfc3339(&current_entry.last)
-                    .map(|d| d.timestamp_millis())
-                    .unwrap_or(0);
+                    .map_or(0, |d| d.timestamp_millis());
                 if !is_master
                     && clamped_delta > 0
                     && prev_last_ms > 0
@@ -630,16 +627,16 @@ impl AffinityStore {
             .update(|file| {
                 let mut users = file.users.clone();
                 let existing = Self::find_entry_in_users(&users, &user);
-                let base = existing
-                    .clone()
-                    .map(|(_, e)| e)
-                    .unwrap_or_else(|| AffinityEntry {
+                let base = existing.clone().map_or_else(
+                    || AffinityEntry {
                         user_id: user.id.clone(),
                         score: Self::seed_score(initial_love_seed),
                         notes: String::new(),
                         last: now_iso(),
                         opted_out: None,
-                    });
+                    },
+                    |(_, e)| e,
+                );
                 let write_key = Self::resolve_write_key(&users, &user, &target_acct);
                 if let Some((existing_key, _)) = &existing {
                     if *existing_key != write_key {
@@ -704,24 +701,23 @@ impl AffinityStore {
 
                 let mut users = file.users.clone();
                 let existing = Self::find_entry_in_users(&users, &user);
-                let base = existing
-                    .clone()
-                    .map(|(_, e)| e)
-                    .unwrap_or_else(|| AffinityEntry {
+                let base = existing.clone().map_or_else(
+                    || AffinityEntry {
                         user_id: user.id.clone(),
                         score: 0,
                         notes: String::new(),
                         last: now_iso(),
                         opted_out: None,
-                    });
+                    },
+                    |(_, e)| e,
+                );
 
                 let decayed_score = if is_master {
                     SCORE_MAX
                 } else {
                     let score = base.score;
                     let last_ms = chrono::DateTime::parse_from_rfc3339(&base.last)
-                        .map(|d| d.timestamp_millis())
-                        .unwrap_or(0);
+                        .map_or(0, |d| d.timestamp_millis());
                     if score == 0 || last_ms <= 0 || now_ms_val <= last_ms {
                         score
                     } else {

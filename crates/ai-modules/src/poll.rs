@@ -282,7 +282,7 @@ impl Module for PollModule {
                 .join("と");
             (
                 Some(format!("{title}アンケートの結果発表です！")),
-                format!("結果は{}票の{}でした！", max_votes, joined),
+                format!("結果は{max_votes}票の{joined}でした！"),
             )
         };
 

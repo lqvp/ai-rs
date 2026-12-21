@@ -120,7 +120,7 @@ fn parse_source_read_span(text: &str) -> Option<SourceReadSpan> {
 
 fn first_line(text: &str) -> String {
     text.lines()
-        .map(|l| l.trim())
+        .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with("URL:"))
         .unwrap_or("")
         .to_string()
@@ -157,9 +157,8 @@ fn requests_integrated_extraction(call: &OpenaiToolCall) -> bool {
     }
     serde_json::from_str::<serde_json::Value>(&call.function.arguments)
         .ok()
-        .and_then(|v| v.get("extractCount").and_then(|c| c.as_i64()))
-        .map(|c| c > 0)
-        .unwrap_or(false)
+        .and_then(|v| v.get("extractCount").and_then(serde_json::Value::as_i64))
+        .is_some_and(|c| c > 0)
 }
 
 pub struct WebToolContext {
@@ -280,7 +279,7 @@ impl WebToolContext {
         let parts: Vec<String> = if content.contains(KAGI_EXTRACT_PAGE_SEPARATOR) {
             content
                 .split(KAGI_EXTRACT_PAGE_SEPARATOR)
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect()
         } else if split_numbered_entries {
             // 番号付きエントリ境界で分割 (TS parity — \n\n(?=boundary) と同等)。
@@ -448,15 +447,13 @@ impl WebToolContext {
         };
         let max_characters = args
             .get("maxCharacters")
-            .and_then(|m| m.as_u64())
-            .map(|m| m as usize)
-            .unwrap_or(4000)
+            .and_then(serde_json::Value::as_u64)
+            .map_or(4000, |m| m as usize)
             .clamp(1, 8000);
         let query = args
             .get("query")
             .and_then(|q| q.as_str())
-            .map(|q| q.trim())
-            .unwrap_or("");
+            .map_or("", str::trim);
         if !query.is_empty() {
             let lower = source.content.to_lowercase();
             if let Some(index) = lower.find(&query.to_lowercase()) {
@@ -482,9 +479,8 @@ impl WebToolContext {
         }
         let offset = args
             .get("offset")
-            .and_then(|o| o.as_u64())
-            .map(|o| o as usize)
-            .unwrap_or(0);
+            .and_then(serde_json::Value::as_u64)
+            .map_or(0, |o| o as usize);
         if offset >= source.content.len() {
             return format!(
                 "sourceId {} has no more content at offset {}.",
@@ -525,8 +521,7 @@ pub fn compact_old_tool_messages(messages: &mut [OpenaiMessage], keep_full: usiz
                 } if !tc.is_empty()
             )
         })
-        .map(|i| i as i64)
-        .unwrap_or(-1);
+        .map_or(-1, |i| i as i64);
     let boundary = if last_tool_call_index == -1 {
         messages.len()
     } else {

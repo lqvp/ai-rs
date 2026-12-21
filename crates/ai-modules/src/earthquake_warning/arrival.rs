@@ -219,7 +219,7 @@ pub fn render_eew_arrival_map(
     let km_per_px_y = {
         // ビューポートの緯度スパンから縮尺を推定
         let lat_span = vp.max_lat - vp.min_lat;
-        (lat_span * KM_PER_DEG_LAT) / map_h as f64
+        (lat_span * KM_PER_DEG_LAT) / f64::from(map_h)
     };
     for (i, radius) in s_rings.iter().enumerate() {
         if *radius < 1.0 {
@@ -372,7 +372,7 @@ pub fn render_eew_arrival_map(
                     break;
                 }
                 canvas.draw_text(
-                    &format!("{region}  震度{:.1}程度", inten),
+                    &format!("{region}  震度{inten:.1}程度"),
                     side_x,
                     sy + 4.0,
                     13.0,
