@@ -219,8 +219,8 @@ async fn connection_manager(
         if *inner.state.read().await == ConnState::Closed {
             return;
         }
-        let mut connected_once = false;
-        match run_connection(&url, &mut out_rx, &inner, &mut connected_once).await {
+        let connected_at = std::time::Instant::now();
+        match run_connection(&url, &mut out_rx, &inner).await {
             Ok(()) => {
                 debug!("websocket connection closed cleanly");
             }
@@ -228,9 +228,11 @@ async fn connection_manager(
                 warn!("websocket error: {e}");
             }
         }
-        if connected_once {
-            // 一度でも接続に成功したらバックオフ回数をリセットする。
-            // 成功後も attempt が増え続けると、以降の再接続が常に最大遅延になる。
+        // 接続が安定して生存していた場合だけバックオフ回数をリセットする。
+        // accept 直後に close するサーバ (認証拒否・LB フラップ) だと
+        // 毎回リセットされて最小遅延のまま無限に殴り続けるため、
+        // 接続確立だけではリセットしない。
+        if connected_at.elapsed() >= std::time::Duration::from_secs(30) {
             attempt = 0;
         }
         *inner.state.write().await = ConnState::Reconnecting;
@@ -248,13 +250,11 @@ async fn run_connection(
     url: &str,
     out_rx: &mut mpsc::UnboundedReceiver<Value>,
     inner: &Arc<Inner>,
-    connected_once: &mut bool,
 ) -> Result<(), StreamError> {
     let (ws, _) = tokio_tungstenite::connect_async(url).await?;
     let (mut write, mut read) = ws.split();
 
     *inner.state.write().await = ConnState::Connected;
-    *connected_once = true;
 
     // バッファの再送
     // バッファ内の connect は下の pools 再送と重複しうるため、ID を記録して
