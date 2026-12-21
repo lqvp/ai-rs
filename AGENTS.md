@@ -72,7 +72,7 @@ cargo build --workspace --release
 ## 地震モジュール規約
 
 - 強震モニタ観測値の利用は `kyoshinEnabled` (default false) で厳格ゲート。公開/連合する bot では有効化禁止 (規約: 観測値の第三者提供不可)
-- 揺れ検知・EEW オーバーレイ投稿は visibility=home + localOnly=true
+- 揺れ検知の投稿は visibility=home + localOnly=true。EEW のマップ付き投稿は連合してよい (ユーザー判断 2026-12-21)
 - websocket は wolfx 系5本+P2P。TLS は rustls 必須 (上記ポリシー参照)
 
 ## 本番運用 (stick)

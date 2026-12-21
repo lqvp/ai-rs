@@ -269,25 +269,10 @@ async fn post_note_with_file(
     reply_id: Option<String>,
     file_id: Option<String>,
 ) -> Result<String, String> {
-    post_note_with_file_policy(ctx, text, reply_id, file_id, None, None).await
-}
-
-/// 公開範囲を指定して画像付きノートを投稿する。
-/// EEW のオーバーレイ投稿は AGENTS.md の規約により home + localOnly を強制する。
-async fn post_note_with_file_policy(
-    ctx: &ModuleContext,
-    text: &str,
-    reply_id: Option<String>,
-    file_id: Option<String>,
-    visibility: Option<String>,
-    local_only: Option<bool>,
-) -> Result<String, String> {
     ctx.runtime
         .api
         .create_note(ai_misskey::CreateNote {
             text: Some(text.to_string()),
-            visibility,
-            local_only,
             reply_id,
             file_ids: file_id.map(|f| vec![f]),
             ..Default::default()
@@ -295,23 +280,6 @@ async fn post_note_with_file_policy(
         .await
         .map(|n| n.id)
         .map_err(|e| e.to_string())
-}
-
-/// EEW の続報・最終報・取消を home + localOnly で投稿する (AGENTS.md 規約)。
-async fn post_eew_note(
-    ctx: &ModuleContext,
-    text: &str,
-    reply_id: Option<String>,
-) -> Result<String, String> {
-    post_note_with_file_policy(
-        ctx,
-        text,
-        reply_id,
-        None,
-        Some("home".to_string()),
-        Some(true),
-    )
-    .await
 }
 
 /// 計測値を home+localOnly の独立リプライとして投稿する。
@@ -644,18 +612,8 @@ async fn process_new_earthquake(
     let (file_id, perf) = render_and_upload_eew_arrival_map(ctx, data).await;
     let has_image = file_id.is_some();
 
-    // EEW オーバーレイ画像は公開/連合 bot で public にならないよう
-    // home + localOnly で投稿する (AGENTS.md 規約)。画像を伴わない
-    // テキストのみの初報は従来どおり設定に委ねる。
-    let (visibility, local_only) = if has_image {
-        (Some("home".to_string()), Some(true))
-    } else {
-        (None, None)
-    };
     let post_start = std::time::Instant::now();
-    match post_note_with_file_policy(ctx, &final_message, None, file_id, visibility, local_only)
-        .await
-    {
+    match post_note_with_file(ctx, &final_message, None, file_id).await {
         Ok(post_id) => {
             let post_ms = post_start.elapsed().as_millis() as u64;
             let total_ms = started.elapsed().as_millis() as u64;
@@ -722,7 +680,7 @@ async fn process_update_report(
         None
     };
 
-    match post_eew_note(ctx, &message, reply_id).await {
+    match post_note(ctx, &message, reply_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             st.persisted.last_earthquake_data.insert(
@@ -760,7 +718,7 @@ async fn process_cancellation(
         None
     };
 
-    match post_eew_note(ctx, &message, reply_id).await {
+    match post_note(ctx, &message, reply_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             if let Some(event) = st.persisted.active_events.get_mut(&data.event_id) {
@@ -791,7 +749,7 @@ async fn process_final_report(
         None
     };
 
-    match post_eew_note(ctx, &message, reply_id).await {
+    match post_note(ctx, &message, reply_id).await {
         Ok(post_id) => {
             let mut st = state.lock().await;
             st.persisted.last_earthquake_data.insert(
