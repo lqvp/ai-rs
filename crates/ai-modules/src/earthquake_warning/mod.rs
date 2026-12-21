@@ -94,6 +94,9 @@ pub struct EarthquakeInfoEvent {
     /// 震源・震度情報の発生分+震源地キー。同分同震源の衝突検出に使う
     #[serde(rename = "detailKey", default)]
     pub detail_key: String,
+    /// initialPostId がこのイベントの Wolfx fallback 投稿と確定しているか
+    #[serde(rename = "directPost", default)]
+    pub direct_post: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -963,6 +966,7 @@ fn apply_earthquake_info_baseline(
                         .as_ref()
                         .map_or_else(String::new, |e| e.detail_key.clone())
                 },
+                direct_post: existing.as_ref().is_some_and(|e| e.direct_post),
             },
         );
     }
@@ -1159,9 +1163,6 @@ fn earthquake_info_detail_key(event: &EarthquakeInfoEvent) -> Option<String> {
     // signature は [title,time_full,location,...] の順で作られる。
     let signature: serde_json::Value = serde_json::from_str(&event.signature).ok()?;
     let values = signature.as_array()?;
-    if values.first().and_then(serde_json::Value::as_str) != Some("震源・震度情報") {
-        return None;
-    }
     let time = values.get(1)?.as_str()?;
     let location = values.get(2)?.as_str()?;
     if earthquake_minute_digits(time).len() != 12 || location.is_empty() {
@@ -1395,11 +1396,9 @@ async fn run_wolfx_info_fallback(
                         last_update: now,
                         fallback_pending_signature: None,
                         detail_key,
+                        direct_post: true,
                     },
                 );
-                st.persisted
-                    .detailed_earthquake_posts
-                    .insert(format!("event:{}", entry.event_id), post_id.clone());
                 if entry.title == "震源・震度情報" {
                     let detail_key =
                         earthquake_minute_location_key(wolfx_entry_time(&entry), &entry.location);
@@ -1425,10 +1424,8 @@ async fn run_wolfx_info_fallback(
                     let now = now_ms();
                     event.initial_post_id = Some(post_id.clone());
                     event.last_update = now;
+                    event.direct_post = true;
                     changed = true;
-                    st.persisted
-                        .detailed_earthquake_posts
-                        .insert(format!("event:{}", entry.event_id), post_id.clone());
                     if entry.title == "震源・震度情報" {
                         let detail_key = earthquake_minute_location_key(
                             wolfx_entry_time(&entry),
@@ -1530,6 +1527,7 @@ async fn process_earthquake_info_entry(
                         .as_ref()
                         .map_or_else(String::new, |e| e.detail_key.clone())
                 },
+                direct_post: existing.as_ref().is_some_and(|e| e.direct_post),
             },
         );
         persist_state(ctx, &st).await;
@@ -2456,16 +2454,22 @@ fn find_jma_xml_reply_target(
             }
         }
         if let Some(info) = st.persisted.earthquake_info_events.get(event_id) {
+            let detail_key = earthquake_info_detail_key(info);
+            let ambiguous = detail_key
+                .as_deref()
+                .is_some_and(|key| detail_key_collision_exists(st, key));
             if let Some(post) = &info.initial_post_id {
-                return Some(post.clone());
+                if info.direct_post || !ambiguous {
+                    return Some(post.clone());
+                }
             }
-        }
-        if let Some(post) = st
-            .persisted
-            .detailed_earthquake_posts
-            .get(&format!("event:{event_id}"))
-        {
-            return Some(post.clone());
+            if !ambiguous {
+                if let Some(key) = detail_key {
+                    if let Some(post) = st.persisted.detailed_earthquake_posts.get(&key) {
+                        return Some(post.clone());
+                    }
+                }
+            }
         }
     }
     if let (Some(origin), Some(hypo)) = (origin_time, hypocenter_name) {
@@ -3764,8 +3768,19 @@ mod tests {
                 event_id.into(),
                 EarthquakeInfoEvent {
                     event_id: event_id.into(),
+                    signature: if event_id == "event-b" {
+                        serde_json::json!(["震源・震度情報", "2026/12/21 15:54:00", "千葉県東方沖"])
+                            .to_string()
+                    } else {
+                        String::new()
+                    },
                     initial_post_id: Some(post_id.into()),
-                    detail_key: detail_key.clone(),
+                    detail_key: if event_id == "event-a" {
+                        detail_key.clone()
+                    } else {
+                        String::new()
+                    },
+                    direct_post: event_id == "event-a",
                     ..Default::default()
                 },
             );
@@ -3776,10 +3791,30 @@ mod tests {
         st.persisted
             .detailed_earthquake_posts
             .insert(detail_key.clone(), "post-b".into());
+        let inferred_key = earthquake_minute_location_key("2026/12/21 16:00:00", "房総半島南方沖");
+        st.persisted.earthquake_info_events.insert(
+            "event-c".into(),
+            EarthquakeInfoEvent {
+                event_id: "event-c".into(),
+                detail_key: inferred_key.clone(),
+                ..Default::default()
+            },
+        );
+        st.persisted
+            .detailed_earthquake_posts
+            .insert(inferred_key, "post-c".into());
 
         assert_eq!(
             find_jma_xml_reply_target(&st, Some("event-a"), None, None),
             Some("post-a".into())
+        );
+        assert_eq!(
+            find_jma_xml_reply_target(&st, Some("event-b"), None, None),
+            None
+        );
+        assert_eq!(
+            find_jma_xml_reply_target(&st, Some("event-c"), None, None),
+            Some("post-c".into())
         );
         assert_eq!(
             find_jma_xml_reply_target(&st, None, Some("2026/12/21 15:54:00"), Some("千葉県東方沖")),
