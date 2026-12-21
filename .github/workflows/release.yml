@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'Cargo.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version_changed: ${{ steps.check.outputs.changed }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Get version change
+        id: check
+        run: |
+          CURRENT_VERSION=$(git show HEAD^:Cargo.toml 2>/dev/null | grep -m1 '^version = ' | cut -d'"' -f2 || echo "")
+          NEW_VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+
+          if [ "$CURRENT_VERSION" != "$NEW_VERSION" ] && [ -n "$NEW_VERSION" ]; then
+            if git ls-remote --tags origin | grep -q "refs/tags/v$NEW_VERSION"; then
+              echo "Tag v$NEW_VERSION already exists — skipping"
+              echo "changed=false" >> $GITHUB_OUTPUT
+              echo "version=" >> $GITHUB_OUTPUT
+            else
+              echo "Version changed from $CURRENT_VERSION to $NEW_VERSION"
+              echo "changed=true" >> $GITHUB_OUTPUT
+              echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "No version change detected"
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "version=" >> $GITHUB_OUTPUT
+          fi
+
+  create-release:
+    needs: check-version
+    if: needs.check-version.outputs.version_changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ needs.check-version.outputs.version }}
+    steps:
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.check-version.outputs.version }}
+          name: Release v${{ needs.check-version.outputs.version }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+
+  build-docker:
+    needs: create-release
+    if: needs.create-release.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Trigger Docker Build
+        uses: actions/github-script@v9
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'docker-build.yml',
+              ref: 'master',
+              inputs: {
+                tag: '${{ needs.create-release.outputs.version }}'
+              }
+            });
