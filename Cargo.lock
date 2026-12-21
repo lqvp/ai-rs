@@ -58,7 +58,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "rand 0.9.5",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -74,7 +74,7 @@ name = "ai-misskey"
 version = "0.2.0"
 dependencies = [
  "futures",
- "rand 0.9.5",
+ "rand 0.10.5",
  "regex",
  "reqwest",
  "secrecy",
@@ -105,7 +105,7 @@ dependencies = [
  "futures-util",
  "gif",
  "lindera",
- "rand 0.9.5",
+ "rand 0.10.5",
  "regex",
  "reqwest",
  "serde",
