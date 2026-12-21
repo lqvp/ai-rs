@@ -69,6 +69,9 @@ impl Module for CoreModule {
         let Some(name) = data.get("name").and_then(|v| v.as_str()) else {
             return Ok(ContextResult::Pass);
         };
+        if key != Some(msg.user_id.as_str()) {
+            return Ok(ContextResult::Pass);
+        }
 
         let text = msg.text.as_deref().unwrap_or("");
         let affirmative = text.contains("はい");
