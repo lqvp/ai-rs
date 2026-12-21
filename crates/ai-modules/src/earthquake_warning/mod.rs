@@ -167,7 +167,7 @@ struct PersistedData {
     /// 投稿自体は独立ノートだが、Wolfx fallback 抑止と発生時刻照合に使う
     #[serde(rename = "scalepromptPosts", default)]
     scaleprompt_posts: HashMap<String, Vec<ScalepromptPost>>,
-    /// 報文ごとの描画済み画像ファイル (key = "発生時刻分|kind|識別子|発表時刻分")。
+    /// 報文ごとの描画済み画像ファイル (key = "発生時刻分|kind|識別子|発表時刻秒")。
     /// 同一報文の再送では再描画・再アップロードせず同じ drive file を再利用する
     #[serde(rename = "quakeRenderedFiles", default)]
     quake_rendered_files: HashMap<String, RenderedQuakeFile>,
@@ -411,7 +411,7 @@ async fn render_and_upload_quake_map(
         let issue_digits = data
             .issue
             .as_ref()
-            .map_or(String::new(), |issue| earthquake_minute_digits(&issue.time));
+            .map_or(String::new(), |issue| earthquake_second_digits(&issue.time));
         format!("{digits}|detail|{hypo}|{issue_digits}")
     });
     if let Some(key) = &cache_key {
@@ -1003,6 +1003,10 @@ async fn initialize_earthquake_info_baseline(ctx: &ModuleContext, state: &Arc<Mu
 
 fn earthquake_minute_digits(time: &str) -> String {
     time.chars().filter(char::is_ascii_digit).take(12).collect()
+}
+
+fn earthquake_second_digits(time: &str) -> String {
+    time.chars().filter(char::is_ascii_digit).take(14).collect()
 }
 
 fn p2p_scaleprompt_posted_key(time: &str) -> String {
@@ -1818,7 +1822,7 @@ async fn render_and_upload_scaleprompt_map(
         let issue_digits = data
             .issue
             .as_ref()
-            .map_or(String::new(), |issue| earthquake_minute_digits(&issue.time));
+            .map_or(String::new(), |issue| earthquake_second_digits(&issue.time));
         format!("{digits}|scaleprompt|{first_area}|{issue_digits}")
     });
     if let Some(key) = &cache_key {
@@ -3107,6 +3111,18 @@ mod tests {
         assert_eq!(
             find_matching_scaleprompt_post(&st, &data),
             Some("note2".to_string())
+        );
+    }
+
+    #[test]
+    fn earthquake_second_digits_keeps_correction_precision() {
+        assert_eq!(
+            earthquake_second_digits("2026/12/21 16:59:05"),
+            "20261221165905"
+        );
+        assert_eq!(
+            earthquake_minute_digits("2026/12/21 16:59:05"),
+            "202612211659"
         );
     }
 
