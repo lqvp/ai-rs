@@ -219,8 +219,8 @@ async fn connection_manager(
         if *inner.state.read().await == ConnState::Closed {
             return;
         }
-        let connected_at = std::time::Instant::now();
-        match run_connection(&url, &mut out_rx, &inner).await {
+        let mut established_at = None;
+        match run_connection(&url, &mut out_rx, &inner, &mut established_at).await {
             Ok(()) => {
                 debug!("websocket connection closed cleanly");
             }
@@ -229,10 +229,10 @@ async fn connection_manager(
             }
         }
         // 接続が安定して生存していた場合だけバックオフ回数をリセットする。
-        // accept 直後に close するサーバ (認証拒否・LB フラップ) だと
-        // 毎回リセットされて最小遅延のまま無限に殴り続けるため、
-        // 接続確立だけではリセットしない。
-        if connected_at.elapsed() >= std::time::Duration::from_secs(30) {
+        // accept 直後に close するサーバ (認証拒否・LB フラップ) や
+        // 接続試行自体が長引いて失敗しただけのケースでリセットすると
+        // 最小遅延のまま無限に殴り続けるため、確立後の生存時間で判定する。
+        if established_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
             attempt = 0;
         }
         *inner.state.write().await = ConnState::Reconnecting;
@@ -250,10 +250,12 @@ async fn run_connection(
     url: &str,
     out_rx: &mut mpsc::UnboundedReceiver<Value>,
     inner: &Arc<Inner>,
+    established_at: &mut Option<std::time::Instant>,
 ) -> Result<(), StreamError> {
     let (ws, _) = tokio_tungstenite::connect_async(url).await?;
     let (mut write, mut read) = ws.split();
 
+    *established_at = Some(std::time::Instant::now());
     *inner.state.write().await = ConnState::Connected;
 
     // バッファの再送
