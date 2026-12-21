@@ -88,8 +88,6 @@ pub struct EarthquakeInfoEvent {
     pub initial_post_id: Option<String>,
     #[serde(rename = "lastUpdate", default)]
     pub last_update: i64,
-    #[serde(rename = "suppressedByDetail", default)]
-    pub suppressed_by_detail: bool,
     /// 投稿前の Wolfx fallback signature。再起動時の再予約判定にだけ使う
     #[serde(rename = "fallbackPendingSignature", default)]
     pub fallback_pending_signature: Option<String>,
@@ -925,31 +923,9 @@ fn apply_earthquake_info_baseline(
     if st.has_earthquake_info_baseline {
         return None;
     }
-    let mut detail_key_counts: HashMap<String, usize> = HashMap::new();
-    for entry in entries
-        .iter()
-        .filter(|entry| entry.title == "震源・震度情報")
-    {
-        *detail_key_counts
-            .entry(earthquake_minute_location_key(
-                wolfx_entry_time(entry),
-                &entry.location,
-            ))
-            .or_default() += 1;
-    }
     let mut reschedule = Vec::new();
     for entry in entries {
         let detail_key = earthquake_minute_location_key(wolfx_entry_time(entry), &entry.location);
-        let detail_key_conflicted = detail_key_counts.get(&detail_key).copied().unwrap_or(0) > 1
-            || detail_key_used_by_other_event(st, &detail_key, &entry.event_id);
-        let detail_post_id = if detail_key_conflicted {
-            None
-        } else {
-            st.persisted
-                .detailed_earthquake_posts
-                .get(&detail_key)
-                .cloned()
-        };
         let existing = st
             .persisted
             .earthquake_info_events
@@ -973,9 +949,6 @@ fn apply_earthquake_info_baseline(
                 },
                 initial_post_id: existing.as_ref().and_then(|e| e.initial_post_id.clone()),
                 last_update: existing.as_ref().map_or(now, |e| e.last_update),
-                suppressed_by_detail: existing
-                    .as_ref()
-                    .map_or(detail_post_id.is_some(), |e| e.suppressed_by_detail),
                 fallback_pending_signature: if resume_pending {
                     existing
                         .as_ref()
@@ -1208,17 +1181,6 @@ fn detail_key_collision_exists(st: &EqState, detail_key: &str) -> bool {
             > 1
 }
 
-fn detail_key_used_by_other_event(st: &EqState, detail_key: &str, event_id: &str) -> bool {
-    !detail_key.is_empty()
-        && st
-            .persisted
-            .earthquake_info_events
-            .iter()
-            .any(|(id, event)| {
-                id != event_id && earthquake_info_detail_key(event).as_deref() == Some(detail_key)
-            })
-}
-
 fn should_suppress_wolfx_fallback(
     st: &EqState,
     entry: &WolfxEarthquakeListEntry,
@@ -1247,7 +1209,6 @@ fn is_latest_fallback_sequence(st: &EqState, event_id: &str, seq: u64) -> bool {
 
 fn should_resume_wolfx_fallback(event: &EarthquakeInfoEvent, now: i64) -> bool {
     event.fallback_pending_signature.is_some()
-        && !event.suppressed_by_detail
         && now.saturating_sub(event.last_update) <= WOLFX_INFO_FALLBACK_RESUME_WINDOW_MS
 }
 
@@ -1432,7 +1393,6 @@ async fn run_wolfx_info_fallback(
                         signature: signature.clone(),
                         initial_post_id: Some(post_id.clone()),
                         last_update: now,
-                        suppressed_by_detail: false,
                         fallback_pending_signature: None,
                         detail_key,
                     },
@@ -1562,7 +1522,6 @@ async fn process_earthquake_info_entry(
                 signature: signature.clone(),
                 initial_post_id,
                 last_update: now_ms(),
-                suppressed_by_detail: existing.as_ref().is_some_and(|e| e.suppressed_by_detail),
                 fallback_pending_signature: None,
                 detail_key: if is_detail {
                     detail_key.clone()
