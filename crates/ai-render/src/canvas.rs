@@ -261,6 +261,10 @@ impl Canvas {
 /// '#RRGGBB' / '#RGB' をパース
 pub fn parse_hex(hex: &str) -> Color {
     let h = hex.trim_start_matches('#');
+    // 非 ASCII や長さ不足の文字列でバイト境界スライスが panic しないよう先に弾く。
+    if !h.is_ascii() {
+        return Color::from_rgba8(0, 0, 0, 255);
+    }
     let (r, g, b) = if h.len() == 6 {
         (
             u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
@@ -282,6 +286,15 @@ pub fn parse_hex(hex: &str) -> Color {
 #[cfg(test)]
 mod tests {
     use super::Canvas;
+
+    #[test]
+    fn parse_hex_short_or_unicode_does_not_panic() {
+        let _ = super::parse_hex("");
+        let _ = super::parse_hex("#12");
+        let _ = super::parse_hex("ああ");
+        let _ = super::parse_hex("#ああ");
+        let _ = super::parse_hex("#FF0000");
+    }
 
     #[test]
     fn render_something() {

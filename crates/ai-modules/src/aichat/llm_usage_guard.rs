@@ -90,9 +90,10 @@ impl LlmUsageGuard {
                 normalize_usage_state,
                 false,
             )),
-            max_calls_per_day,
-            max_consecutive_errors,
-            error_backoff_ms: error_backoff_minutes * 60_000,
+            // 負値や 0 をそのまま使うと上限が実質無効・無限バックオフになる。
+            max_calls_per_day: max_calls_per_day.max(1),
+            max_consecutive_errors: max_consecutive_errors.max(1),
+            error_backoff_ms: error_backoff_minutes.max(1) * 60_000,
             enabled,
         }
     }

@@ -1,7 +1,7 @@
 //! url-context.ts の移植。URL プレビューと YouTube URL 収集。
 
 use super::types::{AiChat, TimelineContext};
-use super::web::private_url::is_private_url;
+use super::web::private_url::is_allowed_public_url;
 
 pub const MAX_URLS_PER_TURN: usize = 3;
 pub const URL_PATTERN: &str = r"(https?://[a-zA-Z0-9!?/+_~=:;.,*&@#$%'-]+)";
@@ -103,7 +103,7 @@ pub async fn collect_url_info(ai_chat: &AiChat, server_host: &str) -> UrlPreview
             continue;
         }
 
-        if is_private_url(url) {
+        if !is_allowed_public_url(url) {
             continue;
         }
         let result = fetch_url_preview(server_host, url).await;

@@ -76,6 +76,14 @@ fn resolve_string(s: &str, root: &toml::Value) -> Result<Option<String>, String>
         };
         out = out.replace(whole, &replacement);
     }
+    // 参照先の値がさらに参照を含む場合 (循環参照など) は、リテラルのまま
+    // 残さずエラーにする。放置すると token が "${config:...}" のまま使われ、
+    // 原因の分かりにくい 401 リトライになる。
+    if REF_RE.is_match(&out) {
+        return Err(format!(
+            "unresolved reference after expansion in `{s}` (cycle or nested reference)"
+        ));
+    }
     Ok(Some(out))
 }
 

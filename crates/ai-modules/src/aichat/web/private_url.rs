@@ -54,6 +54,11 @@ fn is_private_ipv4(octets: &[u32]) -> bool {
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 168)
         || (a == 169 && b == 254)
+        // CGNAT (RFC 6598) / ベンチマーク / 予約・マルチキャスト
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 192 && b == 0)
+        || a >= 224
 }
 
 fn is_private_ipv6(normalized: &str) -> bool {
@@ -67,6 +72,9 @@ fn is_private_ipv6(normalized: &str) -> bool {
         || (0xfe80..=0xfebf).contains(&first_hextet)
         || normalized.to_lowercase().starts_with("fc")
         || normalized.to_lowercase().starts_with("fd")
+        || normalized.to_lowercase().starts_with("64:ff9b:")
+        || normalized.to_lowercase().starts_with("2001:db8:")
+        || normalized.to_lowercase().starts_with("::ffff:0:")
 }
 
 /// プライベート/ローカルURLか (TS parity — SSRF防止)
@@ -100,6 +108,21 @@ pub fn is_private_url(url: &str) -> bool {
     is_private_ipv6(normalized)
 }
 
+/// 外部へ取得を依頼してよい URL か。スキーム・ホストの存在・プライベート
+/// アドレスをまとめて検証する (DNS 再結合までは解決しない)。
+pub fn is_allowed_public_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return false;
+    }
+    !is_private_url(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +136,10 @@ mod tests {
         assert!(is_private_url("http://[::1]/x"));
         assert!(!is_private_url("https://example.com/x"));
         assert!(!is_private_url("https://8.8.8.8/x"));
+        assert!(is_private_url("http://100.64.0.1/x"));
+        assert!(is_private_url("http://[64:ff9b::7f00:1]/x"));
+        assert!(!is_allowed_public_url("file:///etc/passwd"));
+        assert!(!is_allowed_public_url("http://2130706433/"));
+        assert!(is_allowed_public_url("https://example.com/x"));
     }
 }

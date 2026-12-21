@@ -367,11 +367,12 @@ pub async fn gen_text_by_openai_detailed(
             max_rounds: provider.max_rounds,
             include_memory_tools: provider.include_memory_tools,
             extra_tools: {
-                let mut specs = provider
-                    .mcp_runtime
-                    .as_ref()
-                    .map_or_default(|m| m.get_tool_specs());
-                specs.extend(provider.capability_specs.clone());
+                // TS 版と同じ順序 (module capability → MCP)。128 件上限で
+                // 切り捨てられた場合に書き込み capability が消えるのを防ぐ。
+                let mut specs = provider.capability_specs.clone();
+                if let Some(mcp) = provider.mcp_runtime.as_ref() {
+                    specs.extend(mcp.get_tool_specs());
+                }
                 specs
             },
         },

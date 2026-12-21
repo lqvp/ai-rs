@@ -282,17 +282,26 @@ async fn on_game_ended(ctx: &ModuleContext, user: &types::ReversiUser) {
         .format("%Y-%m-%d")
         .to_string();
 
-    let friend = ai_core::Friend::create(
-        &ctx.runtime.store,
-        ai_store::models::FriendUser {
-            id: user.id.clone(),
-            username: user.username.clone(),
-            name: user.name.clone(),
-            host: None,
-            birthday: None,
-        },
-    )
-    .await;
+    // 既存の friend があればそれをロードする。TS 版の new Friend({ user }) は
+    // 既存ドキュメントを保持する upsert であり、毎回 create で上書きすると
+    // love・呼び名・perModulesData が失われる。
+    let friend = match ai_core::Friend::load(&ctx.runtime.store, &user.id).await {
+        Ok(Some(f)) => Ok(f),
+        Ok(None) => {
+            ai_core::Friend::create(
+                &ctx.runtime.store,
+                ai_store::models::FriendUser {
+                    id: user.id.clone(),
+                    username: user.username.clone(),
+                    name: user.name.clone(),
+                    host: None,
+                    birthday: None,
+                },
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
     let Ok(mut friend) = friend else { return };
 
     // TS parity: perModulesData は json 直操作

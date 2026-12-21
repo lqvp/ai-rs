@@ -54,9 +54,16 @@ pub fn import_memory_json(conn: &Connection, path: &Path) -> Result<MigrationSum
                 continue;
             }
             tx.execute(
-                "INSERT OR REPLACE INTO friends
+                "INSERT INTO friends
                  (user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   user_json = excluded.user_json,
+                   love = excluded.love,
+                   married = excluded.married,
+                   name = excluded.name,
+                   last_interacted_at = excluded.last_interacted_at,
+                   per_modules_data_json = excluded.per_modules_data_json",
                 rusqlite::params![
                     user_id,
                     user.to_string(),

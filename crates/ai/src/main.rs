@@ -251,6 +251,7 @@ fn note_to_message(body: &serde_json::Value, self_id: Option<&str>) -> Option<Me
         user_id: user.id,
         username: user.username,
         host: user.host,
+        birthday: user.birthday,
         text: note.text,
         is_chat: false,
         reply_id: note.reply_id,

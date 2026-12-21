@@ -1,5 +1,7 @@
 //! utils/kagi.ts の移植。Kagi API 検索/抽出/FastGPT/要約。
 
+use super::private_url::is_allowed_public_url;
+
 const KAGI_TIMEOUT_SECS: u64 = 30;
 const KAGI_LLM_TIMEOUT_SECS: u64 = 120;
 const KAGI_V1_ENDPOINT: &str = "https://kagi.com/api/v1";
@@ -29,8 +31,8 @@ fn clamp_extract_count(value: Option<usize>) -> usize {
 }
 
 fn truncate(value: &str, max: usize) -> String {
-    if value.len() > max {
-        format!("{}...", &value[..max])
+    if value.chars().count() > max {
+        format!("{}...", crate::util::truncate_chars(value, max))
     } else {
         value.to_string()
     }
@@ -322,6 +324,13 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
     if urls.is_empty() {
         return "Error: kagi extract requires at least one URL.".to_string();
     }
+    for url in urls {
+        if !is_allowed_public_url(url) {
+            return format!(
+                "Error: kagi extract only accepts public http/https URLs (rejected: {url})."
+            );
+        }
+    }
     let max_characters =
         clamp_max_characters(options.max_characters, KAGI_DEFAULT_READ_MAX_CHARACTERS);
     let max_total_characters = clamp_max_characters(
@@ -484,6 +493,11 @@ pub async fn kagi_summarize(url: &str, api_key: &Option<String>) -> String {
         return "Error: kagi summarize requires an apiKey (configure [integrations.kagi].apiKey)."
             .to_string();
     };
+    if !is_allowed_public_url(url) {
+        return format!(
+            "Error: kagi summarize only accepts public http/https URLs (rejected: {url})."
+        );
+    }
     let result = client(KAGI_LLM_TIMEOUT_SECS)
         .post(format!("{KAGI_V0_ENDPOINT}/summarize"))
         .headers(v1_headers())
@@ -522,4 +536,16 @@ pub async fn kagi_summarize(url: &str, api_key: &Option<String>) -> String {
         "URL: {url}\n{}",
         truncate(output, KAGI_DEFAULT_READ_MAX_CHARACTERS)
     )
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_japanese_does_not_panic() {
+        let value = "あ".repeat(500);
+        let out = truncate(&value, 100);
+        assert_eq!(out.chars().count(), 103);
+    }
 }

@@ -103,34 +103,48 @@ impl Bot {
             let user_id = msg.user_id.clone();
             let username = msg.username.clone();
             let host = msg.host.clone();
-            let res = store
+            let birthday = msg.birthday.clone();
+            let birthday_for_update = birthday.clone();
+            match store
                 .update_friend(&user_id, move |doc| {
                     doc.last_interacted_at = now;
+                    if let Some(b) = birthday_for_update {
+                        doc.user.birthday = Some(b);
+                    }
                 })
-                .await;
-            if let Ok(Some(())) = res {
-            } else {
-                // 未登録なら作成
-                let doc = ai_store::models::FriendDoc {
-                    user_id: user_id.clone(),
-                    user: ai_store::models::FriendUser {
-                        id: user_id,
-                        username,
-                        host,
+                .await
+            {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    // 未登録なら作成 (update_friend の Err と混同しない)
+                    let doc = ai_store::models::FriendDoc {
+                        user_id: user_id.clone(),
+                        user: ai_store::models::FriendUser {
+                            id: user_id,
+                            username,
+                            host,
+                            name: None,
+                            birthday,
+                        },
+                        love: 0,
+                        married: false,
                         name: None,
-                        birthday: None,
-                    },
-                    love: 0,
-                    married: false,
-                    name: None,
-                    last_interacted_at: now,
-                    per_modules_data: None,
-                    today_love_increments: 0,
-                    last_love_incremented_at: None,
-                    transfer_code: None,
-                    reversi_strength: None,
-                };
-                let _ = store.save_friend(&doc).await;
+                        last_interacted_at: now,
+                        per_modules_data: None,
+                        today_love_increments: 0,
+                        last_love_incremented_at: None,
+                        transfer_code: None,
+                        reversi_strength: None,
+                    };
+                    if let Err(e) = store.save_friend(&doc).await {
+                        tracing::warn!(error = %e, "failed to create friend");
+                    }
+                }
+                Err(e) => {
+                    // 一時的な DB エラーで既存 friend を love=0 の初期値で
+                    // 上書きしない。次回のメンションで再試行する。
+                    tracing::warn!(error = %e, "failed to update friend");
+                }
             }
         }
 
@@ -288,10 +302,27 @@ impl Bot {
             .collect();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut ticks = 0u64;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
                         let now = chrono::Utc::now().timestamp_millis();
+                        ticks += 1;
+                        // 期限切れ context の物理削除は起動時だけだと増え続けるため、
+                        // 5分間隔で定期的にも掃除する (読み出し側の expires_at 条件と併用)。
+                        if ticks.is_multiple_of(60) {
+                            let cleanup_now = now;
+                            let _ = runtime
+                                .store
+                                .exec(move |conn| {
+                                    conn.execute(
+                                        "DELETE FROM contexts WHERE expires_at IS NOT NULL AND expires_at < ?1",
+                                        [cleanup_now],
+                                    )?;
+                                    Ok(())
+                                })
+                                .await;
+                        }
                         let Ok(due) = runtime.store.due_timers(now).await else { continue };
                         for timer in due {
                             let _ = runtime.store.delete_timer(&timer.id).await;

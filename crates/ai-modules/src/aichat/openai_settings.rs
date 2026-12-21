@@ -39,10 +39,17 @@ pub fn resolve_openai_settings(ctx: &ModuleContext) -> OpenaiSettings {
         api_url: build_chat_completions_url(&base_url),
         api_key: conf.and_then(|c| c.api_key.clone()),
         temperature: conf.and_then(|c| c.temperature),
-        max_tokens: conf.and_then(|c| c.max_tokens).map(|v| v as u32),
+        // 負値や 0 を as u32 で巨大値に変換しない (設定ミスで上限が
+        // 実質無制限になるのを防ぐ)。
+        max_tokens: conf
+            .and_then(|c| c.max_tokens)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0),
         timeout_ms: conf
             .and_then(|c| c.timeout_ms)
-            .map_or(DEFAULT_TIMEOUT_MS, |v| v as u64),
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_TIMEOUT_MS),
     }
 }
 

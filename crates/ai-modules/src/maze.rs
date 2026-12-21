@@ -185,65 +185,71 @@ pub fn gen_maze(seed: &str, complexity: Option<MazeComplexity>) -> Vec<Vec<CellT
     }
 
     fn digg_from(
-        maze: &mut Vec<Vec<CellType>>,
+        maze: &mut [Vec<CellType>],
         rand: &mut UhePrng,
         straight_mode: bool,
         straightness: u32,
-        x: i64,
-        y: i64,
-        prev_dir: Option<Dir>,
+        mut x: i64,
+        mut y: i64,
+        mut prev_dir: Option<Dir>,
     ) {
-        let up = check_diggable(maze, x, y, Dir::Top);
-        let right = check_diggable(maze, x, y, Dir::Right);
-        let down = check_diggable(maze, x, y, Dir::Bottom);
-        let left = check_diggable(maze, x, y, Dir::Left);
+        // 再帰で 100x100 の迷路を掘るとスタックオーバーフローするため、
+        // 同じ一本道探索をループで実装する (探索の分岐は元々ない)。
+        loop {
+            let up = check_diggable(maze, x, y, Dir::Top);
+            let right = check_diggable(maze, x, y, Dir::Right);
+            let down = check_diggable(maze, x, y, Dir::Bottom);
+            let left = check_diggable(maze, x, y, Dir::Left);
 
-        if !up && !right && !down && !left {
-            return;
-        }
+            if !up && !right && !down && !left {
+                return;
+            }
 
-        let mut dirs = Vec::new();
-        if up {
-            dirs.push(Dir::Top);
-        }
-        if right {
-            dirs.push(Dir::Right);
-        }
-        if down {
-            dirs.push(Dir::Bottom);
-        }
-        if left {
-            dirs.push(Dir::Left);
-        }
+            let mut dirs = Vec::new();
+            if up {
+                dirs.push(Dir::Top);
+            }
+            if right {
+                dirs.push(Dir::Right);
+            }
+            if down {
+                dirs.push(Dir::Bottom);
+            }
+            if left {
+                dirs.push(Dir::Left);
+            }
 
-        let dir = if straight_mode && rand.rand(straightness) != 0 {
-            if let Some(pd) = prev_dir {
-                if dirs.contains(&pd) {
-                    pd
+            let dir = if straight_mode && rand.rand(straightness) != 0 {
+                if let Some(pd) = prev_dir {
+                    if dirs.contains(&pd) {
+                        pd
+                    } else {
+                        dirs[rand.rand(dirs.len() as u32) as usize]
+                    }
                 } else {
                     dirs[rand.rand(dirs.len() as u32) as usize]
                 }
             } else {
                 dirs[rand.rand(dirs.len() as u32) as usize]
-            }
-        } else {
-            dirs[rand.rand(dirs.len() as u32) as usize]
-        };
+            };
 
-        maze[x as usize][y as usize] = digg_result(maze[x as usize][y as usize], dir).unwrap();
+            maze[x as usize][y as usize] = digg_result(maze[x as usize][y as usize], dir).unwrap();
 
-        let (nx, ny, fill) = match dir {
-            Dir::Top => (x, y - 1, Bottom),
-            Dir::Right => (x + 1, y, Left),
-            Dir::Bottom => (x, y + 1, Top),
-            Dir::Left => (x - 1, y, Right),
-        };
-        maze[nx as usize][ny as usize] = if maze[nx as usize][ny as usize] == Empty {
-            fill
-        } else {
-            Cross
-        };
-        digg_from(maze, rand, straight_mode, straightness, nx, ny, Some(dir));
+            let (nx, ny, fill) = match dir {
+                Dir::Top => (x, y - 1, Bottom),
+                Dir::Right => (x + 1, y, Left),
+                Dir::Bottom => (x, y + 1, Top),
+                Dir::Left => (x - 1, y, Right),
+            };
+            maze[nx as usize][ny as usize] = if maze[nx as usize][ny as usize] == Empty {
+                fill
+            } else {
+                Cross
+            };
+            x = nx;
+            y = ny;
+            prev_dir = Some(dir);
+        }
     }
 
     // start digg
@@ -254,6 +260,9 @@ pub fn gen_maze(seed: &str, complexity: Option<MazeComplexity>) -> Vec<Vec<CellT
                 non_void.push((x, y));
             }
         }
+    }
+    if non_void.is_empty() {
+        return maze;
     }
     let origin = non_void[rand.rand(non_void.len() as u32) as usize];
     digg_from(
@@ -275,6 +284,11 @@ pub fn gen_maze(seed: &str, complexity: Option<MazeComplexity>) -> Vec<Vec<CellT
                     non_empty.push((x, y));
                 }
             }
+        }
+        // 掘れるセルが無いのに Empty が残っていると無限ループになるため、
+        // その場合は打ち切る (異常系でもハングさせない)。
+        if non_empty.is_empty() {
+            break;
         }
         let pos = non_empty[rand.rand(non_empty.len() as u32) as usize];
         digg_from(

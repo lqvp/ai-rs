@@ -252,6 +252,9 @@ impl Projection {
 
 fn parse_hex_color(hex: &str) -> Color {
     let h = hex.trim_start_matches('#');
+    if !h.is_ascii() || h.len() < 6 {
+        return Color::from_rgba8(0, 0, 0, 255);
+    }
     let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(0);
     let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(0);
     let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(0);
@@ -363,6 +366,9 @@ pub fn fill_region_at(
     oy: f32,
 ) {
     let h = hex.trim_start_matches('#');
+    if !h.is_ascii() || h.len() < 6 {
+        return;
+    }
     let color = Color::from_rgba8(
         u8::from_str_radix(&h[0..2], 16).unwrap_or(0),
         u8::from_str_radix(&h[2..4], 16).unwrap_or(0),

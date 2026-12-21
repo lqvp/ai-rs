@@ -34,6 +34,13 @@ pub fn validate_earthquake_data(data: &serde_json::Value) -> bool {
     {
         return false;
     }
+    // 空の EventID は全 EEW が同一イベントに集約されてしまうため拒否する。
+    if record["EventID"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return false;
+    }
 
     let magnitude = record.get("Magnitude").or_else(|| record.get("Magunitude"));
     let magnitude_valid = magnitude

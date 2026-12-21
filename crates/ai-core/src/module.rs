@@ -69,6 +69,8 @@ pub struct Message {
     pub user_id: String,
     pub username: String,
     pub host: Option<String>,
+    /// Misskey ユーザーの誕生日 (YYYY-MM-DD)。friend 作成時の初期値に使う。
+    pub birthday: Option<String>,
     pub text: Option<String>,
     pub is_chat: bool,
     pub reply_id: Option<String>,

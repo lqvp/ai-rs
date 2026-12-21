@@ -295,6 +295,7 @@ fn parse_embedded_json_tool_calls(content: &str) -> ParseToolCallsResult {
     let mut matches: Vec<Entry> = Vec::new();
     let mut fallback_index = 0usize;
     let mut scan_index = 0usize;
+    let fence_open = regex::Regex::new(r"^[ \t]{0,3}`{3,}[^\r\n`]*\r?$").unwrap();
 
     while scan_index < content.len() {
         let Some(json_start) = content[scan_index..].find('{').map(|i| i + scan_index) else {
@@ -308,7 +309,6 @@ fn parse_embedded_json_tool_calls(content: &str) -> ParseToolCallsResult {
                     .rfind('\n')
                     .map_or(0, |i| i + 1);
                 let preceding_line = content[line_start..json_start].trim_end_matches(['\r', '\n']);
-                let fence_open = regex::Regex::new(r"^[ \t]{0,3}`{3,}[^\r\n`]*\r?$").unwrap();
                 if fence_open.is_match(preceding_line)
                     && is_opening_fence_line_at(content, line_start)
                 {

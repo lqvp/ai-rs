@@ -158,7 +158,8 @@ pub fn retrieve_relevant_memories(
         if diff == 0.0 {
             b.last_confirmed_at.cmp(&a.last_confirmed_at)
         } else {
-            diff.partial_cmp(&0.0).unwrap()
+            // スコアが NaN になってもソートで panic させない。
+            diff.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
         }
     };
 

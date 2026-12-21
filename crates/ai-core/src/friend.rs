@@ -31,6 +31,21 @@ impl Friend {
         store: &Store,
         user: ai_store::models::FriendUser,
     ) -> Result<Self, StoreError> {
+        // TS 版の new Friend({ user }) は既存ドキュメントを保持する upsert。
+        // 既存行がある場合はユーザー情報だけ更新し、love/name/perModulesData を
+        // 初期値で上書きしない。
+        if store.get_friend(&user.id).await?.is_some() {
+            let user_for_update = user.clone();
+            let updated = store
+                .update_friend(&user.id, move |doc| {
+                    doc.user = user_for_update;
+                    Some(doc.clone())
+                })
+                .await?;
+            if let Some(Some(doc)) = updated {
+                return Ok(Self::new(doc, store.clone()));
+            }
+        }
         let doc = FriendDoc {
             user_id: user.id.clone(),
             user,
@@ -151,63 +166,106 @@ impl Friend {
     /// 親愛度を上げる。1 日 3 まで、上限 100 (TS 版 incLove)。
     pub async fn inc_love(&mut self, amount: i64) -> Result<(), StoreError> {
         let today = today_date_key();
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                if doc.last_love_incremented_at.as_deref() != Some(&today) {
+                    doc.today_love_increments = 0;
+                }
 
-        if self.doc.last_love_incremented_at.as_deref() != Some(&today) {
-            self.doc.today_love_increments = 0;
+                // 1 日に上げられる親愛度は最大 3
+                if doc.last_love_incremented_at.as_deref() == Some(&today)
+                    && doc.today_love_increments >= 3
+                {
+                    return None;
+                }
+
+                doc.love += amount;
+                if doc.love > 100 {
+                    doc.love = 100;
+                }
+
+                doc.last_love_incremented_at = Some(today);
+                doc.today_love_increments += amount;
+                Some(doc.clone())
+            })
+            .await?;
+        if let Some(Some(doc)) = updated {
+            self.doc = doc;
+            tracing::info!("💗 {} +{}", self.doc.user_id, amount);
         }
-
-        // 1 日に上げられる親愛度は最大 3
-        if self.doc.last_love_incremented_at.as_deref() == Some(&today)
-            && self.doc.today_love_increments >= 3
-        {
-            return Ok(());
-        }
-
-        self.doc.love += amount;
-        if self.doc.love > 100 {
-            self.doc.love = 100;
-        }
-
-        self.doc.last_love_incremented_at = Some(today);
-        self.doc.today_love_increments += amount;
-        self.save().await?;
-        tracing::info!("💗 {} +{}", self.doc.user_id, amount);
         Ok(())
     }
 
     /// 親愛度を下げる。MAX なら下げない、下限 -30、マイナスで名前を忘れる (TS 版 decLove)。
     pub async fn dec_love(&mut self, amount: i64) -> Result<(), StoreError> {
-        if self.doc.love == 100 {
-            return Ok(());
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                if doc.love == 100 {
+                    return None;
+                }
+                doc.love -= amount;
+                if doc.love < -30 {
+                    doc.love = -30;
+                }
+                if doc.love < 0 {
+                    doc.name = None;
+                }
+                Some(doc.clone())
+            })
+            .await?;
+        if let Some(Some(doc)) = updated {
+            self.doc = doc;
+            tracing::info!("💢 {} -{}", self.doc.user_id, amount);
         }
-        self.doc.love -= amount;
-        if self.doc.love < -30 {
-            self.doc.love = -30;
-        }
-        if self.doc.love < 0 {
-            self.doc.name = None;
-        }
-        self.save().await?;
-        tracing::info!("💢 {} -{}", self.doc.user_id, amount);
         Ok(())
     }
 
     pub async fn force_set_love(&mut self, amount: i64) -> Result<(), StoreError> {
-        self.doc.love = amount.clamp(-30, 100);
-        self.save().await
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                doc.love = amount.clamp(-30, 100);
+                Some(doc.clone())
+            })
+            .await?;
+        if let Some(Some(doc)) = updated {
+            self.doc = doc;
+        }
+        Ok(())
     }
 
     pub async fn update_name(&mut self, name: &str) -> Result<(), StoreError> {
-        self.doc.name = Some(name.to_string());
-        self.save().await
+        let name = name.to_string();
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                doc.name = Some(name);
+                Some(doc.clone())
+            })
+            .await?;
+        if let Some(Some(doc)) = updated {
+            self.doc = doc;
+        }
+        Ok(())
     }
 
     pub async fn update_reversi_strength(
         &mut self,
         strength: Option<i64>,
     ) -> Result<(), StoreError> {
-        self.doc.reversi_strength = strength.map(|s| s.clamp(0, 5));
-        self.save().await
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                doc.reversi_strength = strength.map(|s| s.clamp(0, 5));
+                Some(doc.clone())
+            })
+            .await?;
+        if let Some(Some(doc)) = updated {
+            self.doc = doc;
+        }
+        Ok(())
     }
 
     /// 転送コード発行 (TS 版 generateTransferCode)。暗号学的乱数。
@@ -220,28 +278,30 @@ impl Friend {
         for b in &bytes {
             write!(code, "{b:02x}").unwrap();
         }
-        self.doc.transfer_code = Some(code.clone());
-        self.save().await?;
+        let code_for_doc = code.clone();
+        let updated = self
+            .store
+            .update_friend(&self.doc.user_id, move |doc| {
+                doc.transfer_code = Some(code_for_doc);
+                Some(doc.clone())
+            })
+            .await?;
+        if let Some(Some(doc)) = updated {
+            self.doc = doc;
+        }
         Ok(code)
     }
 
     /// 転送コードで記憶を引き継ぐ (TS 版 transferMemory)。合言葉は使い捨て。
     pub async fn transfer_memory(&mut self, code: &str) -> Result<bool, StoreError> {
-        let Some(mut src) = self.store.find_friend_by_transfer_code(code).await? else {
+        let Some(doc) = self
+            .store
+            .transfer_friend_memory(code, &self.doc.user_id)
+            .await?
+        else {
             return Ok(false);
         };
-
-        self.doc.name.clone_from(&src.name);
-        self.doc.love = src.love;
-        self.doc.married = src.married;
-        self.doc.per_modules_data.clone_from(&src.per_modules_data);
-
-        // 合言葉は使い捨て: 転送元・転送先の双方で無効化
-        src.transfer_code = None;
-        self.doc.transfer_code = None;
-        self.store.save_friend(&src).await?;
-        self.save().await?;
-
+        self.doc = doc;
         Ok(true)
     }
 }

@@ -238,7 +238,8 @@ where
         if diff == 0.0 {
             b.last_confirmed_at.cmp(&a.last_confirmed_at)
         } else {
-            diff.partial_cmp(&0.0).unwrap()
+            // スコアが NaN になってもソートで panic させない。
+            diff.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
         }
     });
     filtered.truncate(limit);
@@ -285,8 +286,11 @@ where
     }
     // 出力は上限文字数で切り詰める (TS parity)
     let joined = sections.join("\n\n");
-    if joined.len() > MAX_RESULT_CHARS {
-        format!("{}…(truncated)", &joined[..MAX_RESULT_CHARS])
+    if joined.chars().count() > MAX_RESULT_CHARS {
+        format!(
+            "{}…(truncated)",
+            crate::util::truncate_chars(&joined, MAX_RESULT_CHARS)
+        )
     } else {
         joined
     }

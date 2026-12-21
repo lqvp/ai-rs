@@ -62,6 +62,7 @@ pub(super) async fn handle_reaction_notification(
             user_id: reactor_id.clone(),
             username: reactor_username.clone(),
             host: reactor_host.clone(),
+            birthday: None,
             text: None,
             reply_id: None,
             visibility: None,

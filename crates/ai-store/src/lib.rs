@@ -478,6 +478,47 @@ impl Store {
         .await
     }
 
+    /// 転送コードによる記憶の引き継ぎをストアスレッド上でまとめて行う。
+    /// 転送元・転送先の全カラムをスナップショットで上書きせず、
+    /// 転送対象のフィールドだけをコピーして合言葉を双方で無効化する。
+    pub async fn transfer_friend_memory(
+        &self,
+        code: &str,
+        dest_user_id: &str,
+    ) -> Result<Option<FriendDoc>, StoreError> {
+        let code = code.to_string();
+        let dest_user_id = dest_user_id.to_string();
+        self.query(move |conn| {
+            let src = {
+                let mut stmt = conn.prepare(
+                    "SELECT user_id, user_json, love, married, name, last_interacted_at, per_modules_data_json,
+                            today_love_increments, last_love_incremented_at, transfer_code, reversi_strength
+                     FROM friends WHERE transfer_code = ?1",
+                )?;
+                let mut rows = stmt.query([code])?;
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                friend_doc_from_row(row)?
+            };
+            let Some(mut dest) = load_friend_doc(conn, &dest_user_id)? else {
+                return Ok(None);
+            };
+            let mut src = src;
+            dest.name.clone_from(&src.name);
+            dest.love = src.love;
+            dest.married = src.married;
+            dest.per_modules_data.clone_from(&src.per_modules_data);
+            // 合言葉は使い捨て: 転送元・転送先の双方で無効化
+            src.transfer_code = None;
+            dest.transfer_code = None;
+            save_friend_doc(conn, &src)?;
+            save_friend_doc(conn, &dest)?;
+            Ok(Some(dest))
+        })
+        .await
+    }
+
     pub async fn save_context(&self, doc: &ContextDoc) -> Result<(), StoreError> {
         let doc = doc.clone();
         self.exec(move |conn| {
@@ -514,23 +555,29 @@ impl Store {
         is_chat: bool,
     ) -> Result<Vec<ContextDoc>, StoreError> {
         let target_id = target_id.to_string();
+        let now = chrono::Utc::now().timestamp_millis();
         self.query(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT module, key, is_chat, target_id, data_json, created_at, expires_at
-                 FROM contexts WHERE target_id = ?1 AND is_chat = ?2",
+                 FROM contexts
+                 WHERE target_id = ?1 AND is_chat = ?2
+                   AND (expires_at IS NULL OR expires_at > ?3)",
             )?;
-            let rows = stmt.query_map(rusqlite::params![target_id, i64::from(is_chat)], |row| {
-                let data_json: Option<String> = row.get(4)?;
-                Ok(ContextDoc {
-                    module: row.get(0)?,
-                    key: row.get(1)?,
-                    is_chat: row.get::<_, i64>(2)? != 0,
-                    target_id: row.get(3)?,
-                    data: data_json.and_then(|j| serde_json::from_str(&j).ok()),
-                    created_at: row.get(5)?,
-                    expires_at: row.get(6)?,
-                })
-            })?;
+            let rows = stmt.query_map(
+                rusqlite::params![target_id, i64::from(is_chat), now],
+                |row| {
+                    let data_json: Option<String> = row.get(4)?;
+                    Ok(ContextDoc {
+                        module: row.get(0)?,
+                        key: row.get(1)?,
+                        is_chat: row.get::<_, i64>(2)? != 0,
+                        target_id: row.get(3)?,
+                        data: data_json.and_then(|j| serde_json::from_str(&j).ok()),
+                        created_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                    })
+                },
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);

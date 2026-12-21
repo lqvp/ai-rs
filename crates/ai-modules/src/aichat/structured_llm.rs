@@ -12,36 +12,31 @@ pub fn strip_thinking_tags(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    // Rust regex は backreference 非対応のため手繰りでペア除去 (TS parity)
+    // Rust regex は backreference 非対応のため、開きタグと閉じタグを
+    // 別々に探してペアごとに除去する。小文字化した文字列ではなく
+    // 元の文字列に (?i) を付けて検索することで、Unicode の大文字小文字で
+    // 文字数が変わる場合でもバイト位置がずれないようにする。
+    let open_re = regex::Regex::new(r"(?i)<(?:think|thought|reasoning)\b[^>]*>").unwrap();
+    let close_re = regex::Regex::new(r"(?i)</(?:think|thought|reasoning)>").unwrap();
     let mut cleaned = raw.to_string();
-    for tag in ["think", "thought", "reasoning"] {
-        loop {
-            let lower = cleaned.to_lowercase();
-            let open = regex::Regex::new(&format!(r"(?i)<{tag}\\b[^>]*>")).unwrap();
-            let Some(m) = open.find(&lower) else { break };
-            let close_pat = format!("</{tag}>");
-            let Some(close_idx) = lower[m.end()..].find(&close_pat) else {
-                break;
-            };
-            let end = m.end() + close_idx + close_pat.len();
-            cleaned = format!("{}{}", &cleaned[..m.start()], &cleaned[end..]);
-        }
+    while let Some(open) = open_re.find(&cleaned) {
+        let open_start = open.start();
+        let open_end = open.end();
+        let Some(close) = close_re.find(&cleaned[open_end..]) else {
+            break;
+        };
+        let end = open_end + close.end();
+        cleaned.replace_range(open_start..end, "");
     }
 
     // 閉じタグだけ残っている場合は最後の閉じタグ以降を使う (TS parity)
-    let re_close = regex::Regex::new(r"(?i)</(?:think|thought|reasoning)>").unwrap();
-    let mut last_close_end: Option<usize> = None;
-    for m in re_close.find_iter(&cleaned.clone()) {
-        last_close_end = Some(m.end());
-    }
-    if let Some(end) = last_close_end {
-        cleaned = cleaned[end..].to_string();
+    if let Some(last) = close_re.find_iter(&cleaned).last() {
+        cleaned = cleaned[last.end()..].to_string();
     }
 
     // 開きタグだけ残っている場合はそこで打ち切り (TS parity)
-    let re_open = regex::Regex::new(r"(?i)<(?:think|thought|reasoning)\b[^>]*>").unwrap();
-    if let Some(m) = re_open.find(&cleaned.clone()) {
-        cleaned = cleaned[..m.start()].to_string();
+    if let Some(open) = open_re.find(&cleaned) {
+        cleaned.truncate(open.start());
     }
 
     cleaned.trim().to_string()
