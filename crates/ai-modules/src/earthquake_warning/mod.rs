@@ -1130,7 +1130,23 @@ async fn run_wolfx_info_fallback(
             persist_state(ctx, &st).await;
             tracing::info!(location = %entry.location, "earthquake: wolfx fallback info posted");
         }
-        Err(e) => tracing::warn!(error = %e, "earthquake: wolfx fallback info post failed"),
+        Err(e) => {
+            // 予約時点で signature を処理済みにしているため、投稿失敗時は同じ報文の
+            // 再受信で再試行できるよう rollback する。別title/訂正へ進んでいる場合は
+            // 新しい状態を消さない。
+            let mut st = state.lock().await;
+            if st
+                .persisted
+                .earthquake_info_events
+                .get(&entry.event_id)
+                .is_some_and(|event| event.signature == signature)
+            {
+                st.persisted.earthquake_info_events.remove(&entry.event_id);
+                persist_state(ctx, &st).await;
+            }
+            drop(st);
+            tracing::warn!(error = %e, "earthquake: wolfx fallback info post failed");
+        }
     }
 }
 
