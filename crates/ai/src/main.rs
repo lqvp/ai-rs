@@ -108,9 +108,11 @@ async fn main() -> Result<()> {
         .user_agent
         .as_ref()
         .and_then(|ua| ua.websocket.clone());
-    let _ = ws_ua; // streaming の UA カスタマイズは tokio-tungstenite 接続時に対応予定
-    let stream =
-        StreamingClient::connect(&config.server.ws_url(), config.bot.token.expose_secret());
+    let stream = StreamingClient::connect(
+        &config.server.ws_url(),
+        config.bot.token.expose_secret(),
+        ws_ua.as_deref(),
+    );
 
     let serifs = Serifs::load(&config.bot.memory_dir);
 

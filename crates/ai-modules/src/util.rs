@@ -179,10 +179,7 @@ pub fn truncate_chars(value: &str, max_chars: usize) -> String {
 }
 
 /// TS 版 `capabilities/mode.ts` の isOrchestratorEnabled 相当。
-///
-/// **Phase 7 (aichat 移植) までは常に false を返す**: aichat モジュールが
-/// TS capabilities/mode.ts parity — orchestrator.enabled + aichat有効 +
-/// OpenAI互換プロバイダ設定の3条件。
+/// orchestrator.enabled + aichat 有効 + OpenAI 互換プロバイダ設定の3条件。
 pub fn is_orchestrator_enabled(config: &ai_config::Config) -> bool {
     let Some(aichat) = &config.aichat else {
         return false;

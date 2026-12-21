@@ -26,6 +26,8 @@ const POOL_DISPOSE_DELAY: Duration = Duration::from_secs(3);
 pub enum StreamError {
     #[error("websocket error: {0}")]
     Ws(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("invalid websocket url: {0}")]
+    InvalidUrl(String),
     #[error("stream is closed")]
     Closed,
 }
@@ -81,7 +83,7 @@ enum ConnState {
 
 impl StreamingClient {
     /// 接続を開始する。バックグラウンドタスクが接続管理を行う。
-    pub fn connect(ws_url: &str, token: &str) -> Arc<Self> {
+    pub fn connect(ws_url: &str, token: &str, user_agent: Option<&str>) -> Arc<Self> {
         let url = format!("{ws_url}/streaming?i={}", urlencoded(token));
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(256);
@@ -98,7 +100,8 @@ impl StreamingClient {
         });
         let inner = Arc::clone(&client.inner);
         let url = client.url.clone();
-        tokio::spawn(connection_manager(url, out_rx, inner));
+        let user_agent = user_agent.map(str::to_string);
+        tokio::spawn(connection_manager(url, user_agent, out_rx, inner));
         client
     }
 
@@ -211,6 +214,7 @@ impl StreamingClient {
 /// 接続管理ループ。切断されるたびに backoff + jitter で再接続する。
 async fn connection_manager(
     url: String,
+    user_agent: Option<String>,
     mut out_rx: mpsc::UnboundedReceiver<Value>,
     inner: Arc<Inner>,
 ) {
@@ -220,7 +224,15 @@ async fn connection_manager(
             return;
         }
         let mut established_at = None;
-        match run_connection(&url, &mut out_rx, &inner, &mut established_at).await {
+        match run_connection(
+            &url,
+            user_agent.as_deref(),
+            &mut out_rx,
+            &inner,
+            &mut established_at,
+        )
+        .await
+        {
             Ok(()) => {
                 debug!("websocket connection closed cleanly");
             }
@@ -248,11 +260,21 @@ async fn connection_manager(
 
 async fn run_connection(
     url: &str,
+    user_agent: Option<&str>,
     out_rx: &mut mpsc::UnboundedReceiver<Value>,
     inner: &Arc<Inner>,
     established_at: &mut Option<std::time::Instant>,
 ) -> Result<(), StreamError> {
-    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let uri: tokio_tungstenite::tungstenite::http::Uri =
+        url.parse()
+            .map_err(|e: tokio_tungstenite::tungstenite::http::uri::InvalidUri| {
+                StreamError::InvalidUrl(e.to_string())
+            })?;
+    let mut request = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri);
+    if let Some(user_agent) = user_agent {
+        request = request.with_header("User-Agent", user_agent);
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
     let (mut write, mut read) = ws.split();
 
     *established_at = Some(std::time::Instant::now());

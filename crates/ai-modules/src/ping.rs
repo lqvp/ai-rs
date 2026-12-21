@@ -1,5 +1,5 @@
 //! ping モジュール。TS 版 `src/modules/ping/index.ts` の移植。
-//! Phase 0 の骨格検証用: メンション → 投稿 → notes/show → 詳細レイテンシ返信。
+//! メンションへの応答投稿と `notes/show` 往復を含めた詳細レイテンシを返す。
 
 use ai_core::{MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;

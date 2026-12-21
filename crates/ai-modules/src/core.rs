@@ -1,9 +1,9 @@
-//! core モジュール。TS 版 `src/modules/core/index.ts` の段階的移植。
-//!
-//! Phase 0 では `version` 応答と `setName` の入口のみ実装し、
-//! 引継ぎ (transfer) / modules 一覧は Phase 1 で port する。
+//! core モジュール。TS 版 `src/modules/core/index.ts` の移植。
+//! 記憶引継ぎ・呼び名設定・modules 一覧・version 応答を処理する。
 
-use ai_core::{MentionResult, Message, Module, ModuleContext};
+use ai_core::{
+    ContextResult, Friend, InstallOutcome, MentionResult, Message, Module, ModuleContext,
+};
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ impl Module for CoreModule {
     }
 
     async fn install(&self, _ctx: &ModuleContext) -> anyhow::Result<ai_core::InstallOutcome> {
-        Ok(ai_core::InstallOutcome::Active)
+        Ok(InstallOutcome::Active)
     }
 
     async fn on_mention(
@@ -36,20 +36,19 @@ impl Module for CoreModule {
             return Ok(MentionResult::Pass);
         };
 
+        if self.transfer_begin(ctx, msg, text).await? {
+            return Ok(MentionResult::handled());
+        }
+        if self.transfer_end(ctx, msg, text).await? {
+            return Ok(MentionResult::handled());
+        }
         if text.contains("って呼んで") && !text.starts_with("って呼んで") {
             return self.set_name(ctx, msg, text).await;
         }
-
-        if text.contains("バージョン") || text.contains("version") {
-            let version = env!("CARGO_PKG_VERSION");
-            ctx.runtime
-                .api
-                .create_note(ai_misskey::CreateNote {
-                    text: Some(format!("現在のバージョンは {version} です")),
-                    reply_id: Some(msg.id.clone()),
-                    ..Default::default()
-                })
-                .await?;
+        if self.modules(ctx, msg, text).await? {
+            return Ok(MentionResult::handled());
+        }
+        if self.version(ctx, msg, text).await? {
             return Ok(MentionResult::handled());
         }
 
@@ -59,24 +58,25 @@ impl Module for CoreModule {
     async fn on_context_reply(
         &self,
         ctx: &ModuleContext,
-        _key: Option<&str>,
+        key: Option<&str>,
         msg: &Message,
         data: Option<&serde_json::Value>,
     ) -> anyhow::Result<ai_core::ContextResult> {
         // 「さん付けした方がいいですか？」への返信処理
         let Some(data) = data else {
-            return Ok(ai_core::ContextResult::Pass);
+            return Ok(ContextResult::Pass);
         };
         let Some(name) = data.get("name").and_then(|v| v.as_str()) else {
-            return Ok(ai_core::ContextResult::Pass);
+            return Ok(ContextResult::Pass);
         };
 
         let text = msg.text.as_deref().unwrap_or("");
-        let affirmative = text.contains("はい") || text.to_lowercase().contains("yes");
-        let negative = text.contains("いいえ") || text.to_lowercase().contains("no");
+        let affirmative = text.contains("はい");
+        let negative = text.contains("いいえ");
 
         if !affirmative && !negative {
-            ctx.runtime
+            let reply = ctx
+                .runtime
                 .api
                 .create_note(ai_misskey::CreateNote {
                     text: Some(ctx.runtime.serifs.get("core.yesOrNo", &[])),
@@ -84,7 +84,8 @@ impl Module for CoreModule {
                     ..Default::default()
                 })
                 .await?;
-            return Ok(ai_core::ContextResult::handled());
+            save_name_confirmation_context(ctx, msg, name, &reply.id).await?;
+            return Ok(ContextResult::handled());
         }
 
         let final_name = if affirmative {
@@ -93,12 +94,12 @@ impl Module for CoreModule {
             name.to_string()
         };
 
-        // friends に呼び名を保存
-        if let Some(mut friend) = ctx.runtime.store.get_friend(&msg.user_id).await? {
-            friend.name = Some(final_name.clone());
-            save_friend_name(ctx, &msg.user_id, &final_name).await?;
-        } else {
-            save_friend_name(ctx, &msg.user_id, &final_name).await?;
+        save_friend_name(ctx, &msg.user_id, &final_name).await?;
+        if let Some(key) = key {
+            ctx.runtime
+                .store
+                .remove_contexts_by_key("core", key)
+                .await?;
         }
 
         ctx.runtime
@@ -113,11 +114,95 @@ impl Module for CoreModule {
                 ..Default::default()
             })
             .await?;
-        Ok(ai_core::ContextResult::handled())
+        Ok(ContextResult::handled())
     }
 }
 
 impl CoreModule {
+    async fn load_friend(
+        ctx: &ModuleContext,
+        msg: &Message,
+    ) -> Result<Option<Friend>, ai_store::StoreError> {
+        if let Some(friend) = Friend::load(&ctx.runtime.store, &msg.user_id).await? {
+            return Ok(Some(friend));
+        }
+        Friend::create(
+            &ctx.runtime.store,
+            ai_store::models::FriendUser {
+                id: msg.user_id.clone(),
+                username: msg.username.clone(),
+                host: msg.host.clone(),
+                name: None,
+                birthday: msg.birthday.clone(),
+            },
+        )
+        .await
+        .map(Some)
+    }
+
+    /// 記憶引継ぎの合言葉を発行する (TS 版 transferBegin)。
+    async fn transfer_begin(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        if !ai_core::text::includes_normalized(text, &["引継", "引き継ぎ", "引越", "引っ越し"])
+        {
+            return Ok(false);
+        }
+        let Some(mut friend) = Self::load_friend(ctx, msg).await? else {
+            return Ok(false);
+        };
+        let code = friend.generate_transfer_code().await?;
+        ctx.runtime
+            .api
+            .create_note(ai_misskey::CreateNote {
+                text: Some(
+                    ctx.runtime
+                        .serifs
+                        .get("core.transferCode", &[("code", &code)]),
+                ),
+                reply_id: Some(msg.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(true)
+    }
+
+    /// 合言葉で記憶を引き継ぐ (TS 版 transferEnd)。合言葉は使い捨て。
+    async fn transfer_end(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(code) = extract_transfer_code(text) else {
+            return Ok(false);
+        };
+        let Some(mut friend) = Self::load_friend(ctx, msg).await? else {
+            return Ok(false);
+        };
+        let succeeded = friend.transfer_memory(code).await?;
+        let text = if succeeded {
+            let name = friend.name().map_or_else(String::new, |n| format!("、{n}"));
+            ctx.runtime
+                .serifs
+                .get("core.transferDone", &[("name", &name)])
+        } else {
+            ctx.runtime.serifs.get("core.transferFailed", &[])
+        };
+        ctx.runtime
+            .api
+            .create_note(ai_misskey::CreateNote {
+                text: Some(text),
+                reply_id: Some(msg.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(true)
+    }
+
     async fn set_name(
         &self,
         ctx: &ModuleContext,
@@ -132,11 +217,22 @@ impl CoreModule {
         let Some(name) = prefix.split_whitespace().last() else {
             return Ok(MentionResult::Pass);
         };
-        if name.is_empty() || name.chars().count() > 10 {
+        if name.is_empty() || name.encode_utf16().count() > 10 {
             ctx.runtime
                 .api
                 .create_note(ai_misskey::CreateNote {
-                    text: Some("お名前が長すぎます…10文字以内でお願いします".to_string()),
+                    text: Some(ctx.runtime.serifs.get("core.tooLong", &[])),
+                    reply_id: Some(msg.id.clone()),
+                    ..Default::default()
+                })
+                .await?;
+            return Ok(MentionResult::handled());
+        }
+        if !safe_for_interpolate(name) {
+            ctx.runtime
+                .api
+                .create_note(ai_misskey::CreateNote {
+                    text: Some(ctx.runtime.serifs.get("core.invalidName", &[])),
                     reply_id: Some(msg.id.clone()),
                     ..Default::default()
                 })
@@ -168,24 +264,120 @@ impl CoreModule {
                     ..Default::default()
                 })
                 .await?;
-            // NOTE: subscribe_reply は Bot 経由で呼ぶ必要があるため、
-            // ここでは直接 store に書く簡易実装。Phase 1 で Runtime 側の API に統一する。
-            let doc = ai_store::models::ContextDoc {
-                module: "core".to_string(),
-                key: Some(msg.user_id.clone()),
-                is_chat: msg.is_chat,
-                target_id: reply.id,
-                data: Some(serde_json::json!({"name": name})),
-                created_at: chrono::Utc::now().timestamp_millis(),
-                expires_at: Some(chrono::Utc::now().timestamp_millis() + 30 * 24 * 3600 * 1000),
-            };
-            ctx.runtime.store.save_context(&doc).await?;
+            save_name_confirmation_context(ctx, msg, name, &reply.id).await?;
         }
         Ok(MentionResult::handled())
     }
+
+    /// 登録モジュール名の一覧を返す (TS 版 modules)。
+    async fn modules(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        if !crate::util::or_match(text, &["modules"]) {
+            return Ok(false);
+        }
+        let names = ctx
+            .runtime
+            .module_states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.runtime
+            .api
+            .create_note(ai_misskey::CreateNote {
+                text: Some(format!("```\n{names}\n```")),
+                reply_id: Some(msg.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(true)
+    }
+
+    /// バージョン応答 (TS 版 version)。
+    async fn version(
+        &self,
+        ctx: &ModuleContext,
+        msg: &Message,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        if !crate::util::or_match(text, &["v", "version", "バージョン"]) {
+            return Ok(false);
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        ctx.runtime
+            .api
+            .create_note(ai_misskey::CreateNote {
+                text: Some(format!("```\nv{version}\n```")),
+                reply_id: Some(msg.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(true)
+    }
+}
+
+fn extract_transfer_code(text: &str) -> Option<&str> {
+    text.strip_prefix('「')?.strip_suffix('」')
+}
+
+fn safe_for_interpolate(text: &str) -> bool {
+    const INVALID_CHARS: &[char] = &['@', '#', '*', ':', '(', ')', '[', ']', ' ', '　'];
+    !text.chars().any(|c| INVALID_CHARS.contains(&c))
+}
+
+async fn save_name_confirmation_context(
+    ctx: &ModuleContext,
+    msg: &Message,
+    name: &str,
+    reply_id: &str,
+) -> anyhow::Result<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let target_id = if msg.is_chat {
+        msg.user_id.clone()
+    } else {
+        reply_id.to_string()
+    };
+    let doc = ai_store::models::ContextDoc {
+        module: "core".to_string(),
+        key: Some(msg.user_id.clone()),
+        is_chat: msg.is_chat,
+        target_id,
+        data: Some(serde_json::json!({"name": name})),
+        created_at: now,
+        expires_at: Some(now + 30 * 24 * 3600 * 1000),
+    };
+    ctx.runtime.store.save_context(&doc).await?;
+    Ok(())
 }
 
 async fn save_friend_name(ctx: &ModuleContext, user_id: &str, name: &str) -> anyhow::Result<()> {
     ctx.runtime.store.set_friend_name(user_id, name).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_transfer_code, safe_for_interpolate};
+
+    #[test]
+    fn transfer_code_uses_inner_quoted_text() {
+        assert_eq!(extract_transfer_code("「abcdef」"), Some("abcdef"));
+        assert_eq!(extract_transfer_code("「」"), Some(""));
+        assert_eq!(extract_transfer_code("「abcdef"), None);
+        assert_eq!(extract_transfer_code("abcdef」"), None);
+    }
+
+    #[test]
+    fn interpolate_safety_matches_ts_charset() {
+        assert!(safe_for_interpolate("れい"));
+        assert!(!safe_for_interpolate("れい@example.com"));
+        assert!(!safe_for_interpolate("れい ちゃん"));
+        assert!(!safe_for_interpolate("れい　ちゃん"));
+    }
 }

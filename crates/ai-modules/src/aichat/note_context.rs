@@ -207,8 +207,8 @@ pub async fn fetch_initial_timeline_context(
     })
 }
 
-/// 引用元ノートのコンテキスト (TS fetchQuotedNoteContext parity — テキストのみ。
-/// 画像等のマルチモーダルファイル取得は未移植)
+/// 引用元ノートのテキストコンテキスト (TS fetchQuotedNoteContext parity)。
+/// 画像ファイルは chat_turn 側で `media::fetch_note_files` により別途取得する。
 pub async fn fetch_quoted_note_context(
     api: &ai_misskey::ApiClient,
     quote_id: &str,

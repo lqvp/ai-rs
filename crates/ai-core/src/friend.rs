@@ -272,12 +272,15 @@ impl Friend {
     pub async fn generate_transfer_code(&mut self) -> Result<String, StoreError> {
         use rand::RngExt;
         use std::fmt::Write as _;
-        let mut rng = rand::rng();
-        let bytes: Vec<u8> = (0..16).map(|_| rng.random::<u8>()).collect();
-        let mut code = String::with_capacity(32);
-        for b in &bytes {
-            write!(code, "{b:02x}").unwrap();
-        }
+        let code = {
+            let mut rng = rand::rng();
+            let bytes: Vec<u8> = (0..16).map(|_| rng.random::<u8>()).collect();
+            let mut code = String::with_capacity(32);
+            for b in &bytes {
+                write!(code, "{b:02x}").unwrap();
+            }
+            code
+        };
         let code_for_doc = code.clone();
         let updated = self
             .store

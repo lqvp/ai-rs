@@ -1,6 +1,6 @@
 # ai-rs Configuration File
-# 不明なトップレベルセクションやキーは起動時にエラーになります。
-# aichat/llm セクションは中身を検証せず通します (キーは下記例を参照)。
+# 不明なトップレベルセクションや既知キーの型違いは起動時にエラーになります。
+# aichat/llm セクションは既知キーを型付きで検証し、未知キーは拡張用に保持します。
 
 # 接続先のMisskeyサーバー
 [server]
@@ -12,12 +12,12 @@ host = "https://example.com"
 token = "token" # Misskeyアクセストークン。${env:NAME} で環境変数参照も可
 names = ["藍", "三須木"]
 master = "admin"
-# masterUserId = "userId"
+# masterUserId = "userId" # 高権限Misskey操作では必須。username変更の影響を受けない
 memoryDir = "data"
 
 [bot.userAgent]
-http = "ai-rs/0.1.0 (+https://github.com/lqvp/ai-rs)"
-websocket = "ai-rs/0.1.0 (+https://github.com/lqvp/ai-rs)"
+http = "ai-rs/0.4.1 (+https://github.com/lqvp/ai-rs)"
+websocket = "ai-rs/0.4.1 (+https://github.com/lqvp/ai-rs)"
 
 # 投稿設定
 [posting]
@@ -42,6 +42,27 @@ checkEmojisAtOnce = true
 maze = true
 poll = true
 
+# 形態素解析。Rust 版は外部 mecab コマンドではなく lindera を使う。
+# embedded ipadic-neologd が既定。外部辞書を使う場合だけ指定する。
+# [mecab]
+# dictionaryPath = "/path/to/ipadic-neologd"
+
+# 天気予報 (Open-Meteo)
+# [weather]
+# place = "東京都"
+# postHour = 7
+
+# 気圧低下警報 (Open-Meteo JMA MSM)
+# [kiatsu]
+# enabled = true
+# latitude = 35.6702
+# longitude = 139.774
+# locationName = "中央区"
+# alertThresholdHpa = -2.0
+# hysteresisHpa = 0.5
+# maxPostsPerDay = 1
+# updateIntervalMs = 600000
+
 # バージョン更新チェック。監視対象はこの Rust 版のリリース系列
 # (TS 版から設定を引き継ぐ場合は lqvp/ai ではなく lqvp/ai-rs を指すこと)
 # [updateChecker]
@@ -60,11 +81,12 @@ poll = true
 [aichat]
 # enabled = true
 # followingOnly = false        # フォロー済みユーザーとのみ会話
-# playbookPath = "playbook.md" # 人格プロンプト
+# respondToAllMentions = false # aichat キーワード無しの通常メンションにも応答
+# playbookPath = "data/PLAYBOOK.md" # 人格プロンプト (省略時は memoryDir/PLAYBOOK.md)
 
 [aichat.orchestrator]
 # enabled = false              # capability オーケストレーター (dice/weather/timer/misskey操作等をLLMツール化)
-# mode = "assist"              # "full" にすると対象モジュールのmention応答を完全にLLMへ集約
+# mode = "hybrid"              # exact keyword優先 ("assist" も同義) / "full" にすると対象モジュールのmention応答を完全にLLMへ集約
 # maxActionsPerTurn = 2
 
 [aichat.wander]

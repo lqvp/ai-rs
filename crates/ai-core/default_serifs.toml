@@ -1,10 +1,15 @@
 # デフォルトせりふ (外部 serifs.toml でキー単位オーバーライド可能)
-# `{name}` はプレースホルダ。Phase 0 時点では core/ping 周辺のみ。
+# `{name}` はプレースホルダ。
 
 [core]
 yesOrNo = "「はい」か「いいえ」しかわからないんです..."
 san = "さん付けした方がいいですか？"
 setNameOk = "わかりました。これからは{name}とお呼びしますね！"
+tooLong = "長すぎる気がします..."
+invalidName = "発音が難しい気がします"
+transferCode = "わかりました。\n合言葉は「{code}」です！"
+transferFailed = "うーん、合言葉が間違ってませんか...？"
+transferDone = "はっ...！ おかえりなさい{name}！"
 hello = "こんにちは♪"
 
 [ping]
