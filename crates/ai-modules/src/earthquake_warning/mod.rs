@@ -1416,6 +1416,15 @@ async fn run_wolfx_info_fallback(
             let mut st = state.lock().await;
             if is_latest_fallback_sequence(&st, &entry.event_id, seq) {
                 let now = now_ms();
+                let detail_key = if entry.title == "震源・震度情報" {
+                    earthquake_minute_location_key(wolfx_entry_time(&entry), &entry.location)
+                } else {
+                    st.persisted
+                        .earthquake_info_events
+                        .get(&entry.event_id)
+                        .and_then(earthquake_info_detail_key)
+                        .unwrap_or_default()
+                };
                 st.persisted.earthquake_info_events.insert(
                     entry.event_id.clone(),
                     EarthquakeInfoEvent {
@@ -1425,14 +1434,7 @@ async fn run_wolfx_info_fallback(
                         last_update: now,
                         suppressed_by_detail: false,
                         fallback_pending_signature: None,
-                        detail_key: if entry.title == "震源・震度情報" {
-                            earthquake_minute_location_key(
-                                wolfx_entry_time(&entry),
-                                &entry.location,
-                            )
-                        } else {
-                            String::new()
-                        },
+                        detail_key,
                     },
                 );
                 st.persisted
