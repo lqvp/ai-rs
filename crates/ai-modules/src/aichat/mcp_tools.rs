@@ -366,6 +366,8 @@ impl StdioMcpClient {
         // 外部 MCP サーバーへ漏れるのを防ぐ。TS より厳しい hardening)
         let mut child = tokio::process::Command::new(command)
             .args(args)
+            // クライアント破棄・再起動時に子プロセスが孤児として残らないようにする
+            .kill_on_drop(true)
             .env_clear()
             .env(
                 "PATH",

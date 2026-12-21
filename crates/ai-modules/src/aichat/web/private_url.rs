@@ -74,6 +74,8 @@ fn is_private_ipv6(normalized: &str) -> bool {
         || normalized.to_lowercase().starts_with("fd")
         || normalized.to_lowercase().starts_with("64:ff9b:")
         || normalized.to_lowercase().starts_with("2001:db8:")
+        // 6to4 (2002::/16) — 任意の IPv4 を埋め込めるためプライベート判定をすり抜ける
+        || (0x2002..=0x2002).contains(&first_hextet)
         || normalized.to_lowercase().starts_with("::ffff:0:")
 }
 

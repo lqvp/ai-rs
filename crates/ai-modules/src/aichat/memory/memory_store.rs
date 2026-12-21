@@ -10,6 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 
 const MAX_ACTIVE_ENTRIES_PER_USER: usize = 100;
 const MAX_ACTIVE_BOT_OBSERVATIONS: usize = 200;
+/// archived/superseded の物理保持上限 — retention が archived にするだけで
+/// 削除しないとファイルが単調増加するため、古いものから落とす (ST-22)
+const MAX_ARCHIVED_ENTRIES: usize = 1000;
 const MAX_EXTRACTION_STATES: usize = 500;
 
 fn nfkc(s: &str) -> String {
@@ -257,6 +260,28 @@ impl AichatMemoryStore {
                 }
 
                 enforce_retention(&mut file.entries, now);
+                // archived/superseded の物理削除 — 重要性の低い記憶ほど先に
+                // archived されるため、古い archived から上限分だけ落とす
+                let inactive_count = file.entries.iter().filter(|e| e.status != "active").count();
+                if inactive_count > MAX_ARCHIVED_ENTRIES {
+                    let mut indexed: Vec<(usize, i64)> = file
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.status != "active")
+                        .map(|(i, e)| (i, e.archived_at.unwrap_or(e.updated_at)))
+                        .collect();
+                    indexed.sort_by_key(|&(_, ts)| ts);
+                    let drop_n = inactive_count - MAX_ARCHIVED_ENTRIES;
+                    let drop_ids: std::collections::HashSet<usize> =
+                        indexed.iter().take(drop_n).map(|&(i, _)| i).collect();
+                    let mut idx = 0;
+                    file.entries.retain(|_| {
+                        let keep = !drop_ids.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
+                }
                 file.updated_at = now;
                 (result, true)
             })

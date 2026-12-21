@@ -290,11 +290,27 @@ pub fn wolfx_tsunami_signature(raw: &serde_json::Value) -> String {
 }
 
 pub fn wolfx_tsunami_event_key(data: &WolfxTsunamiData) -> String {
-    data.report
+    let key = data
+        .report
         .as_ref()
         .and_then(|r| r.event_ids.as_ref().and_then(|ids| ids.first()).cloned())
-        .or_else(|| data.report.as_ref().and_then(|r| r.id.clone()))
-        .unwrap_or_else(|| "unknown".to_string())
+        .or_else(|| data.report.as_ref().and_then(|r| r.id.clone()));
+    match key {
+        Some(k) if !k.trim().is_empty() => k,
+        // id 欠落時に全件 "unknown" へ集約すると別事象が同一スレッドに
+        // 誤リンクされるため、title+time の複合キーにフォールバックする
+        _ => {
+            let (title, time) = data
+                .report
+                .as_ref()
+                .map_or((None, None), |r| (r.title.clone(), r.time.clone()));
+            match (title, time) {
+                (Some(t), Some(tm)) => format!("composite:{t}:{tm}"),
+                (Some(t), None) => format!("composite:{t}"),
+                _ => "unknown".to_string(),
+            }
+        }
+    }
 }
 
 pub fn validate_earthquake_list_entry(data: &serde_json::Value) -> bool {

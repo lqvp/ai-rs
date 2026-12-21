@@ -12,6 +12,24 @@ use std::sync::Arc;
 
 pub const TIMEOUT_TIME_MS: i64 = 1000 * 60 * 30;
 
+/// 履歴ファイルの無制限成長を防ぐ保持上限 (ST-03)。
+/// セッション分岐で残るレコードが蓄積し続けるため、期限切れを掃除したうえで
+/// 総数をキャップする。会話継続中のものは expires_at が未来なので残る
+const MAX_HISTORY_RECORDS: usize = 2000;
+
+fn prune_histories(histories: &mut Vec<AiChatHist>, now: i64) {
+    histories.retain(|h| {
+        let expires_at = h.expires_at.unwrap_or(h.created_at + TIMEOUT_TIME_MS);
+        now < expires_at
+    });
+    if histories.len() > MAX_HISTORY_RECORDS {
+        // created_at の古い順に落とす
+        histories.sort_by_key(|h| h.created_at);
+        let excess = histories.len() - MAX_HISTORY_RECORDS;
+        histories.drain(..excess);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiChatHist {
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
@@ -159,10 +177,12 @@ impl ChatHistoryRepository {
     }
 
     pub async fn insert(&self, record: AiChatHist) {
+        let now = chrono::Utc::now().timestamp_millis();
         let _ = self
             .store
             .update(|histories| {
                 histories.push(record.clone());
+                prune_histories(histories, now);
                 ((), true)
             })
             .await;
@@ -170,9 +190,11 @@ impl ChatHistoryRepository {
 
     pub async fn update(&self, record: &AiChatHist) {
         let record = record.clone();
+        let now = chrono::Utc::now().timestamp_millis();
         let _ = self
             .store
             .update(|histories| {
+                prune_histories(histories, now);
                 // sessionId 優先、なければ postId で同一レコードを探す (TS parity は loki の object identity)
                 if let Some(sid) = &record.session_id {
                     if let Some(existing) = histories

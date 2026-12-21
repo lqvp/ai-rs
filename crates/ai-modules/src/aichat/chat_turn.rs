@@ -207,7 +207,7 @@ pub(super) struct TurnExecutors {
     pub misskey: ToolExecBox,
     pub memory: Option<ToolExecBox>,
     pub capability: Option<ToolExecBox>,
-    pub private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    pub private_memory_sink: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// オーケストレーター capability runtime + ツールspec の構築
@@ -695,8 +695,8 @@ impl AichatModule {
             })
         };
         // private memory 漏えい検査の共有シンク (TS onPrivateMemoriesRead parity)
-        let private_memory_sink: std::sync::Arc<tokio::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let private_memory_sink: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let memory_exec = memory_exec_opt
             .as_ref()
@@ -769,10 +769,11 @@ impl AichatModule {
                             resolve_fut,
                             optout_fut,
                             move |private_contents: Vec<String>| {
-                                // 同期コールバック — try_lock で即時記録する
-                                // (読み手は生成完了後のみロックするため実質競合しない。
-                                //  spawn だと漏えい検査との間にレースが生じる)
-                                if let Ok(mut guard) = sink.try_lock() {
+                                // 同期コールバック — std Mutex で確実に記録する。
+                                // クリティカルセクションは Vec の extend のみで await を
+                                // 含まないためブロッキングは実質ゼロ。try_lock だと
+                                // 失敗時に書き込みがドロップして漏えい検査をすり抜ける
+                                if let Ok(mut guard) = sink.lock() {
                                     guard.extend(private_contents);
                                 }
                             },

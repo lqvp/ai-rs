@@ -1,6 +1,6 @@
 //! utils/exa.ts の移植。Exa API 検索/本文取得。
 
-use super::private_url::is_private_url;
+use super::private_url::is_allowed_public_url;
 
 const EXA_TIMEOUT_SECS: u64 = 30;
 const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
@@ -46,7 +46,7 @@ pub async fn exa_contents(
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return "Error: only http/https URLs are supported.".to_string();
     }
-    if is_private_url(url) {
+    if !is_allowed_public_url(url) {
         return "Error: private or local URLs are not allowed.".to_string();
     }
     let Some(api_key) = api_key else {
