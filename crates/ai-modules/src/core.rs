@@ -361,7 +361,12 @@ fn strip_leading_bot_mention<'a>(
 }
 
 fn extract_transfer_code(text: &str) -> Option<&str> {
-    text.strip_prefix('「')?.strip_suffix('」')
+    let inner = text.strip_prefix('「')?.strip_suffix('」')?;
+    if inner.len() == 32 && inner.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(inner)
+    } else {
+        None
+    }
 }
 
 fn safe_for_interpolate(text: &str) -> bool {
@@ -405,8 +410,10 @@ mod tests {
 
     #[test]
     fn transfer_code_uses_inner_quoted_text() {
-        assert_eq!(extract_transfer_code("「abcdef」"), Some("abcdef"));
-        assert_eq!(extract_transfer_code("「」"), Some(""));
+        let code = "0123456789abcdef0123456789abcdef";
+        assert_eq!(extract_transfer_code(&format!("「{code}」")), Some(code));
+        assert_eq!(extract_transfer_code("「」"), None);
+        assert_eq!(extract_transfer_code("「こんにちは」"), None);
         assert_eq!(extract_transfer_code("「abcdef"), None);
         assert_eq!(extract_transfer_code("abcdef」"), None);
     }
