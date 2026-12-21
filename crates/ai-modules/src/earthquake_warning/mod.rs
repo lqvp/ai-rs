@@ -925,14 +925,31 @@ fn apply_earthquake_info_baseline(
     if st.has_earthquake_info_baseline {
         return None;
     }
+    let mut detail_key_counts: HashMap<String, usize> = HashMap::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.title == "震源・震度情報")
+    {
+        *detail_key_counts
+            .entry(earthquake_minute_location_key(
+                wolfx_entry_time(entry),
+                &entry.location,
+            ))
+            .or_default() += 1;
+    }
     let mut reschedule = Vec::new();
     for entry in entries {
         let detail_key = earthquake_minute_location_key(wolfx_entry_time(entry), &entry.location);
-        let detail_post_id = st
-            .persisted
-            .detailed_earthquake_posts
-            .get(&detail_key)
-            .cloned();
+        let detail_key_conflicted = detail_key_counts.get(&detail_key).copied().unwrap_or(0) > 1
+            || detail_key_used_by_other_event(st, &detail_key, &entry.event_id);
+        let detail_post_id = if detail_key_conflicted {
+            None
+        } else {
+            st.persisted
+                .detailed_earthquake_posts
+                .get(&detail_key)
+                .cloned()
+        };
         if let Some(dp) = &detail_post_id {
             st.persisted
                 .detailed_earthquake_posts
@@ -3765,6 +3782,52 @@ mod tests {
         let rescheduled = apply_earthquake_info_baseline(&mut baselined, &[entry], 1_060_000)
             .expect("first baseline initializes");
         assert!(rescheduled.is_empty());
+    }
+
+    #[test]
+    fn baseline_does_not_bind_ambiguous_detail_post() {
+        let base = WolfxEarthquakeListEntry {
+            title: "震源・震度情報".into(),
+            event_id: "event-a".into(),
+            time: "2026/12/21 15:54".into(),
+            time_full: "2026/12/21 15:54:00".into(),
+            location: "千葉県東方沖".into(),
+            magnitude: "4.3".into(),
+            shindo: "3".into(),
+            depth: "20km".into(),
+            latitude: "35.8".into(),
+            longitude: "140.9".into(),
+            info: String::new(),
+            pref: String::new(),
+            addr: String::new(),
+            scale: 0,
+            is_area: None,
+        };
+        let mut other = base.clone();
+        other.event_id = "event-b".into();
+        let detail_key = earthquake_minute_location_key(&base.time_full, &base.location);
+        let mut st = EqState::default();
+        st.persisted
+            .detailed_earthquake_posts
+            .insert(detail_key.clone(), "detail-post".into());
+
+        let rescheduled = apply_earthquake_info_baseline(&mut st, &[base, other], 1_000_000)
+            .expect("first baseline initializes");
+
+        assert!(rescheduled.is_empty());
+        assert!(!st
+            .persisted
+            .detailed_earthquake_posts
+            .contains_key("event:event-a"));
+        assert!(!st
+            .persisted
+            .detailed_earthquake_posts
+            .contains_key("event:event-b"));
+        assert_eq!(
+            st.persisted.earthquake_info_events["event-a"].initial_post_id,
+            None
+        );
+        assert!(detail_key_collision_exists(&st, &detail_key));
     }
 
     #[test]
