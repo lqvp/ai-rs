@@ -198,9 +198,22 @@ impl MisskeyActionDeps {
             return None;
         }
         let args_map = args.as_object().cloned().unwrap_or_default();
-        self.pending
-            .set(&ctx.user_id, &ctx.msg_id, capability_name, args_map)
-            .await;
+        if self
+            .pending
+            .set(
+                &ctx.user_id,
+                &ctx.msg_id,
+                ctx.is_chat,
+                capability_name,
+                args_map,
+            )
+            .await
+            .is_err()
+        {
+            return Some(error_result(format!(
+                "確認待ちの別のMisskey操作が残っています。先に「{MISSKEY_ACTION_CONFIRM_TEXT}」または「{MISSKEY_ACTION_CANCEL_TEXT}」で答えてから、新しい操作を依頼してください。"
+            )));
+        }
         let mut r = CapabilityResult::ok(format!(
             "確認待ちです。{capability_name} はまだ実行されていません。masterに操作内容を示し、実行する場合は「{MISSKEY_ACTION_CONFIRM_TEXT}」、止める場合は「{MISSKEY_ACTION_CANCEL_TEXT}」とだけ返信するよう案内してください。"
         ));

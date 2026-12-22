@@ -897,7 +897,13 @@ impl AichatModule {
                         == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
                 {
                     let decision = store
-                        .consume(&msg.user_id, trimmed, msg.reply_id.as_deref(), !msg.is_chat)
+                        .consume(
+                            &msg.user_id,
+                            trimmed,
+                            msg.reply_id.as_deref(),
+                            !msg.is_chat,
+                            msg.is_chat,
+                        )
                         .await;
                     if let Some((confirmed, pending)) = decision {
                         if !confirmed {
