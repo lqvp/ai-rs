@@ -27,6 +27,7 @@
 - タイムライン散策 (wander)、自律リアクション/返信/投稿、定期の独り言
 - capability オーケストレーターによる自然言語のモジュール実行
 - Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP)
+- `agent-toolbox` MCP サーバーによる master 向けの Python 実行と Markdown メモの読み書き
 - master 確認付きの高権限 Misskey 操作
 
 ### ゲーム・ユーティリティ
@@ -87,9 +88,14 @@ apiKey = "sk-..."
 [aichat]
 enabled = true
 # playbookPath = "data/PLAYBOOK.md" # 省略時は memoryDir/PLAYBOOK.md
+# playbookMaxChars = 12000         # 省略時の上限は 12000 字
 ```
 
 設定は起動時に検証される。不明なトップレベルセクションや既知キーの型違いはエラーになる。`aichat` / `llm` 内の未知キーは拡張用に保持される。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。
+
+### 自然言語エージェント拡張 (agent-toolbox)
+
+`tools/agent-toolbox/` は、LLM が自然言語の依頼に応じて Python コードの実行やワークスペース内のファイル読み書きを行えるようにする MCP サーバー (streamable HTTP) です。master 限定で公開し、Markdown のメモ (`MEMORY.md` など) を読み書きして育てる用途を想定しています。設計は [docs/adr/0001-agent-toolbox.md](docs/adr/0001-agent-toolbox.md)、起動方法とセキュリティ上の注意は [tools/agent-toolbox/README.md](tools/agent-toolbox/README.md) を参照してください。
 
 ## 動かす
 
