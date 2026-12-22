@@ -17,6 +17,7 @@ use super::wander_store::WanderStore;
 use ai_core::{ContextResult, InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -80,6 +81,8 @@ pub struct AichatState {
     pub prompt_template_loader: super::prompt_templates::PromptTemplateLoader,
     /// イベントフォロー状態 (TS aichat-event-followup.json parity)
     pub event_followup_store: super::autonomous_bus::EventFollowUpStore,
+    /// 実行中のバックグラウンドサブエージェント数
+    pub subagent_active: Arc<AtomicUsize>,
 }
 
 pub(super) fn build_guardrail_config(
@@ -312,6 +315,7 @@ impl Module for AichatModule {
             event_followup_store: super::autonomous_bus::EventFollowUpStore::new(
                 PathBuf::from(&memory_dir).join("aichat-event-followup.json"),
             ),
+            subagent_active: Arc::new(AtomicUsize::new(0)),
             emoji_catalog: EmojiCatalog::new(
                 PathBuf::from(&memory_dir).join("aichat-emojis-cache.json"),
                 cache_ttl_hours,

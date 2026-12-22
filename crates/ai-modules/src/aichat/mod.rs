@@ -36,6 +36,7 @@ pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod step2_audit;
 pub mod structured_llm;
+pub mod subagent;
 pub mod tool_call_parser;
 pub mod tool_context;
 pub mod tools;

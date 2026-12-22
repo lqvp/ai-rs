@@ -820,13 +820,33 @@ impl AichatModule {
                 -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
             + Send
             + Sync;
+        let subagent_ctx = ctx.clone();
+        let subagent_msg = msg.clone();
+        let subagent_state = self.state.clone();
         let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
             let rt = rt.clone();
+            let subagent_ctx = subagent_ctx.clone();
+            let subagent_msg = subagent_msg.clone();
+            let subagent_state = subagent_state.clone();
             Box::new(move |name: &str, args: &str| {
                 let rt = rt.clone();
                 let name = name.to_string();
                 let args = args.to_string();
-                Box::pin(async move { rt.execute(&name, &args).await })
+                let subagent_ctx = subagent_ctx.clone();
+                let subagent_msg = subagent_msg.clone();
+                let subagent_state = subagent_state.clone();
+                Box::pin(async move {
+                    if name == super::subagent::SUBAGENT_TOOL_START {
+                        return super::subagent::start_subagent(
+                            &subagent_ctx,
+                            &subagent_msg,
+                            &args,
+                            &subagent_state,
+                        )
+                        .await;
+                    }
+                    rt.execute(&name, &args).await
+                })
                     as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
             }) as Box<CapExec>
         });
@@ -1415,8 +1435,21 @@ impl AichatModule {
 
         // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
         // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
-        let (capability_state, capability_specs, capability_names) =
+        let (capability_state, mut capability_specs, mut capability_names) =
             build_capability_state(ctx, msg, is_master, has_third_party_context).await;
+        if capability_state.is_some()
+            && is_master
+            && !has_third_party_context
+            && ctx
+                .runtime
+                .config
+                .aichat_subagent()
+                .and_then(|s| s.enabled)
+                .unwrap_or(false)
+        {
+            capability_specs.push(super::subagent::tool_spec());
+            capability_names.insert(super::subagent::SUBAGENT_TOOL_START.to_string());
+        }
 
         let provider_ctx = super::providers::openai::OpenaiProviderContext {
             capability_specs,

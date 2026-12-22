@@ -92,6 +92,12 @@ poll = true
 # requestsPath = "data/REQUESTS.md"
 # injectToPrompt = true
 
+[aichat.subagent]
+# enabled = false              # 長い作業をバックグラウンドのサブエージェントに任せるようにする
+# maxConcurrent = 2
+# timeoutSeconds = 300
+# maxRounds = 6
+
 [aichat.orchestrator]
 # enabled = false              # capability オーケストレーター (dice/weather/timer/misskey操作等をLLMツール化)
 # mode = "hybrid"              # exact keyword優先 ("assist" も同義) / "full" にすると対象モジュールのmention応答を完全にLLMへ集約

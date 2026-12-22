@@ -132,6 +132,9 @@ impl Config {
     pub fn aichat_self_improvement(&self) -> Option<&AichatSelfImprovement> {
         self.aichat.as_ref()?.self_improvement.as_ref()
     }
+    pub fn aichat_subagent(&self) -> Option<&AichatSubagent> {
+        self.aichat.as_ref()?.subagent.as_ref()
+    }
     pub fn aichat_tools(&self) -> Option<&AichatTools> {
         self.aichat.as_ref()?.tools.as_ref()
     }
@@ -530,6 +533,28 @@ token = "test-token"
             Some("/workspace/REQUESTS.md")
         );
     }
+
+    #[test]
+    fn aichat_subagent_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.subagent]
+    enabled = true
+    maxConcurrent = 2
+    timeoutSeconds = 300
+    maxRounds = 6
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let subagent = config.aichat_subagent().expect("subagent");
+        assert_eq!(subagent.enabled, Some(true));
+        assert_eq!(subagent.max_concurrent, Some(2));
+        assert_eq!(subagent.timeout_seconds, Some(300));
+        assert_eq!(subagent.max_rounds, Some(6));
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -611,6 +636,7 @@ pub struct AichatSection {
     pub guardrails: Option<AichatGuardrails>,
     pub reaction_follow_up: Option<AichatReactionFollowUp>,
     pub self_improvement: Option<AichatSelfImprovement>,
+    pub subagent: Option<AichatSubagent>,
     pub tools: Option<AichatTools>,
     pub conversation: Option<AichatConversation>,
     pub respond_to_all_mentions: Option<bool>,
@@ -630,6 +656,16 @@ pub struct AichatSelfImprovement {
     pub output_path: Option<String>,
     pub requests_path: Option<String>,
     pub inject_to_prompt: Option<bool>,
+}
+
+/// バックグラウンドのサブエージェント実行の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSubagent {
+    pub enabled: Option<bool>,
+    pub max_concurrent: Option<usize>,
+    pub timeout_seconds: Option<u64>,
+    pub max_rounds: Option<usize>,
 }
 
 /// オーケストレーターモード (TS capabilities/mode.ts parity)。

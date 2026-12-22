@@ -30,6 +30,7 @@
 - `agent-toolbox` MCP サーバーによる master 向けの Python 実行と Markdown メモの読み書き
 - 複数ツール呼び出しの並列実行、誤返信の自己削除・再返信 (`[[RETRACT_PREVIOUS]]`)
 - 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成
+- バックグラウンドのサブエージェントで長い調査・計算を任せ、先に返信して結果を後から投稿
 - master 確認付きの高権限 Misskey 操作
 
 ### ゲーム・ユーティリティ
@@ -98,6 +99,12 @@ intervalHours = 12
 # outputPath = "data/aichat-growth.md"
 # requestsPath = "data/REQUESTS.md"
 # injectToPrompt = true
+
+[aichat.subagent]
+enabled = true
+maxConcurrent = 2
+timeoutSeconds = 300
+# maxRounds = 6
 ```
 
 設定は起動時に検証される。不明なトップレベルセクションや既知キーの型違いはエラーになる。`aichat` / `llm` 内の未知キーは拡張用に保持される。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。
