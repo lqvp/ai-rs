@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 license = "MIT"
 
@@ -75,4 +75,3 @@ fn_params_excessive_bools = "allow"
 manual_let_else = "allow"
 assigning_clones = "allow"
 struct_field_names = "allow"
-
