@@ -32,13 +32,16 @@ pub mod prompt_templates;
 pub mod providers;
 pub mod reaction_followup;
 pub mod reaction_handler;
+pub mod reaction_policy;
 pub mod self_improvement;
 pub mod session_lifecycle;
+pub mod social_ack;
 pub mod step2_audit;
 pub mod structured_llm;
 pub mod subagent;
 pub mod tool_call_parser;
 pub mod tool_context;
+pub mod tool_policy;
 pub mod tools;
 pub mod turn_controller;
 pub mod types;
@@ -50,3 +53,57 @@ pub mod wander_tick;
 pub mod web;
 
 pub mod module;
+
+/// aichat モジュールが実際にインストールされる条件 (有効かつ LLM 接続設定がある)。
+/// emoji-react など他モジュールが「aichat が動いているか」を判定するときに使う。
+pub fn aichat_install_enabled(config: &ai_config::Config) -> bool {
+    let enabled = config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return false;
+    }
+    let api_key = config
+        .llm_openai()
+        .and_then(|s| s.api_key.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_url = config
+        .llm_openai()
+        .and_then(|s| s.base_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    api_key.is_some() || base_url.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[server]
+host = "https://example.com"
+[bot]
+token = "tok"
+"#;
+
+    #[test]
+    fn aichat_install_requires_enabled_and_llm() {
+        let no_llm = ai_config::load_str(BASE).expect("parse");
+        assert!(!aichat_install_enabled(&no_llm));
+
+        let with_llm = ai_config::load_str(&format!(
+            "{BASE}\n[llm.openai]\nbaseUrl = \"https://llm.example.com\"\n"
+        ))
+        .expect("parse");
+        assert!(aichat_install_enabled(&with_llm));
+
+        let disabled = ai_config::load_str(&format!(
+            "{BASE}\n[aichat]\nenabled = false\n[llm.openai]\nbaseUrl = \"https://llm.example.com\"\n"
+        ))
+        .expect("parse");
+        assert!(!aichat_install_enabled(&disabled));
+    }
+}

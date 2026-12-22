@@ -15,6 +15,7 @@ use ai_core::capability::{
     Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk,
 };
 use async_trait::async_trait;
+use std::path::PathBuf;
 
 /// dice_roll — nDm 形式のダイス (TS dice/index.ts parity)
 pub struct DiceCapability;
@@ -446,11 +447,15 @@ pub async fn register_all_capabilities(
 
     // misskey-actions write capability 群 (TS misskey-actions/index.ts parity)
     use crate::misskey_action_capabilities as mac;
+    let ledger = Arc::new(crate::misskey_actions::action_ledger::ActionLedger::new(
+        PathBuf::from(&runtime.config.bot.memory_dir).join("aichat-action-ledger.json"),
+    ));
     let deps = mac::MisskeyActionDeps {
         api: runtime.api.clone(),
         server_host: server_host.clone(),
         pending: pending_confirmations,
         bot_user_id,
+        ledger,
     };
     registry
         .register(Arc::new(mac::FollowUserCapability {

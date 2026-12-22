@@ -8,10 +8,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub const RESTRICTED_VISIBILITIES: [&str; 2] = ["specified", "followers"];
+pub const RESTRICTED_VISIBILITIES: [&str; 3] = ["home", "specified", "followers"];
 /// 会話終了シグナルとみなすリアクション (TS parity)
 pub const CONVERSATION_ENDER_REACTIONS: [&str; 5] = ["👍", "👌", "✅", "👀", "like"];
 const USER_REPLY_MARKER_TTL_MS: i64 = 60 * 60 * 1000;
+
+pub fn reaction_followup_template_name(invited_only: bool) -> &'static str {
+    if invited_only {
+        "reaction-followup"
+    } else {
+        "reaction-followup-legacy"
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReactionFollowUpState {
@@ -279,11 +287,21 @@ async fn execute_follow_up_inner(
     if session.follow_up_used.unwrap_or(false) {
         return false;
     }
+    // 通知ハンドラのゲートに加えてここでも不変条件を確認する
+    let invited_only = ctx
+        .runtime
+        .config
+        .aichat_reaction_follow_up()
+        .is_none_or(ai_config::AichatReactionFollowUp::invited_only_enabled);
+    if invited_only && !super::reaction_policy::note_invites_follow_up(note_text) {
+        return false;
+    }
 
     // LLM 判定 (TS parity — playbook + テンプレ + JSON出力)
     let playbook_text = playbook_loader.load();
     let task_instructions =
-        super::prompt_templates::default_template("reaction-followup").unwrap_or("");
+        super::prompt_templates::default_template(reaction_followup_template_name(invited_only))
+            .unwrap_or("");
     let system_prompt = format!(
         "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n【固定出力要件】必ずJSON1つだけを返してください。",
         super::prompt_builder::SAFETY_CONSTRAINTS,

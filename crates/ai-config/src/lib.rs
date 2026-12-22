@@ -129,6 +129,9 @@ impl Config {
     pub fn aichat_reaction_follow_up(&self) -> Option<&AichatReactionFollowUp> {
         self.aichat.as_ref()?.reaction_follow_up.as_ref()
     }
+    pub fn aichat_social(&self) -> Option<&AichatSocial> {
+        self.aichat.as_ref()?.social.as_ref()
+    }
     pub fn aichat_self_improvement(&self) -> Option<&AichatSelfImprovement> {
         self.aichat.as_ref()?.self_improvement.as_ref()
     }
@@ -345,6 +348,70 @@ token = "test-token"
     }
 
     #[test]
+    fn parses_humanized_reaction_settings() {
+        let toml_src = r#"
+[server]
+host = "https://example.com"
+[bot]
+token = "tok"
+[aichat.wander]
+enableBookmarks = true
+enableRenotes = true
+enableFollows = true
+humanizeReactions = false
+minReactionDelaySeconds = 1.0
+maxReactionDelaySeconds = 30
+[aichat.reactionFollowUp]
+invitedOnly = false
+"#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let wander = config.aichat_wander().expect("wander");
+        assert_eq!(wander.enable_bookmarks, Some(true));
+        assert_eq!(wander.enable_renotes, Some(true));
+        assert_eq!(wander.enable_follows, Some(true));
+        assert_eq!(wander.humanize_reactions, Some(false));
+        assert_eq!(wander.min_reaction_delay_seconds, Some(1));
+        assert_eq!(wander.max_reaction_delay_seconds, Some(30));
+        let follow_up = config
+            .aichat_reaction_follow_up()
+            .expect("reaction follow up");
+        assert_eq!(follow_up.invited_only, Some(false));
+    }
+
+    #[test]
+    fn humanized_reaction_defaults() {
+        let toml_src = format!("{MINIMAL}\n[aichat.wander]\n[aichat.reactionFollowUp]\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let wander = config.aichat_wander().expect("wander");
+        assert!(wander.bookmarks_enabled());
+        assert!(!wander.renotes_enabled());
+        assert!(!wander.follows_enabled());
+        assert!(wander.humanize_reactions_enabled());
+        assert_eq!(wander.min_reaction_delay_seconds_or_default(), 2);
+        assert_eq!(wander.max_reaction_delay_seconds_or_default(), 20);
+        let follow_up = config
+            .aichat_reaction_follow_up()
+            .expect("reaction follow up");
+        assert!(follow_up.invited_only_enabled());
+    }
+
+    #[test]
+    fn social_defaults_and_overrides() {
+        let toml_src = format!("{MINIMAL}\n[aichat.social]\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let social = config.aichat_social().expect("social");
+        assert!(social.renote_ack_enabled());
+        assert!(!social.follow_back_enabled());
+
+        let toml_src =
+            format!("{MINIMAL}\n[aichat.social]\nrenoteAck = false\nfollowBack = true\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let social = config.aichat_social().expect("social");
+        assert!(!social.renote_ack_enabled());
+        assert!(social.follow_back_enabled());
+    }
+
+    #[test]
     fn ws_url_conversion() {
         let config = load_str(MINIMAL).unwrap();
         assert_eq!(config.server.ws_url(), "wss://misskey.example.com");
@@ -555,6 +622,22 @@ token = "test-token"
         assert_eq!(subagent.timeout_seconds, Some(300));
         assert_eq!(subagent.max_rounds, Some(6));
     }
+
+    #[test]
+    fn aichat_llm_guard_user_daily_limit() {
+        let toml_src = format!("{MINIMAL}\n[aichat.llmGuard]\nmaxCallsPerUserPerDay = 123\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_user_per_day, Some(123));
+        assert_eq!(guard.max_calls_per_user_per_day(), 123);
+        assert!(!guard.extra.contains_key("maxCallsPerUserPerDay"));
+
+        let default_src = format!("{MINIMAL}\n[aichat.llmGuard]\n");
+        let config: crate::Config = toml::from_str(&default_src).expect("parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_user_per_day, None);
+        assert_eq!(guard.max_calls_per_user_per_day(), 200);
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -635,6 +718,7 @@ pub struct AichatSection {
     pub chat: Option<AichatChat>,
     pub guardrails: Option<AichatGuardrails>,
     pub reaction_follow_up: Option<AichatReactionFollowUp>,
+    pub social: Option<AichatSocial>,
     pub self_improvement: Option<AichatSelfImprovement>,
     pub subagent: Option<AichatSubagent>,
     pub tools: Option<AichatTools>,
@@ -726,6 +810,12 @@ pub struct AichatOrchestrator {
 pub struct AichatWander {
     pub enabled: Option<bool>,
     pub enable_posts: Option<bool>,
+    /// ブックマーク (後で見る) を自律行動に含めるか
+    pub enable_bookmarks: Option<bool>,
+    /// リノート/引用を自律行動に含めるか (拡散を伴うため既定は無効)
+    pub enable_renotes: Option<bool>,
+    /// フォローを自律行動に含めるか (既定は無効)
+    pub enable_follows: Option<bool>,
     pub append_hashtag: Option<bool>,
     pub timeline: Option<WanderTimeline>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -762,8 +852,35 @@ pub struct AichatWander {
     pub user_reaction_cooldown_minutes: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub user_reply_cooldown_minutes: Option<i64>,
+    /// リアクションする前に「読む時間」ぶん待つか
+    pub humanize_reactions: Option<bool>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub min_reaction_delay_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_reaction_delay_seconds: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl AichatWander {
+    pub fn bookmarks_enabled(&self) -> bool {
+        self.enable_bookmarks.unwrap_or(true)
+    }
+    pub fn renotes_enabled(&self) -> bool {
+        self.enable_renotes.unwrap_or(false)
+    }
+    pub fn follows_enabled(&self) -> bool {
+        self.enable_follows.unwrap_or(false)
+    }
+    pub fn humanize_reactions_enabled(&self) -> bool {
+        self.humanize_reactions.unwrap_or(true)
+    }
+    pub fn min_reaction_delay_seconds_or_default(&self) -> i64 {
+        self.min_reaction_delay_seconds.unwrap_or(2)
+    }
+    pub fn max_reaction_delay_seconds_or_default(&self) -> i64 {
+        self.max_reaction_delay_seconds.unwrap_or(20)
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -818,11 +935,20 @@ pub struct AichatLlmGuard {
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_calls_per_day: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_calls_per_user_per_day: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_consecutive_errors: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub error_backoff_minutes: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl AichatLlmGuard {
+    /// 未設定時は 1 ユーザーあたり 200 回/日。
+    pub fn max_calls_per_user_per_day(&self) -> i64 {
+        self.max_calls_per_user_per_day.unwrap_or(200)
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -930,6 +1056,9 @@ pub struct AichatGuardrails {
 #[serde(rename_all = "camelCase")]
 pub struct AichatReactionFollowUp {
     pub enabled: Option<bool>,
+    /// true なら「返事を期待する投稿」へのリアクションだけ追いリプを検討する。
+    /// リアクションは原則として会話の終端として扱う。
+    pub invited_only: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub note_max_age_minutes: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -941,6 +1070,33 @@ pub struct AichatReactionFollowUp {
     pub min_affinity: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl AichatReactionFollowUp {
+    pub fn invited_only_enabled(&self) -> bool {
+        self.invited_only.unwrap_or(true)
+    }
+}
+
+/// 受信側の社会的行動 (リノート/引用への反応、フォローバック)。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSocial {
+    /// リノート/引用通知への絵文字リアクション (既定 true)
+    pub renote_ack: Option<bool>,
+    /// フォロー通知へのフォローバック (既定 false)
+    pub follow_back: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl AichatSocial {
+    pub fn renote_ack_enabled(&self) -> bool {
+        self.renote_ack.unwrap_or(true)
+    }
+    pub fn follow_back_enabled(&self) -> bool {
+        self.follow_back.unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]

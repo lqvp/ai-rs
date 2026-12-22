@@ -7,8 +7,10 @@ use ai_core::capability::{
 };
 use async_trait::async_trait;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::misskey_actions::action_ledger::{action_key, params_digest, ActionLedger, LedgerBegin};
 use crate::misskey_actions::pending_confirmations::{
     PendingConfirmations, MISSKEY_ACTION_CANCEL_TEXT, MISSKEY_ACTION_CONFIRM_TEXT,
 };
@@ -49,7 +51,7 @@ fn optional_note_id(args: &serde_json::Value, key: &str, server_host: &str) -> O
     None
 }
 
-enum UserTarget {
+pub(crate) enum UserTarget {
     Id(String),
     Acct {
         username: String,
@@ -58,7 +60,7 @@ enum UserTarget {
 }
 
 /// ユーザー指定の正規化 (TS normalizeUserTarget parity)
-fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String> {
+pub(crate) fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String> {
     if let Some(user_id) = optional_string(args, "userId") {
         return Ok(UserTarget::Id(user_id));
     }
@@ -122,6 +124,266 @@ fn error_result(summary: impl Into<String>) -> CapabilityResult {
     CapabilityResult::error(summary)
 }
 
+fn normalize_for_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// ASCII 英単語を単語境界で含むか。日本語に隣接していても境界とみなす。
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let end = abs + word.len();
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn is_account_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@' | b'.')
+}
+
+fn contains_account_token(t1: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = t1.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = t1[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || !is_account_token_byte(bytes[abs - 1]);
+        let after_ok = end >= bytes.len() || !is_account_token_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+        if start >= t1.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn contains_at_token(t1: &str, name: &str) -> bool {
+    contains_account_token(t1, &format!("@{name}"))
+}
+
+fn strip_leading_at(value: &str) -> &str {
+    value.strip_prefix('@').unwrap_or(value)
+}
+
+fn unfollow_phrase(t1: &str) -> bool {
+    t1.contains("フォロー解除")
+        || t1.contains("フォローを解除")
+        || t1.contains("フォローを取り消")
+        || t1.contains("フォロー取り消")
+        || t1.contains("アンフォロー")
+        || contains_ascii_word(t1, "unfollow")
+}
+
+fn unreact_phrase(t1: &str) -> bool {
+    t1.contains("リアクション解除")
+        || t1.contains("リアクションを消")
+        || t1.contains("リアクションを外")
+        || t1.contains("リアクションを取り消")
+        || t1.contains("リアクション取消")
+        || contains_ascii_word(t1, "unreact")
+}
+
+fn unrenote_phrase(t1: &str) -> bool {
+    t1.contains("リノート解除")
+        || t1.contains("リノートを解除")
+        || t1.contains("リノートを取り消")
+        || t1.contains("リノート取消")
+        || t1.contains("rn解除")
+        || t1.contains("rnを解除")
+        || contains_ascii_word(t1, "unrenote")
+}
+
+fn action_explicit(t1: &str, capability_name: &str, args: &serde_json::Value) -> bool {
+    match capability_name {
+        "misskey_follow_user" => {
+            (t1.contains("フォロー") && !unfollow_phrase(t1)) || contains_ascii_word(t1, "follow")
+        }
+        "misskey_unfollow_user" => unfollow_phrase(t1),
+        "misskey_react_note" => {
+            !unreact_phrase(t1)
+                && (t1.contains("リアクション")
+                    || t1.contains("絵文字")
+                    || contains_ascii_word(t1, "react"))
+        }
+        "misskey_unreact_note" => unreact_phrase(t1),
+        "misskey_renote_note" => {
+            !unrenote_phrase(t1)
+                && (t1.contains("リノート")
+                    || t1.contains("ブースト")
+                    || contains_ascii_word(t1, "renote")
+                    || contains_ascii_word(t1, "rn"))
+        }
+        "misskey_unrenote_note" => unrenote_phrase(t1),
+        "misskey_create_note" => {
+            if optional_string(args, "replyId").is_some() {
+                t1.contains("返信") || t1.contains("リプライ") || contains_ascii_word(t1, "reply")
+            } else if optional_string(args, "renoteId").is_some() {
+                t1.contains("引用") || contains_ascii_word(t1, "quote")
+            } else {
+                t1.contains("投稿")
+                    || t1.contains("ポスト")
+                    || contains_ascii_word(t1, "post")
+                    || t1.contains("書いて")
+                    || t1.contains("ノートして")
+                    || t1.contains("つぶやいて")
+            }
+        }
+        "misskey_delete_note" => {
+            (t1.contains("削除") || t1.contains("消して") || contains_ascii_word(t1, "delete"))
+                && !unreact_phrase(t1)
+                && !unfollow_phrase(t1)
+                && !unrenote_phrase(t1)
+        }
+        _ => false,
+    }
+}
+
+fn extract_note_id_for_match(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    if let Some(idx) = lower.find("/notes/") {
+        let rest = &lower[idx + "/notes/".len()..];
+        let id: String = rest
+            .chars()
+            .take_while(|c: &char| c.is_ascii_alphanumeric())
+            .collect();
+        if !id.is_empty() {
+            return id;
+        }
+    }
+    lower
+}
+
+fn acct_explicit(t1: &str, raw_acct: &str) -> bool {
+    let acct = strip_leading_at(raw_acct.trim()).to_lowercase();
+    if acct.is_empty() {
+        return false;
+    }
+    if acct.contains('@') {
+        contains_account_token(t1, &format!("@{acct}")) || contains_account_token(t1, &acct)
+    } else {
+        contains_at_token(t1, &acct)
+    }
+}
+
+fn username_target_explicit(t1: &str, username_raw: &str, host: Option<&str>) -> bool {
+    let lower = strip_leading_at(username_raw.trim()).to_lowercase();
+    let parts: Vec<&str> = lower.split('@').collect();
+    match (parts.as_slice(), host) {
+        ([name, embedded_host], Some(h)) => {
+            if !h.eq_ignore_ascii_case(embedded_host) {
+                return false;
+            }
+            acct_explicit(t1, &format!("{name}@{embedded_host}"))
+        }
+        ([name, embedded_host], None) => acct_explicit(t1, &format!("{name}@{embedded_host}")),
+        ([name], Some(h)) => acct_explicit(t1, &format!("{name}@{h}")),
+        // username だけでは同名別人を区別できないため @username の acct 形式を要求
+        ([name], None) => contains_at_token(t1, name),
+        _ => false,
+    }
+}
+
+fn user_target_explicit(t1: &str, args: &serde_json::Value) -> bool {
+    if let Some(user_id) = optional_string(args, "userId") {
+        if !contains_account_token(t1, &user_id.to_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(acct) = optional_string(args, "acct") {
+        if !acct_explicit(t1, &acct) {
+            return false;
+        }
+    }
+    match (
+        optional_string(args, "username"),
+        optional_string(args, "host"),
+    ) {
+        (Some(username), host) => {
+            if !username_target_explicit(t1, &username, host.as_deref()) {
+                return false;
+            }
+        }
+        (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    true
+}
+
+fn note_target_explicit(t1: &str, args: &serde_json::Value) -> bool {
+    for key in ["noteId", "replyId", "renoteId"] {
+        if let Some(raw) = optional_string(args, key) {
+            let id = extract_note_id_for_match(&raw);
+            if id.is_empty() || !contains_account_token(t1, &id) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn generated_text_explicit(t1: &str, args: &serde_json::Value) -> bool {
+    let Some(text) = optional_string(args, "text") else {
+        return true;
+    };
+    let normalized = normalize_for_match(&text);
+    normalized.is_empty() || t1.contains(&normalized)
+}
+
+/// T1 (直接ユーザー発言) だけで write 操作が明示されているかを判定する。
+/// action・target・生成本文 (create_note) のすべてが T1 に現れる場合のみ true。
+fn is_t1_grounded(t1_user_text: &str, capability_name: &str, args: &serde_json::Value) -> bool {
+    let t1 = normalize_for_match(t1_user_text);
+    if t1.is_empty() {
+        return false;
+    }
+    if !action_explicit(&t1, capability_name, args) {
+        return false;
+    }
+    if !note_target_explicit(&t1, args) {
+        return false;
+    }
+    if !user_target_explicit(&t1, args) {
+        return false;
+    }
+    if capability_name == "misskey_create_note" && !generated_text_explicit(&t1, args) {
+        return false;
+    }
+    true
+}
+
 /// 厳密 master 検証 (TS unverifiedMasterResult parity)
 fn unverified_master_result(ctx: &CapabilityExecutionContext) -> Option<CapabilityResult> {
     if ctx.is_verified_master_user_id {
@@ -141,29 +403,246 @@ pub struct MisskeyActionDeps {
     pub server_host: String,
     pub pending: Arc<PendingConfirmations>,
     pub bot_user_id: String,
+    pub ledger: Arc<ActionLedger>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+fn api_error_message(error: ai_misskey::ApiError) -> String {
+    // API のレスポンス本文にはサーバー内部情報が含まれうるため、
+    // ツール結果・返信本文には status だけを出す。
+    match error {
+        ai_misskey::ApiError::Api { status, .. } => format!("API error (status {status})"),
+        other => other.to_string(),
+    }
+}
+
+fn reconcile_follow_outcome(endpoint: &str, user: &serde_json::Value) -> ReconcileOutcome {
+    let Some(is_following) = user.get("isFollowing").and_then(serde_json::Value::as_bool) else {
+        return ReconcileOutcome::Unknown;
+    };
+    let desired = endpoint == "following/create";
+    if is_following == desired {
+        ReconcileOutcome::Confirmed
+    } else {
+        ReconcileOutcome::Failed
+    }
+}
+
+fn reconcile_react_outcome(note: &serde_json::Value, expected: Option<&str>) -> ReconcileOutcome {
+    let actual = note.get("myReaction").and_then(serde_json::Value::as_str);
+    match (expected, actual) {
+        (Some(expected), Some(actual)) if expected == actual => ReconcileOutcome::Confirmed,
+        _ => ReconcileOutcome::Failed,
+    }
+}
+
+fn reconcile_unreact_outcome(note: &serde_json::Value) -> ReconcileOutcome {
+    if note
+        .get("myReaction")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        ReconcileOutcome::Confirmed
+    } else {
+        ReconcileOutcome::Failed
+    }
+}
+
+fn reconcile_create_note_outcome(
+    notes: &serde_json::Value,
+    params: &serde_json::Value,
+) -> ReconcileOutcome {
+    let Some(items) = notes.as_array() else {
+        return ReconcileOutcome::Unknown;
+    };
+    let expected_text = params.get("text").and_then(|v| v.as_str());
+    let expected_renote = params.get("renoteId").and_then(|v| v.as_str());
+    let expected_reply = params.get("replyId").and_then(|v| v.as_str());
+    if expected_text.is_none() && expected_renote.is_none() && expected_reply.is_none() {
+        return ReconcileOutcome::Unknown;
+    }
+    for note in items {
+        let text_match = expected_text
+            .is_none_or(|expected| note.get("text").and_then(|v| v.as_str()) == Some(expected));
+        let renote_match = expected_renote
+            .is_none_or(|expected| note.get("renoteId").and_then(|v| v.as_str()) == Some(expected));
+        let reply_match = expected_reply
+            .is_none_or(|expected| note.get("replyId").and_then(|v| v.as_str()) == Some(expected));
+        if text_match && renote_match && reply_match {
+            return ReconcileOutcome::Confirmed;
+        }
+    }
+    ReconcileOutcome::Unknown
 }
 
 impl MisskeyActionDeps {
+    /// 台帳で開始判定し、照合が必要ならリモート状態を確認する。
+    async fn begin_ledger_write(
+        &self,
+        endpoint: &str,
+        params: &serde_json::Value,
+    ) -> Result<String, String> {
+        let key = action_key(endpoint, params);
+        let digest = params_digest(params);
+        match self.ledger.begin(&key, endpoint, &digest).await {
+            LedgerBegin::Proceed => Ok(key),
+            LedgerBegin::AlreadyConfirmed => {
+                Err("同じ操作は既に実行済みです。二重実行を防ぐため送信しません。".to_string())
+            }
+            LedgerBegin::NeedsReconciliation => {
+                match self.reconcile_unknown(endpoint, params).await {
+                    ReconcileOutcome::Confirmed => {
+                        self.ledger.mark_confirmed(&key).await;
+                        Err("前回の操作は既に実行済みでした。".to_string())
+                    }
+                    ReconcileOutcome::Failed => {
+                        self.ledger.mark_failed(&key).await;
+                        match self.ledger.begin(&key, endpoint, &digest).await {
+                            LedgerBegin::Proceed => Ok(key),
+                            _ => {
+                                Err("前回の実行結果の照合後に再送を開始できませんでした。"
+                                    .to_string())
+                            }
+                        }
+                    }
+                    ReconcileOutcome::Unknown => Err(
+                        "前回の実行結果が不明です。二重実行を防ぐため自動再送しません。"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+    }
+
+    async fn record_write_failure(&self, key: &str, error: &ai_misskey::ApiError) {
+        match error {
+            ai_misskey::ApiError::Api { status, .. } if *status < 500 => {
+                self.ledger.mark_failed(key).await;
+            }
+            _ => {
+                self.ledger.mark_unknown(key).await;
+            }
+        }
+    }
+
     async fn api_post(
         &self,
         endpoint: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        self.api
+        let key = self.begin_ledger_write(endpoint, params).await?;
+        match self
+            .api
             // 書き込み系は再送で二重実行しうるためリトライしない。
             .api::<serde_json::Value>(endpoint, params, false)
             .await
-            .map_err(|e| {
+        {
+            Ok(value) => {
+                self.ledger.mark_confirmed(&key).await;
+                Ok(value)
+            }
+            Err(e) => {
+                self.record_write_failure(&key, &e).await;
                 tracing::warn!(endpoint, error = %e, "misskey capability api failed");
                 // API のレスポンス本文にはサーバー内部情報が含まれうるため、
                 // ツール結果・返信本文には status だけを出す。
-                match e {
-                    ai_misskey::ApiError::Api { status, .. } => {
-                        format!("API error (status {status})")
-                    }
-                    other => other.to_string(),
+                Err(api_error_message(e))
+            }
+        }
+    }
+
+    /// ノート投稿は ApiClient::create_note の posting policy を通しつつ、
+    /// 同じ台帳の exactly-once 状態機械で送信する。
+    async fn api_create_note(
+        &self,
+        create: ai_misskey::types::CreateNote,
+    ) -> Result<ai_misskey::types::Note, String> {
+        let endpoint = "notes/create";
+        let params = match serde_json::to_value(&create) {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::warn!(endpoint, error = %e, "failed to serialize create note params");
+                serde_json::Value::Null
+            }
+        };
+        let key = self.begin_ledger_write(endpoint, &params).await?;
+        match self.api.create_note(create).await {
+            Ok(note) => {
+                self.ledger.mark_confirmed(&key).await;
+                Ok(note)
+            }
+            Err(e) => {
+                self.record_write_failure(&key, &e).await;
+                tracing::warn!(endpoint, error = %e, "misskey capability api failed");
+                Err(api_error_message(e))
+            }
+        }
+    }
+
+    /// 前回の結果が不明な write を読み取り API で照合する。
+    async fn reconcile_unknown(
+        &self,
+        endpoint: &str,
+        params: &serde_json::Value,
+    ) -> ReconcileOutcome {
+        match endpoint {
+            "following/create" | "following/delete" => {
+                let Some(user_id) = params.get("userId").and_then(|v| v.as_str()) else {
+                    return ReconcileOutcome::Unknown;
+                };
+                match self
+                    .api_read("users/show", &json!({"userId": user_id}))
+                    .await
+                {
+                    Ok(user) => reconcile_follow_outcome(endpoint, &user),
+                    Err(_) => ReconcileOutcome::Unknown,
                 }
-            })
+            }
+            "notes/reactions/create" => {
+                let Some(note_id) = params.get("noteId").and_then(|v| v.as_str()) else {
+                    return ReconcileOutcome::Unknown;
+                };
+                let expected = params.get("reaction").and_then(|v| v.as_str());
+                match self
+                    .api_read("notes/show", &json!({"noteId": note_id}))
+                    .await
+                {
+                    Ok(note) => reconcile_react_outcome(&note, expected),
+                    Err(_) => ReconcileOutcome::Unknown,
+                }
+            }
+            "notes/reactions/delete" => {
+                let Some(note_id) = params.get("noteId").and_then(|v| v.as_str()) else {
+                    return ReconcileOutcome::Unknown;
+                };
+                match self
+                    .api_read("notes/show", &json!({"noteId": note_id}))
+                    .await
+                {
+                    Ok(note) => reconcile_unreact_outcome(&note),
+                    Err(_) => ReconcileOutcome::Unknown,
+                }
+            }
+            "notes/create" => {
+                let query = json!({
+                    "userId": self.bot_user_id,
+                    "limit": 20,
+                    "withReplies": true,
+                    "withRenotes": true,
+                });
+                match self.api_read("users/notes", &query).await {
+                    Ok(notes) => reconcile_create_note_outcome(&notes, params),
+                    Err(_) => ReconcileOutcome::Unknown,
+                }
+            }
+            _ => ReconcileOutcome::Unknown,
+        }
     }
 
     /// 読み取り専用 API。冪等なので 429/5xx のリトライを許可する。
@@ -194,13 +673,32 @@ impl MisskeyActionDeps {
         capability_name: &str,
         args: &serde_json::Value,
     ) -> Option<CapabilityResult> {
-        if !ctx.has_third_party_context || ctx.is_confirmed_write_action {
+        if ctx.is_confirmed_write_action {
+            return None;
+        }
+        if !ctx.has_third_party_context && !ctx.external_content_seen.load(Ordering::SeqCst) {
+            return None;
+        }
+        if is_t1_grounded(&ctx.t1_user_text, capability_name, args) {
             return None;
         }
         let args_map = args.as_object().cloned().unwrap_or_default();
-        self.pending
-            .set(&ctx.user_id, &ctx.msg_id, capability_name, args_map)
-            .await;
+        if self
+            .pending
+            .set(
+                &ctx.user_id,
+                &ctx.msg_id,
+                ctx.is_chat,
+                capability_name,
+                args_map,
+            )
+            .await
+            .is_err()
+        {
+            return Some(error_result(format!(
+                "確認待ちの別のMisskey操作が残っています。先に「{MISSKEY_ACTION_CONFIRM_TEXT}」または「{MISSKEY_ACTION_CANCEL_TEXT}」で答えてから、新しい操作を依頼してください。"
+            )));
+        }
         let mut r = CapabilityResult::ok(format!(
             "確認待ちです。{capability_name} はまだ実行されていません。masterに操作内容を示し、実行する場合は「{MISSKEY_ACTION_CONFIRM_TEXT}」、止める場合は「{MISSKEY_ACTION_CANCEL_TEXT}」とだけ返信するよう案内してください。"
         ));
@@ -530,7 +1028,7 @@ impl CreateNoteCapability {
             ..Default::default()
         };
         let _ = params;
-        match self.deps.api.create_note(create).await {
+        match self.deps.api_create_note(create).await {
             Ok(created) => {
                 let created_id = created.id.clone();
                 let mut r = CapabilityResult::ok(format!("ノート {created_id} を作成しました。"));
@@ -633,7 +1131,7 @@ impl RenoteCapability {
             renote_id: Some(note_id.clone()),
             ..Default::default()
         };
-        match self.deps.api.create_note(create).await {
+        match self.deps.api_create_note(create).await {
             Ok(created) => {
                 let created_id = created.id.clone();
                 let mut r = CapabilityResult::ok(format!("ノート {note_id} をリノートしました。"));
@@ -775,5 +1273,296 @@ impl UnreactCapability {
                 "ノート {note_id} のリアクション取り消しに失敗しました: {e}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_t1_grounded, reconcile_create_note_outcome, reconcile_follow_outcome,
+        reconcile_react_outcome, reconcile_unreact_outcome, ReconcileOutcome,
+    };
+    use serde_json::json;
+
+    struct Case {
+        name: &'static str,
+        t1: &'static str,
+        capability: &'static str,
+        args: serde_json::Value,
+        expected: bool,
+    }
+
+    #[test]
+    fn t1_grounding_table() {
+        let cases = vec![
+            Case {
+                name: "follow acct explicit",
+                t1: "@alice@example.com をフォローして",
+                capability: "misskey_follow_user",
+                args: json!({"username": "alice", "host": "example.com"}),
+                expected: true,
+            },
+            Case {
+                name: "follow acct argument explicit",
+                t1: "@alice@example.com をフォローして",
+                capability: "misskey_follow_user",
+                args: json!({"acct": "@alice@example.com"}),
+                expected: true,
+            },
+            Case {
+                name: "follow target only without action",
+                t1: "@alice@example.com を調べて",
+                capability: "misskey_follow_user",
+                args: json!({"username": "alice", "host": "example.com"}),
+                expected: false,
+            },
+            Case {
+                name: "follow username only requires acct form",
+                t1: "alice をフォローして",
+                capability: "misskey_follow_user",
+                args: json!({"username": "alice"}),
+                expected: false,
+            },
+            Case {
+                name: "follow local acct form",
+                t1: "@alice をフォローして",
+                capability: "misskey_follow_user",
+                args: json!({"username": "alice"}),
+                expected: true,
+            },
+            Case {
+                name: "follow local target does not match remote acct",
+                t1: "@alice@example.com をフォローして",
+                capability: "misskey_follow_user",
+                args: json!({"username": "alice"}),
+                expected: false,
+            },
+            Case {
+                name: "unfollow explicit",
+                t1: "@alice@example.com のフォローを解除して",
+                capability: "misskey_unfollow_user",
+                args: json!({"username": "alice", "host": "example.com"}),
+                expected: true,
+            },
+            Case {
+                name: "renote note id from third party context",
+                t1: "これをリノートして",
+                capability: "misskey_renote_note",
+                args: json!({"noteId": "abc123"}),
+                expected: false,
+            },
+            Case {
+                name: "renote note id explicit",
+                t1: "abc123 をリノートして",
+                capability: "misskey_renote_note",
+                args: json!({"noteId": "abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "renote note url explicit",
+                t1: "https://example.com/notes/ABC123 をリノートして",
+                capability: "misskey_renote_note",
+                args: json!({"noteId": "abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "renote note url argument explicit",
+                t1: "abc123 をリノートして",
+                capability: "misskey_renote_note",
+                args: json!({"noteId": "https://example.com/notes/abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "unrenote explicit",
+                t1: "abc123 のリノートを解除して",
+                capability: "misskey_unrenote_note",
+                args: json!({"noteId": "abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "react explicit",
+                t1: "abc123 に👍リアクションして",
+                capability: "misskey_react_note",
+                args: json!({"noteId": "abc123", "reaction": "👍"}),
+                expected: true,
+            },
+            Case {
+                name: "unreact explicit",
+                t1: "abc123 のリアクションを消して",
+                capability: "misskey_unreact_note",
+                args: json!({"noteId": "abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "delete explicit",
+                t1: "abc123 のノートを削除して",
+                capability: "misskey_delete_note",
+                args: json!({"noteId": "abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "create note generated text not in t1",
+                t1: "こんにちは と投稿して",
+                capability: "misskey_create_note",
+                args: json!({"text": "こんにちは！"}),
+                expected: false,
+            },
+            Case {
+                name: "create note exact text and action",
+                t1: "こんにちは と投稿して",
+                capability: "misskey_create_note",
+                args: json!({"text": "こんにちは"}),
+                expected: true,
+            },
+            Case {
+                name: "create reply exact text and action",
+                t1: "abc123 に返信して こんにちは",
+                capability: "misskey_create_note",
+                args: json!({"text": "こんにちは", "replyId": "abc123"}),
+                expected: true,
+            },
+            Case {
+                name: "create reply generated text differs",
+                t1: "abc123 に返信して こんにちは",
+                capability: "misskey_create_note",
+                args: json!({"text": "こんにちは、よろしく", "replyId": "abc123"}),
+                expected: false,
+            },
+            Case {
+                name: "unknown capability requires confirmation",
+                t1: "abc123 を何かして",
+                capability: "misskey_unknown_action",
+                args: json!({"noteId": "abc123"}),
+                expected: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                is_t1_grounded(case.t1, case.capability, &case.args),
+                case.expected,
+                "case: {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn t1_grounding_normalizes_case_and_whitespace() {
+        assert!(is_t1_grounded(
+            "ABC123 を\n リノートして",
+            "misskey_renote_note",
+            &json!({"noteId": "abc123"})
+        ));
+        assert!(is_t1_grounded(
+            "  @ALICE@EXAMPLE.COM   をフォローして ",
+            "misskey_follow_user",
+            &json!({"username": "alice", "host": "example.com"})
+        ));
+        // 部分文字列一致で別アカウントを許可しない
+        assert!(!is_t1_grounded(
+            "@bob@example.com をフォローして",
+            "misskey_follow_user",
+            &json!({"username": "ob", "host": "example.com"})
+        ));
+        assert!(!is_t1_grounded(
+            "@bob@example.com をフォローして",
+            "misskey_follow_user",
+            &json!({"acct": "bob@example.com.evil"})
+        ));
+        assert!(!is_t1_grounded(
+            "https://example.com/notes/abcdef をフォローして",
+            "misskey_follow_user",
+            &json!({"userId": "abc"})
+        ));
+    }
+
+    #[test]
+    fn reconcile_follow_outcome_matches_remote_state() {
+        let followed = json!({"isFollowing": true});
+        let not_followed = json!({"isFollowing": false});
+        assert_eq!(
+            reconcile_follow_outcome("following/create", &followed),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/create", &not_followed),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/delete", &not_followed),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/delete", &followed),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/create", &json!({})),
+            ReconcileOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn reconcile_reaction_outcome_matches_my_reaction() {
+        let note = json!({"id": "n1", "myReaction": "👍"});
+        assert_eq!(
+            reconcile_react_outcome(&note, Some("👍")),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_react_outcome(&note, Some("❤️")),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_react_outcome(&json!({"id": "n1"}), Some("👍")),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_unreact_outcome(&json!({"id": "n1", "myReaction": null})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_unreact_outcome(&json!({"id": "n1"})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(reconcile_unreact_outcome(&note), ReconcileOutcome::Failed);
+    }
+
+    #[test]
+    fn reconcile_create_note_outcome_matches_recent_bot_notes() {
+        let notes = json!([
+            {"id": "n1", "text": "other", "renoteId": "r0"},
+            {"id": "n2", "text": "hello"}
+        ]);
+        assert_eq!(
+            reconcile_create_note_outcome(&notes, &json!({"text": "hello"})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_create_note_outcome(&notes, &json!({"text": "missing"})),
+            ReconcileOutcome::Unknown
+        );
+        let renote = json!([{"id": "n3", "renoteId": "r1"}]);
+        assert_eq!(
+            reconcile_create_note_outcome(&renote, &json!({"renoteId": "r1"})),
+            ReconcileOutcome::Confirmed
+        );
+        let reply = json!([{"id": "n4", "replyId": "p1"}]);
+        assert_eq!(
+            reconcile_create_note_outcome(&reply, &json!({"replyId": "p1"})),
+            ReconcileOutcome::Confirmed
+        );
+        let mixed = json!([
+            {"id": "n5", "text": "hello", "replyId": "other"},
+            {"id": "n6", "text": "different", "replyId": "p1"}
+        ]);
+        assert_eq!(
+            reconcile_create_note_outcome(&mixed, &json!({"text": "hello", "replyId": "p1"})),
+            ReconcileOutcome::Unknown
+        );
+        assert_eq!(
+            reconcile_create_note_outcome(&json!({"not": "array"}), &json!({"text": "hello"})),
+            ReconcileOutcome::Unknown
+        );
     }
 }

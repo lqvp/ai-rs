@@ -73,6 +73,8 @@ pub struct AichatState {
     pub reply_markers: Arc<super::reaction_followup::UserReplyMarkers>,
     /// ユーザーごとの追いリプ最終実行時刻 (クールダウン永続化)
     pub followup_store: Arc<super::reaction_followup::ReactionFollowUpStore>,
+    /// リノート/引用への反応のクールダウン永続化
+    pub social_ack_store: Arc<super::social_ack::SocialAckStore>,
     /// MCP クライアントマネージャ (TS parity — サーバー discovery をキャッシュ)
     pub mcp_manager: Arc<super::mcp_tools::McpClientManager>,
     /// Step2 背景監査 (TS step2Audit parity)
@@ -96,7 +98,15 @@ pub(super) fn build_guardrail_config(
             .and_then(|v| v.as_table())
             .map(|t| {
                 t.iter()
-                    .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+                    .filter_map(|(k, v)| {
+                        if !super::guardrails::provenance_gate::is_known_feature(k) {
+                            tracing::warn!(
+                                feature = %k,
+                                "unknown aichat guardrails feature name"
+                            );
+                        }
+                        v.as_bool().map(|b| (k.clone(), b))
+                    })
                     .collect()
             }),
         max_autonomous_actions_per_hour: config
@@ -264,7 +274,9 @@ impl Module for AichatModule {
             .unwrap_or_default();
 
         let pending_confirmations = std::sync::Arc::new(
-            crate::misskey_actions::pending_confirmations::PendingConfirmations::new(),
+            crate::misskey_actions::pending_confirmations::PendingConfirmations::with_path(
+                PathBuf::from(&memory_dir).join("aichat-pending-confirmations.json"),
+            ),
         );
         // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
         let server_host = url::Url::parse(&ctx.runtime.config.server.host)
@@ -338,7 +350,9 @@ impl Module for AichatModule {
                     None
                 }
             },
-            safety_controller: Arc::new(AutonomySafetyController::new()),
+            safety_controller: Arc::new(AutonomySafetyController::with_path(
+                PathBuf::from(&memory_dir).join("aichat-autonomy-state.json"),
+            )),
             turn_controller: SessionTurnController::new(),
             pending_confirmations: pending_confirmations.clone(),
             presence_signaler: Arc::new(PresenceSignaler::new()),
@@ -347,6 +361,9 @@ impl Module for AichatModule {
             followup_store: Arc::new(super::reaction_followup::ReactionFollowUpStore::new(
                 PathBuf::from(&ctx.runtime.config.bot.memory_dir)
                     .join("aichat-reaction-followup.json"),
+            )),
+            social_ack_store: Arc::new(super::social_ack::SocialAckStore::new(
+                PathBuf::from(&memory_dir).join("aichat-social-ack.json"),
             )),
             mcp_manager: Arc::new(super::mcp_tools::McpClientManager::new()),
             step2_audit: Arc::new(super::step2_audit::Step2AuditCoordinator::new()),
@@ -357,6 +374,11 @@ impl Module for AichatModule {
                     .aichat_llm_guard()
                     .and_then(|s| s.max_calls_per_day)
                     .unwrap_or(1000),
+                ctx.runtime
+                    .config
+                    .aichat_llm_guard()
+                    .and_then(|s| s.max_calls_per_user_per_day)
+                    .unwrap_or(200),
                 ctx.runtime
                     .config
                     .aichat_llm_guard()
@@ -590,8 +612,14 @@ impl Module for AichatModule {
                                 return;
                             };
                             let llm_guard = state.llm_guard.clone();
+                            let safety_controller = state.safety_controller.clone();
                             drop(guard);
-                            super::autonomous_posts::run_auto_note(&ctx2, &llm_guard).await;
+                            super::autonomous_posts::run_auto_note(
+                                &ctx2,
+                                &llm_guard,
+                                &safety_controller,
+                            )
+                            .await;
                         }
                     },
                 );
@@ -610,12 +638,14 @@ impl Module for AichatModule {
                         return;
                     };
                     let llm_guard = state.llm_guard.clone();
+                    let safety_controller = state.safety_controller.clone();
                     let playbook_text = state.playbook_loader.load();
                     let template_loader = state.prompt_template_loader.clone();
                     drop(guard);
                     super::autonomous_posts::run_keyword_composition(
                         &ctx2,
                         &llm_guard,
+                        &safety_controller,
                         playbook_text,
                         &template_loader,
                     )
@@ -624,7 +654,7 @@ impl Module for AichatModule {
             });
         }
 
-        // リアクション通知の購読 (TS onNotification parity — 好感度微増 + 追いリプ)
+        // 通知の購読 (TS onNotification parity — リアクション/リノート/フォロー)
         {
             let state_ref = self.state.clone();
             let ctxn = ctx.clone();
@@ -634,15 +664,33 @@ impl Module for AichatModule {
                     if event.event_type != "notification" {
                         continue;
                     }
-                    if event.body.get("type").and_then(|t| t.as_str()) != Some("reaction") {
-                        continue;
+                    match event.body.get("type").and_then(|t| t.as_str()) {
+                        Some("reaction") => {
+                            super::reaction_handler::handle_reaction_notification(
+                                &ctxn,
+                                &state_ref,
+                                &event.body,
+                            )
+                            .await;
+                        }
+                        Some("renote" | "quote") => {
+                            super::social_ack::handle_renote_notification(
+                                &ctxn,
+                                &state_ref,
+                                &event.body,
+                            )
+                            .await;
+                        }
+                        Some("follow") => {
+                            super::social_ack::handle_follow_notification(
+                                &ctxn,
+                                &state_ref,
+                                &event.body,
+                            )
+                            .await;
+                        }
+                        _ => {}
                     }
-                    super::reaction_handler::handle_reaction_notification(
-                        &ctxn,
-                        &state_ref,
-                        &event.body,
-                    )
-                    .await;
                 }
             });
         }

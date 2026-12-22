@@ -181,13 +181,29 @@ pub(super) async fn handle_reaction_notification(
             return;
         }
     }
-    let probability = ctx
+    let note_text = note
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    // リアクションは原則として会話の終端。返事を期待する投稿へのリアクションだけ
+    // LLM に追いリプの是非を判断させる (旧来の確率ゲートは invitedOnly=false 時のみ)
+    let invited_only = ctx
         .runtime
         .config
         .aichat_reaction_follow_up()
-        .and_then(|s| s.probability)
-        .unwrap_or(0.25);
-    {
+        .is_none_or(ai_config::AichatReactionFollowUp::invited_only_enabled);
+    if invited_only {
+        if !super::reaction_policy::note_invites_follow_up(&note_text) {
+            return;
+        }
+    } else {
+        let probability = ctx
+            .runtime
+            .config
+            .aichat_reaction_follow_up()
+            .and_then(|s| s.probability)
+            .unwrap_or(0.25);
         use rand::RngExt;
         if rand::rng().random::<f64>() >= probability {
             return;
@@ -201,11 +217,6 @@ pub(super) async fn handle_reaction_notification(
         .session_id
         .clone()
         .unwrap_or_else(|| session.post_id.clone());
-    let note_text = note
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let note_visibility_owned = note_visibility.to_string();
     let reactor_id_owned = reactor_id.clone();
     let delay_seconds = ctx

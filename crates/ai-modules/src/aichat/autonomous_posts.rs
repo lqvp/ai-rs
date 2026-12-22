@@ -1,10 +1,12 @@
 //! auto-note / keyword-composition のオーケストレーション
 //! (TS index.ts の autoNote/keywordComposition タイパー配線 parity)。
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use ai_core::ModuleContext;
 
+use super::guardrails::provenance_gate::{AutonomyActionDecision, AutonomySafetyController};
 use super::llm_usage_guard::LlmUsageGuard;
 use super::providers::openai::{gen_text_by_openai_detailed, OpenaiProviderContext};
 use super::types::AiChat;
@@ -50,6 +52,7 @@ pub(super) async fn gen_simple_text(
         include_memory_tools: false,
         mcp_runtime: None,
         extra_system_sections: Vec::new(),
+        external_content_seen: Arc::new(AtomicBool::new(false)),
         misskey_api: None,
     };
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -63,7 +66,11 @@ pub(super) async fn gen_simple_text(
 }
 
 /// レガシー自動ノート投稿 (TS postAutoNote parity)
-pub async fn run_auto_note(ctx: &ModuleContext, guard: &Arc<LlmUsageGuard>) {
+pub async fn run_auto_note(
+    ctx: &ModuleContext,
+    guard: &Arc<LlmUsageGuard>,
+    safety_controller: &Arc<AutonomySafetyController>,
+) {
     let config = &ctx.runtime.config;
     let gate_config = super::auto_note::AutoNoteConfig {
         enabled: config
@@ -103,6 +110,10 @@ pub async fn run_auto_note(ctx: &ModuleContext, guard: &Arc<LlmUsageGuard>) {
             return;
         }
     };
+
+    if !guardrail_allows(safety_controller, "autoNote", ctx) {
+        return;
+    }
 
     let ai_chat = AiChat {
         question: String::new(),
@@ -147,6 +158,7 @@ pub async fn run_auto_note(ctx: &ModuleContext, guard: &Arc<LlmUsageGuard>) {
 pub async fn run_keyword_composition(
     ctx: &ModuleContext,
     guard: &Arc<LlmUsageGuard>,
+    safety_controller: &Arc<AutonomySafetyController>,
     playbook_text: String,
     template_loader: &super::prompt_templates::PromptTemplateLoader,
 ) {
@@ -210,6 +222,10 @@ pub async fn run_keyword_composition(
         return;
     }
 
+    if !guardrail_allows(safety_controller, "keywordComposition", ctx) {
+        return;
+    }
+
     let (api_url, api_key) = resolve_llm(&ctx.runtime.config);
     let rendered = template_loader.render(
         "keyword-composition",
@@ -260,5 +276,24 @@ pub async fn run_keyword_composition(
         .await
     {
         tracing::warn!(error = %e, "keyword composition post failed");
+    }
+}
+
+fn guardrail_allows(
+    safety_controller: &Arc<AutonomySafetyController>,
+    feature: &str,
+    ctx: &ModuleContext,
+) -> bool {
+    let config = super::module::build_guardrail_config(&ctx.runtime.config);
+    match safety_controller.check_autonomous_action(feature, None, true, &config) {
+        AutonomyActionDecision::Allowed { dry_run: false } => true,
+        AutonomyActionDecision::Allowed { dry_run: true } => {
+            tracing::info!(feature, "autonomous action skipped: dry-run");
+            false
+        }
+        AutonomyActionDecision::Blocked(reason) => {
+            tracing::debug!(feature, reason, "autonomous action skipped by guardrail");
+            false
+        }
     }
 }
