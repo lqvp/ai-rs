@@ -318,7 +318,7 @@ fn username_target_explicit(t1: &str, username_raw: &str, host: Option<&str>) ->
 
 fn user_target_explicit(t1: &str, args: &serde_json::Value) -> bool {
     if let Some(user_id) = optional_string(args, "userId") {
-        if !t1.contains(&user_id.to_lowercase()) {
+        if !contains_account_token(t1, &user_id.to_lowercase()) {
             return false;
         }
     }
@@ -1468,6 +1468,11 @@ mod tests {
             "@bob@example.com をフォローして",
             "misskey_follow_user",
             &json!({"acct": "bob@example.com.evil"})
+        ));
+        assert!(!is_t1_grounded(
+            "https://example.com/notes/abcdef をフォローして",
+            "misskey_follow_user",
+            &json!({"userId": "abc"})
         ));
     }
 
