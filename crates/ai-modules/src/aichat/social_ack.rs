@@ -124,23 +124,42 @@ impl SocialAckStore {
         }
     }
 
-    pub async fn last_renote_ack_at(&self, user_id: &str) -> Option<i64> {
+    /// クールダウン確認と予約を原子的に行う。遅延中に同じユーザーの通知が
+    /// 重なっても二重に反応しないよう、実行前にここで時刻を確保する。
+    pub async fn try_reserve_renote_ack(
+        &self,
+        user_id: &str,
+        now_ms: i64,
+        cooldown_ms: i64,
+    ) -> bool {
+        let user_id = user_id.to_string();
         self.store
-            .load()
+            .update(|state| {
+                let last = state.user_last_renote_ack_at.get(&user_id).copied();
+                if !cooldown_elapsed(last, now_ms, cooldown_ms) {
+                    return (false, false);
+                }
+                state
+                    .user_last_renote_ack_at
+                    .insert(user_id.clone(), now_ms);
+                (true, true)
+            })
             .await
-            .ok()
-            .and_then(|s| s.user_last_renote_ack_at.get(user_id).copied())
+            .unwrap_or(false)
     }
 
-    pub async fn record_renote_ack_at(&self, user_id: &str, now_ms: i64) {
+    /// 予約した時刻がそのまま残っていれば取り消す (API 失敗時のみ)。
+    pub async fn release_renote_ack(&self, user_id: &str, reserved_at: i64) {
         let user_id = user_id.to_string();
         let _ = self
             .store
             .update(|state| {
-                state
-                    .user_last_renote_ack_at
-                    .insert(user_id.clone(), now_ms);
-                ((), true)
+                if state.user_last_renote_ack_at.get(&user_id).copied() == Some(reserved_at) {
+                    state.user_last_renote_ack_at.remove(&user_id);
+                    ((), true)
+                } else {
+                    ((), false)
+                }
             })
             .await;
     }
@@ -308,17 +327,19 @@ pub(super) async fn handle_renote_notification(
     if !passes_renote_ack_probability(RENOTE_ACK_PROBABILITY, rand::rng().random::<f64>()) {
         return;
     }
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let last = social_ack_store.last_renote_ack_at(&actor.id).await;
-    if !cooldown_elapsed(last, now_ms, RENOTE_ACK_COOLDOWN_MS) {
-        return;
-    }
     if !guardrail_action_allowed(
         &safety_controller,
         FEATURE_RENOTE_ACK,
         &actor.id,
         &guardrail_config,
     ) {
+        return;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !social_ack_store
+        .try_reserve_renote_ack(&actor.id, now_ms, RENOTE_ACK_COOLDOWN_MS)
+        .await
+    {
         return;
     }
     let delay_ms = social_ack_delay_ms(rand::rng().random::<f64>());
@@ -329,14 +350,11 @@ pub(super) async fn handle_renote_notification(
         let reaction = ai_misskey::types::Reaction::parse(RENOTE_ACK_EMOJI);
         match ctx2.runtime.api.create_reaction(&note_id, &reaction).await {
             Ok(()) => {
-                let acked_at = chrono::Utc::now().timestamp_millis();
-                social_ack_store
-                    .record_renote_ack_at(&actor_id, acked_at)
-                    .await;
                 tracing::debug!(user_id = %actor_id, note_id = %note_id, "social: acknowledged renote");
             }
             Err(e) => {
                 tracing::warn!(error = %e, user_id = %actor_id, "social: renote ack reaction failed");
+                social_ack_store.release_renote_ack(&actor_id, now_ms).await;
             }
         }
     });
