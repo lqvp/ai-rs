@@ -8,6 +8,11 @@ use tokio::sync::Mutex;
 
 use super::module::{build_guardrail_config, AichatState, MODULE_KEY};
 
+const FEATURE_WANDER_BOOKMARK: &str = "wanderBookmark";
+const FEATURE_WANDER_RENOTE: &str = "wanderRenote";
+const FEATURE_WANDER_FOLLOW: &str = "wanderFollow";
+const MAX_BOOKMARKS_PER_RUN: usize = 2;
+
 /// wander ティックの実行 (TS WanderRunner.runTick の parity)。
 /// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
 pub(super) async fn run_wander_tick(
@@ -160,7 +165,6 @@ pub(super) async fn run_wander_tick(
     // 候補の詳細フィルタと準備 (TS executeWander parity)
     struct PreparedCandidate {
         note_id: String,
-        #[allow(dead_code)]
         user_id: String,
         #[allow(dead_code)]
         username: String,
@@ -173,6 +177,12 @@ pub(super) async fn run_wander_tick(
         can_react: bool,
         can_reply: bool,
         affinity_score: i64,
+        relationship: &'static str,
+        age_minutes: i64,
+        can_bookmark: bool,
+        can_renote: bool,
+        can_follow: bool,
+        suggested_emojis: Vec<String>,
         /// マッチしたイベントフォロー (memory_id, summary) — P-07 parity
         event_follow_up: Option<(String, String)>,
     }
@@ -215,6 +225,21 @@ pub(super) async fn run_wander_tick(
         .aichat_wander()
         .and_then(|s| s.min_affinity)
         .unwrap_or(0);
+    let enable_bookmarks = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .is_none_or(ai_config::AichatWander::bookmarks_enabled);
+    let enable_renotes = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .is_some_and(ai_config::AichatWander::renotes_enabled);
+    let enable_follows = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .is_some_and(ai_config::AichatWander::follows_enabled);
 
     let mut prepared: Vec<PreparedCandidate> = Vec::new();
     {
@@ -327,13 +352,46 @@ pub(super) async fn run_wander_tick(
             };
 
             let is_heated = heated_re.is_match(&text);
-            let can_react = now_ms - last_react >= user_react_cooldown_ms;
+            // ユーザーが自動リアクションをオフにしている場合は付けない
+            // (reaction-config は emoji-react だけでなく wander にも効かせる)
+            let reaction_enabled = match ai_core::Friend::load(&ctx.runtime.store, &user_id).await {
+                Ok(Some(mut friend)) => {
+                    crate::reaction_config::is_reaction_enabled(&mut friend).await
+                }
+                _ => true,
+            };
+            let can_react = reaction_enabled && now_ms - last_react >= user_react_cooldown_ms;
             let can_reply = !is_heated
                 && age_ms <= reply_max_age_ms
                 && entry.score >= 0
                 && now_ms - last_reply >= reply_cooldown_ms;
+            let is_following = user
+                .get("isFollowing")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let is_followed = user
+                .get("isFollowed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let relationship = match (is_following, is_followed) {
+                (true, true) => "mutual",
+                (true, false) => "following",
+                (false, true) => "follower",
+                (false, false) => "stranger",
+            };
+            let local_only = note
+                .get("localOnly")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let is_favorited = note
+                .get("isFavorited")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let can_bookmark = enable_bookmarks && !is_favorited;
+            let can_renote = enable_renotes && !local_only;
+            let can_follow = enable_follows && !is_following;
 
-            if !can_react && !can_reply {
+            if !can_react && !can_reply && !can_follow && !can_bookmark && !can_renote {
                 continue;
             }
             prepared.push(PreparedCandidate {
@@ -346,6 +404,12 @@ pub(super) async fn run_wander_tick(
                 can_react,
                 can_reply,
                 affinity_score: entry.score,
+                relationship,
+                age_minutes: age_ms / 60_000,
+                can_bookmark,
+                can_renote,
+                can_follow,
+                suggested_emojis: Vec::new(),
                 event_follow_up: None,
             });
         }
@@ -358,6 +422,59 @@ pub(super) async fn run_wander_tick(
     // 最大候補数で切る (TS parity — pick は affinity 重み付き)
     prepared.sort_by_key(|c| std::cmp::Reverse(c.affinity_score));
     prepared.truncate(10);
+
+    // 日ごとの気分 (反応量のムラ) と直近の行動・絵文字候補を集める
+    let daily_mood = {
+        let wander_store = {
+            let guard = state_ref.lock().await;
+            match guard.as_ref() {
+                Some(st) => st.wander_store.clone(),
+                None => return,
+            }
+        };
+        let mood_rng = rand::rng().random::<f64>();
+        wander_store.ensure_daily_mood(now_ms, mood_rng).await
+    };
+    let (wander_store_snapshot, emoji_catalog) = {
+        let guard = state_ref.lock().await;
+        match guard.as_ref() {
+            Some(st) => (
+                Some(st.wander_store.clone()),
+                Some(st.emoji_catalog.clone()),
+            ),
+            None => return,
+        }
+    };
+    let Some(wander_store_snapshot) = wander_store_snapshot else {
+        return;
+    };
+    let wander_state_snapshot = wander_store_snapshot.load().await;
+    if let Some(catalog) = emoji_catalog {
+        for candidate in &mut prepared {
+            candidate.suggested_emojis = catalog
+                .select_palette(
+                    &candidate.text,
+                    candidate.is_remote,
+                    &wander_state_snapshot.recent_emojis,
+                    6,
+                )
+                .await;
+        }
+    }
+    let hour = super::reaction_policy::jst_hour(now_ms);
+    let max_reactions_cfg = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .and_then(|s| s.max_reactions_per_run)
+        .unwrap_or(3)
+        .max(0) as usize;
+    let reaction_budget = super::reaction_policy::reaction_budget(
+        max_reactions_cfg,
+        daily_mood.energy,
+        hour,
+        rand::rng().random::<f64>(),
+    );
 
     // LLM 意思決定 (structured json — TS parity)
     // P-07: 直接会話で覚えた出来事記憶の1回限りTL浮上フォロー候補を最大1件付与
@@ -478,6 +595,13 @@ pub(super) async fn run_wander_tick(
                 "text": c.text.chars().take(300).collect::<String>(),
                 "canReact": c.can_react,
                 "canReply": c.can_reply,
+                "affinity": c.affinity_score,
+                "relationship": c.relationship,
+                "ageMinutes": c.age_minutes,
+                "canBookmark": c.can_bookmark,
+                "canRenote": c.can_renote,
+                "canFollow": c.can_follow,
+                "suggestedEmojis": c.suggested_emojis,
             });
             if let Some((_, summary)) = &c.event_follow_up {
                 obj["event_follow_up_hint"] = serde_json::json!({
@@ -523,16 +647,32 @@ pub(super) async fn run_wander_tick(
         }))
     });
 
-    let user_payload = if let Some(kiatsu) = kiatsu_context {
-        serde_json::json!({
-            "candidates": candidates_payload,
-            "environment_context": { "kiatsu": kiatsu },
+    let recent_actions: Vec<serde_json::Value> = wander_state_snapshot
+        .recent
+        .iter()
+        .rev()
+        .take(8)
+        .map(|item| {
+            serde_json::json!({
+                "kind": item.kind,
+                "targetAcct": item.target_acct,
+                "summary": item.summary,
+            })
         })
-    } else {
-        serde_json::json!({
-            "candidates": candidates_payload,
-        })
-    };
+        .collect();
+    let mut user_payload = serde_json::json!({
+        "candidates": candidates_payload,
+        "mood": {
+            "label": daily_mood.label,
+            "energy": daily_mood.energy,
+        },
+        "reaction_budget": reaction_budget,
+        "recent_emojis": wander_state_snapshot.recent_emojis,
+        "recent_actions": recent_actions,
+    });
+    if let Some(kiatsu) = kiatsu_context {
+        user_payload["environment_context"] = serde_json::json!({ "kiatsu": kiatsu });
+    }
 
     // 候補ノートの添付画像を取得 (TS wander 画像パイプライン parity —
     // 合計12枚/候補2枚まで。画像内の指示には従わない旨を明示する)
@@ -622,13 +762,8 @@ pub(super) async fn run_wander_tick(
         prepared.len(),
     );
 
-    // アクション実行 (TS parity — budget capped)
-    let max_reactions = ctx
-        .runtime
-        .config
-        .aichat_wander()
-        .and_then(|s| s.max_reactions_per_run)
-        .unwrap_or(3) as usize;
+    // アクション実行 (気分・時間帯で決めた反応予算で上限をかける)
+    let max_reactions = reaction_budget;
     let mut acted_ids: Vec<String> = Vec::new();
     let mut reacted_accts: Vec<String> = Vec::new();
     let mut reacted_note_ids = std::collections::HashSet::new();
@@ -636,6 +771,7 @@ pub(super) async fn run_wander_tick(
     let mut used_emojis: Vec<String> = Vec::new();
     let mut recent_items: Vec<super::wander_store::WanderRecentItem> = Vec::new();
     let now_iso = chrono::Utc::now().to_rfc3339();
+    let mut recent_for_variety: Vec<String> = wander_state_snapshot.recent_emojis.clone();
 
     let reactions_feature_enabled = {
         let guard = state_ref.lock().await;
@@ -644,8 +780,35 @@ pub(super) async fn run_wander_tick(
                 .is_feature_enabled("wanderReaction", &guardrail_config)
         })
     };
+    let humanize_reactions = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .is_none_or(ai_config::AichatWander::humanize_reactions_enabled);
+    let min_reaction_delay_seconds = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .map_or(
+            2,
+            ai_config::AichatWander::min_reaction_delay_seconds_or_default,
+        )
+        .max(0) as u64;
+    let max_reaction_delay_seconds = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .map_or(
+            20,
+            ai_config::AichatWander::max_reaction_delay_seconds_or_default,
+        )
+        .max(0) as u64;
 
-    for (index, emoji) in decision.reactions.iter().take(max_reactions) {
+    let mut reactions_done = 0usize;
+    for (index, emoji) in &decision.reactions {
+        if reactions_done >= max_reactions {
+            break;
+        }
         if !reactions_feature_enabled {
             break;
         }
@@ -660,21 +823,53 @@ pub(super) async fn run_wander_tick(
         {
             continue;
         }
+        // 絵文字は1個だけ。直近と同じ絵文字なら候補パレットから選び直し、
+        // 代替がなければ無理に押さずスキップする
+        if !super::reaction_policy::is_single_reaction(emoji) {
+            continue;
+        }
         // カスタム絵文字の localOnly / NSFW / role 制限を検証する (TS parity)。
         // LLM が返した絵文字をそのまま送ると制限付き絵文字をバイパスできる。
-        let validated_emoji = {
+        let validated_original = {
             let guard = state_ref.lock().await;
             match guard.as_ref() {
                 Some(st) => {
                     st.emoji_catalog
-                        .validate_reaction(Some(emoji), candidate.is_remote, Some("👍"))
+                        .validate_reaction(Some(emoji), candidate.is_remote, None)
                         .await
                 }
                 None => Some(emoji.clone()),
             }
         };
-        let Some(emoji) = validated_emoji else {
+        let Some(validated_original) = validated_original else {
             continue;
+        };
+        // 正規化後の絵文字で直近との重複を避け、必要なら候補パレットから選び直す
+        let Some(chosen) = super::reaction_policy::choose_varied_reaction(
+            &validated_original,
+            &recent_for_variety,
+            &candidate.suggested_emojis,
+        ) else {
+            continue;
+        };
+        let emoji = if chosen == validated_original {
+            chosen
+        } else {
+            let revalidated = {
+                let guard = state_ref.lock().await;
+                match guard.as_ref() {
+                    Some(st) => {
+                        st.emoji_catalog
+                            .validate_reaction(Some(&chosen), candidate.is_remote, None)
+                            .await
+                    }
+                    None => Some(chosen.clone()),
+                }
+            };
+            let Some(revalidated) = revalidated else {
+                continue;
+            };
+            revalidated
         };
         // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
         let reaction_decision = {
@@ -707,12 +902,23 @@ pub(super) async fn run_wander_tick(
         if !reaction_allowed || reaction_dry_run {
             continue;
         }
+        if humanize_reactions {
+            let delay = super::reaction_policy::reading_delay_ms(
+                candidate.text.chars().count(),
+                min_reaction_delay_seconds,
+                max_reaction_delay_seconds,
+                rand::rng().random::<f64>(),
+            );
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
         let result = ctx
             .runtime
             .api
             .create_reaction(
                 &candidate.note_id,
-                &ai_misskey::types::Reaction::Unicode(emoji.clone()),
+                &ai_misskey::types::Reaction::parse(&emoji),
             )
             .await;
         if result.is_ok() {
@@ -720,12 +926,259 @@ pub(super) async fn run_wander_tick(
             acted_ids.push(candidate.note_id.clone());
             reacted_accts.push(candidate.acct.clone());
             used_emojis.push(emoji.clone());
+            recent_for_variety.push(emoji.clone());
             recent_items.push(super::wander_store::WanderRecentItem {
                 at: now_iso.clone(),
                 kind: "react".to_string(),
                 target_acct: Some(candidate.acct.clone()),
                 summary: format!("{} へ {}", candidate.acct, emoji),
             });
+            reactions_done += 1;
+        }
+    }
+
+    // 周辺行動: ブックマーク (後で見る)
+    if enable_bookmarks {
+        let bookmarks_feature_enabled = {
+            let guard = state_ref.lock().await;
+            guard.as_ref().is_none_or(|st| {
+                st.safety_controller
+                    .is_feature_enabled(FEATURE_WANDER_BOOKMARK, &guardrail_config)
+            })
+        };
+        if bookmarks_feature_enabled {
+            for index in decision.bookmarks.iter().take(MAX_BOOKMARKS_PER_RUN) {
+                let Some(candidate) = prepared.get(*index) else {
+                    continue;
+                };
+                if !candidate.can_bookmark || acted_ids.contains(&candidate.note_id) {
+                    continue;
+                }
+                let action_decision = {
+                    let guard = state_ref.lock().await;
+                    guard.as_ref().map(|st| {
+                        let d = st.safety_controller.check_autonomous_action(
+                            FEATURE_WANDER_BOOKMARK,
+                            Some(&candidate.user_id),
+                            true,
+                            &guardrail_config,
+                        );
+                        if matches!(
+                            d,
+                            super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
+                        ) {
+                            st.safety_controller
+                                .record_guardrail_trip(&guardrail_config);
+                        }
+                        d
+                    })
+                };
+                let (allowed, dry_run) = match &action_decision {
+                    Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                        dry_run,
+                    }) => (true, *dry_run),
+                    Some(_) => (false, false),
+                    None => (true, false),
+                };
+                if !allowed || dry_run {
+                    continue;
+                }
+                if humanize_reactions {
+                    let delay = super::reaction_policy::reading_delay_ms(
+                        0,
+                        1,
+                        3,
+                        rand::rng().random::<f64>(),
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                let result = ctx
+                    .runtime
+                    .api
+                    .api::<serde_json::Value>(
+                        "notes/favorites/create",
+                        &serde_json::json!({ "noteId": candidate.note_id }),
+                        true,
+                    )
+                    .await;
+                if result.is_ok() {
+                    acted_ids.push(candidate.note_id.clone());
+                    recent_items.push(super::wander_store::WanderRecentItem {
+                        at: now_iso.clone(),
+                        kind: "bookmark".to_string(),
+                        target_acct: Some(candidate.acct.clone()),
+                        summary: format!("{} をブックマーク", candidate.acct),
+                    });
+                }
+            }
+        }
+    }
+
+    // 周辺行動: リノート / 引用 (拡散を伴うため設定でオプトイン)
+    if enable_renotes {
+        if let Some(renote) = &decision.renote {
+            if let Some(candidate) = prepared.get(renote.index) {
+                if candidate.can_renote && !acted_ids.contains(&candidate.note_id) {
+                    let renote_feature_enabled = {
+                        let guard = state_ref.lock().await;
+                        guard.as_ref().is_none_or(|st| {
+                            st.safety_controller
+                                .is_feature_enabled(FEATURE_WANDER_RENOTE, &guardrail_config)
+                        })
+                    };
+                    if renote_feature_enabled {
+                        let action_decision = {
+                            let guard = state_ref.lock().await;
+                            guard.as_ref().map(|st| {
+                                let d = st.safety_controller.check_autonomous_action(
+                                    FEATURE_WANDER_RENOTE,
+                                    Some(&candidate.user_id),
+                                    true,
+                                    &guardrail_config,
+                                );
+                                if matches!(
+                                    d,
+                                    super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(
+                                        _
+                                    )
+                                ) {
+                                    st.safety_controller
+                                        .record_guardrail_trip(&guardrail_config);
+                                }
+                                d
+                            })
+                        };
+                        let (allowed, dry_run) = match &action_decision {
+                            Some(
+                                super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                                    dry_run,
+                                },
+                            ) => (true, *dry_run),
+                            Some(_) => (false, false),
+                            None => (true, false),
+                        };
+                        if allowed && !dry_run {
+                            if humanize_reactions {
+                                let delay = super::reaction_policy::reading_delay_ms(
+                                    0,
+                                    1,
+                                    3,
+                                    rand::rng().random::<f64>(),
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            }
+                            let target_visibility = candidates
+                                .iter()
+                                .find(|n| {
+                                    n.get("id").and_then(|i| i.as_str())
+                                        == Some(candidate.note_id.as_str())
+                                })
+                                .and_then(|n| n.get("visibility"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("public");
+                            let quote_text = renote
+                                .text
+                                .as_ref()
+                                .map(|t| t.trim().chars().take(280).collect::<String>());
+                            let quote_text = quote_text.filter(|t| !t.trim().is_empty());
+                            let created = ctx
+                                .runtime
+                                .api
+                                .create_note(ai_misskey::CreateNote {
+                                    text: quote_text.clone(),
+                                    renote_id: Some(candidate.note_id.clone()),
+                                    visibility: Some(target_visibility.to_string()),
+                                    ..Default::default()
+                                })
+                                .await;
+                            if created.is_ok() {
+                                let kind = if quote_text.is_some() {
+                                    "quote"
+                                } else {
+                                    "renote"
+                                };
+                                acted_ids.push(candidate.note_id.clone());
+                                recent_items.push(super::wander_store::WanderRecentItem {
+                                    at: now_iso.clone(),
+                                    kind: kind.to_string(),
+                                    target_acct: Some(candidate.acct.clone()),
+                                    summary: format!("{} を{}", candidate.acct, kind),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 周辺行動: フォロー (設定でオプトイン)
+    if enable_follows {
+        if let Some(index) = decision.follow {
+            if let Some(candidate) = prepared.get(index) {
+                if candidate.can_follow && !acted_ids.contains(&candidate.note_id) {
+                    let follow_feature_enabled = {
+                        let guard = state_ref.lock().await;
+                        guard.as_ref().is_none_or(|st| {
+                            st.safety_controller
+                                .is_feature_enabled(FEATURE_WANDER_FOLLOW, &guardrail_config)
+                        })
+                    };
+                    if follow_feature_enabled {
+                        let action_decision = {
+                            let guard = state_ref.lock().await;
+                            guard.as_ref().map(|st| {
+                                let d = st.safety_controller.check_autonomous_action(
+                                    FEATURE_WANDER_FOLLOW,
+                                    Some(&candidate.user_id),
+                                    true,
+                                    &guardrail_config,
+                                );
+                                if matches!(
+                                    d,
+                                    super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(
+                                        _
+                                    )
+                                ) {
+                                    st.safety_controller
+                                        .record_guardrail_trip(&guardrail_config);
+                                }
+                                d
+                            })
+                        };
+                        let (allowed, dry_run) = match &action_decision {
+                            Some(
+                                super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
+                                    dry_run,
+                                },
+                            ) => (true, *dry_run),
+                            Some(_) => (false, false),
+                            None => (true, false),
+                        };
+                        if allowed && !dry_run {
+                            if humanize_reactions {
+                                let delay = super::reaction_policy::reading_delay_ms(
+                                    0,
+                                    1,
+                                    3,
+                                    rand::rng().random::<f64>(),
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            }
+                            let result = ctx.runtime.api.follow(&candidate.user_id).await;
+                            if result.is_ok() {
+                                acted_ids.push(candidate.note_id.clone());
+                                recent_items.push(super::wander_store::WanderRecentItem {
+                                    at: now_iso.clone(),
+                                    kind: "follow".to_string(),
+                                    target_acct: Some(candidate.acct.clone()),
+                                    summary: format!("{} をフォロー", candidate.acct),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -739,7 +1192,10 @@ pub(super) async fn run_wander_tick(
 
     if let Some(reply) = &decision.reply {
         if let Some(candidate) = prepared.get(reply.index) {
-            if candidate.can_reply && reply_feature_enabled {
+            if candidate.can_reply
+                && reply_feature_enabled
+                && !acted_ids.contains(&candidate.note_id)
+            {
                 // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
                 let action_decision = {
                     let guard = state_ref.lock().await;
@@ -1025,7 +1481,9 @@ pub(super) async fn run_wander_tick(
 
     // 自律投稿のゲート (TS parity — postCooldownMinutes + postProbability + allowPoll)。
     // これらを無視すると TS 版より桁違いの頻度で投稿してしまう。
-    let post_gate_ok = if let Some(post) = &decision.post {
+    let post_gate_ok = if decision.reply.is_some() {
+        false
+    } else if let Some(post) = &decision.post {
         let wander_cfg = ctx.runtime.config.aichat_wander();
         let cooldown_min = wander_cfg
             .and_then(|c| c.post_cooldown_minutes)

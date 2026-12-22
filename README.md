@@ -24,7 +24,7 @@
 - OpenAI 互換 API によるメンション会話 (`aichat`)
 - `PLAYBOOK.md` / prompts による人格・振る舞い調整
 - 長期記憶、親愛度、思考中リアクション、会話の連投合流・引き際制御
-- タイムライン散策 (wander)、自律リアクション/返信/投稿、定期の独り言
+- タイムライン散策 (wander)、スルーを含む人間らしい自律リアクション/返信/投稿、ブックマーク/引用/フォロー、定期の独り言
 - capability オーケストレーターによる自然言語のモジュール実行
 - Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP)
 - `agent-toolbox` MCP サーバーによる master 向けの Python 実行と Markdown メモの読み書き

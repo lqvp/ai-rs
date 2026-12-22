@@ -106,6 +106,9 @@ poll = true
 [aichat.wander]
 # enabled = false              # タイムライン自律反応
 # enablePosts = false          # 自律投稿
+# enableBookmarks = true       # 後で見る (ブックマーク)
+# enableRenotes = false        # リノート/引用 (拡散を伴うため既定OFF)
+# enableFollows = false        # フォロー (既定OFF)
 # timeline = "home"            # home / local / hybrid / global
 # minAffinity = 0.0
 # maxReactionsPerRun = 2
@@ -113,6 +116,18 @@ poll = true
 # maxRunsPerHour = 2
 # activeHoursStart = 8
 # activeHoursEnd = 23
+# humanizeReactions = true     # 読む時間ぶん待ってからリアクションする
+# minReactionDelaySeconds = 2
+# maxReactionDelaySeconds = 20
+
+[aichat.reactionFollowUp]
+# enabled = true
+# invitedOnly = true           # 返事を期待する投稿へのリアクションだけ追いリプを検討
+# probability = 0.25           # invitedOnly=false のときだけ使う旧来の確率ゲート
+# minAffinity = 30
+# delaySeconds = 10
+# userCooldownMinutes = 360
+# noteMaxAgeMinutes = 15
 
 [aichat.memory]
 # enabled = true               # 長期記憶の抽出
@@ -125,7 +140,7 @@ poll = true
 [aichat.presenceReaction]
 # enabled = true               # 思考中👀などのpresenceリアクション
 # thinkingEmoji = "👀"
-# delayMs = 0
+# delayMs = 2200
 
 [aichat.llmGuard]
 # maxCallsPerDay = 500

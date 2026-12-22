@@ -3,7 +3,15 @@
 
 use ai_core::{Friend, InstallOutcome, Module, ModuleContext};
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+const MAX_NOTE_AGE_MS: i64 = 60 * 60 * 1_000;
+const RATE_LIMIT_WINDOW_MS: i64 = 60 * 60 * 1_000;
+const MAX_REACTIONS_PER_HOUR: usize = 6;
+const RECENT_EMOJI_WINDOW: usize = 3;
+const SKIP_PROBABILITY: f64 = 0.7;
+const MIN_REACTION_DELAY_MS: u64 = 2_000;
+const MAX_REACTION_DELAY_MS: u64 = 15_000;
 
 pub struct EmojiReactModule;
 
@@ -45,19 +53,145 @@ fn extract_custom_emojis(text: &str) -> Vec<String> {
     out
 }
 
-async fn react(ctx: &ModuleContext, note_id: &str, reaction: &str, immediate: bool) {
+fn is_stale(created_at_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(created_at_ms) > MAX_NOTE_AGE_MS
+}
+
+fn is_late_night_jst(now_ms: i64) -> bool {
+    use chrono::Timelike;
+    chrono::DateTime::from_timestamp_millis(now_ms)
+        .is_some_and(|dt| dt.with_timezone(&chrono_tz::Asia::Tokyo).hour() < 6)
+}
+
+fn skip_by_chance(roll: f64) -> bool {
+    roll < SKIP_PROBABILITY
+}
+
+fn is_rate_limited(now_ms: i64, reaction_times_ms: &[i64]) -> bool {
+    let cutoff = now_ms.saturating_sub(RATE_LIMIT_WINDOW_MS);
+    reaction_times_ms.iter().filter(|&&t| t >= cutoff).count() >= MAX_REACTIONS_PER_HOUR
+}
+
+fn is_recently_used(emoji: &str, recent_emojis: &[String]) -> bool {
+    recent_emojis
+        .iter()
+        .rev()
+        .take(RECENT_EMOJI_WINDOW)
+        .any(|e| e == emoji)
+}
+
+fn reaction_delay_ms(roll: f64) -> u64 {
+    let clamped = roll.clamp(0.0, 1.0);
+    let span = MAX_REACTION_DELAY_MS - MIN_REACTION_DELAY_MS;
+    MIN_REACTION_DELAY_MS + (span as f64 * clamped).round() as u64
+}
+
+fn janken_counter(emoji: &str) -> Option<&'static str> {
+    let normalized: String = emoji
+        .chars()
+        .filter(|c| *c != '\u{fe0f}' && !matches!(c, '\u{1f3fb}'..='\u{1f3ff}'))
+        .collect();
+    match normalized.as_str() {
+        "✊" => Some("🖐"),
+        "✌" => Some("✊"),
+        "🖐" | "✋" => Some("✌"),
+        _ => None,
+    }
+}
+
+fn react(
+    ctx: &ModuleContext,
+    note_id: &str,
+    reaction: &str,
+    immediate: bool,
+    history: Arc<Mutex<ReactionHistory>>,
+    now_ms: i64,
+) {
+    let delay_ms = if immediate {
+        0
+    } else {
+        reaction_delay_ms(rand::random::<f64>())
+    };
     let api = ctx.runtime.api.clone();
     let note_id = note_id.to_string();
     let reaction = reaction.to_string();
     ctx.spawn(async move {
-        if !immediate {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         let r = ai_misskey::Reaction::parse(&reaction);
         if let Err(e) = api.create_reaction(&note_id, &r).await {
             tracing::warn!(error = %e, "emoji-react failed");
+            // 失敗した試行でレート上限や直近絵文字を消費しない
+            if let Ok(mut h) = history.lock() {
+                h.rollback(now_ms, &reaction);
+            }
         }
     });
+}
+
+#[derive(Default)]
+struct ReactionHistory {
+    times_ms: Vec<i64>,
+    recent_emojis: Vec<String>,
+}
+
+impl ReactionHistory {
+    fn try_reserve(&mut self, reaction: &str, immediate: bool, now_ms: i64, roll: f64) -> bool {
+        self.times_ms
+            .retain(|&t| t >= now_ms.saturating_sub(RATE_LIMIT_WINDOW_MS));
+        if is_rate_limited(now_ms, &self.times_ms) {
+            return false;
+        }
+        // じゃんけん連鎖の即時返しはゲームの応答なのでスキップ抽選の対象外
+        if !immediate && skip_by_chance(roll) {
+            return false;
+        }
+        // じゃんけん連鎖の即時返しは同じ絵文字を続けるため例外にする
+        if !immediate && is_recently_used(reaction, &self.recent_emojis) {
+            return false;
+        }
+        self.times_ms.push(now_ms);
+        self.recent_emojis.push(reaction.to_string());
+        if self.recent_emojis.len() > RECENT_EMOJI_WINDOW {
+            self.recent_emojis.remove(0);
+        }
+        true
+    }
+
+    fn rollback(&mut self, now_ms: i64, reaction: &str) {
+        if let Some(pos) = self.times_ms.iter().rposition(|&t| t == now_ms) {
+            self.times_ms.remove(pos);
+        }
+        if let Some(pos) = self.recent_emojis.iter().rposition(|e| e == reaction) {
+            self.recent_emojis.remove(pos);
+        }
+    }
+}
+
+fn try_react(
+    history: &Arc<Mutex<ReactionHistory>>,
+    ctx: &ModuleContext,
+    note_id: &str,
+    reaction: &str,
+    immediate: bool,
+    now_ms: i64,
+) {
+    let Ok(mut h) = history.lock() else {
+        return;
+    };
+    if !h.try_reserve(reaction, immediate, now_ms, rand::random::<f64>()) {
+        return;
+    }
+    drop(h);
+    react(
+        ctx,
+        note_id,
+        reaction,
+        immediate,
+        Arc::clone(history),
+        now_ms,
+    );
 }
 
 #[async_trait]
@@ -67,6 +201,31 @@ impl Module for EmojiReactModule {
     }
 
     async fn install(&self, ctx: &ModuleContext) -> anyhow::Result<InstallOutcome> {
+        let wander_enabled = ctx
+            .runtime
+            .config
+            .aichat_wander()
+            .and_then(|w| w.enabled)
+            .unwrap_or(false);
+        let guardrails = ctx.runtime.config.aichat_guardrails();
+        let dry_run = guardrails.and_then(|g| g.dry_run).unwrap_or(false);
+        let reaction_feature = guardrails
+            .and_then(|g| g.features.as_ref())
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("wanderReaction"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        if wander_enabled
+            && reaction_feature
+            && !dry_run
+            && crate::aichat::aichat_install_enabled(&ctx.runtime.config)
+        {
+            tracing::info!(
+                "[aichat.wander] が有効なため emoji-react の自動リアクションは開始しません"
+            );
+            return Ok(InstallOutcome::Active);
+        }
+
         let mut conn = ctx
             .runtime
             .stream
@@ -75,6 +234,7 @@ impl Module for EmojiReactModule {
 
         let task_ctx = ctx.clone();
         ctx.spawn(async move {
+            let history = Arc::new(Mutex::new(ReactionHistory::default()));
             while let Some(event) = conn.recv().await {
                 if event.event_type != "note" {
                     continue;
@@ -102,6 +262,19 @@ impl Module for EmojiReactModule {
                     continue;
                 };
 
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if is_late_night_jst(now_ms) {
+                    continue;
+                }
+                let created_at_ms = body
+                    .get("createdAt")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis());
+                if created_at_ms.is_some_and(|t| is_stale(t, now_ms)) {
+                    continue;
+                }
+
                 // リアクション設定チェック (reaction-config と同じキーを読む)
                 let enabled = match Friend::load(&task_ctx.runtime.store, user_id).await {
                     Ok(Some(mut friend)) => {
@@ -121,7 +294,7 @@ impl Module for EmojiReactModule {
                         continue;
                     }
                     tracing::info!("custom emoji detected - {}", custom[0]);
-                    react(&task_ctx, note_id, &custom[0], false).await;
+                    try_react(&history, &task_ctx, note_id, &custom[0], false, now_ms);
                     continue;
                 }
 
@@ -142,22 +315,11 @@ impl Module for EmojiReactModule {
                     tracing::info!("emoji detected - {reaction}");
 
                     // じゃんけん連鎖 (TS 版の special cases)
-                    match reaction.as_str() {
-                        "✊" => {
-                            react(&task_ctx, note_id, "🖐", true).await;
-                            continue;
-                        }
-                        "✌" => {
-                            react(&task_ctx, note_id, "✊", true).await;
-                            continue;
-                        }
-                        "🖐" | "✋" => {
-                            react(&task_ctx, note_id, "✌", true).await;
-                            continue;
-                        }
-                        _ => {}
+                    if let Some(counter) = janken_counter(&reaction) {
+                        try_react(&history, &task_ctx, note_id, counter, true, now_ms);
+                        continue;
                     }
-                    react(&task_ctx, note_id, &reaction, false).await;
+                    try_react(&history, &task_ctx, note_id, &reaction, false, now_ms);
                     continue;
                 }
 
@@ -180,12 +342,12 @@ impl Module for EmojiReactModule {
                 for (words, emoji) in rules {
                     // 「すし」は完全一致のみ (TS 版 `note.text === 'すし'`)
                     if *words == ["寿司", "sushi"] && text == "すし" {
-                        react(&task_ctx, note_id, emoji, false).await;
+                        try_react(&history, &task_ctx, note_id, emoji, false, now_ms);
                         matched = true;
                         break;
                     }
                     if crate::util::msg_includes(text, words) {
-                        react(&task_ctx, note_id, emoji, false).await;
+                        try_react(&history, &task_ctx, note_id, emoji, false, now_ms);
                         matched = true;
                         break;
                     }
@@ -199,7 +361,7 @@ impl Module for EmojiReactModule {
                 if !names.is_empty() {
                     let refs: Vec<&str> = names.iter().map(std::string::String::as_str).collect();
                     if crate::util::msg_includes(text, &refs) {
-                        react(&task_ctx, note_id, "🙌", false).await;
+                        try_react(&history, &task_ctx, note_id, "🙌", false, now_ms);
                     }
                 }
             }
@@ -227,5 +389,118 @@ mod tests {
         );
         // 連続したもの
         assert_eq!(extract_custom_emojis(":a: :a:"), vec![":a:", ":a:"]);
+    }
+
+    #[test]
+    fn stale_notes_are_skipped() {
+        let now = 1_800_000_000_000;
+        assert!(!is_stale(now, now));
+        assert!(!is_stale(now - MAX_NOTE_AGE_MS, now));
+        assert!(is_stale(now - MAX_NOTE_AGE_MS - 1, now));
+        assert!(!is_stale(now + 1_000, now));
+    }
+
+    #[test]
+    fn late_night_jst_is_skipped() {
+        let midnight_jst = chrono::DateTime::parse_from_rfc3339("2025-12-31T15:00:00Z")
+            .expect("valid timestamp")
+            .timestamp_millis();
+        assert!(is_late_night_jst(midnight_jst));
+        assert!(is_late_night_jst(
+            midnight_jst + 5 * 3_600_000 + 59 * 60_000
+        ));
+        assert!(!is_late_night_jst(midnight_jst + 6 * 3_600_000));
+        assert!(!is_late_night_jst(midnight_jst - 3_600_000));
+    }
+
+    #[test]
+    fn random_skip_threshold() {
+        assert!(skip_by_chance(0.0));
+        assert!(skip_by_chance(0.69));
+        assert!(!skip_by_chance(0.7));
+        assert!(!skip_by_chance(0.99));
+    }
+
+    #[test]
+    fn rate_limit_after_six_in_hour() {
+        let now = 1_800_000_000_000;
+        let five: Vec<i64> = (1..=5).map(|i| now - i * 1_000).collect();
+        assert!(!is_rate_limited(now, &five));
+        let six: Vec<i64> = (1..=6).map(|i| now - i * 1_000).collect();
+        assert!(is_rate_limited(now, &six));
+        let seven: Vec<i64> = (1..=7).map(|i| now - i * 1_000).collect();
+        assert!(is_rate_limited(now, &seven));
+        let old: Vec<i64> = (0..7)
+            .map(|i| now - RATE_LIMIT_WINDOW_MS - 1 - i * 1_000)
+            .collect();
+        assert!(!is_rate_limited(now, &old));
+    }
+
+    #[test]
+    fn recently_used_emoji_is_skipped() {
+        let recent = vec![
+            "🍕".to_string(),
+            "🍮".to_string(),
+            "🍣".to_string(),
+            "🍜".to_string(),
+        ];
+        assert!(is_recently_used("🍣", &recent));
+        assert!(is_recently_used("🍜", &recent));
+        // 直近3回より前のものは対象外
+        assert!(!is_recently_used("🍕", &recent));
+        assert!(!is_recently_used("🍕", &[]));
+    }
+
+    #[test]
+    fn reaction_delay_is_between_two_and_fifteen_seconds() {
+        assert_eq!(reaction_delay_ms(0.0), 2_000);
+        assert_eq!(reaction_delay_ms(0.5), 8_500);
+        assert_eq!(reaction_delay_ms(1.0), 15_000);
+        assert_eq!(reaction_delay_ms(-1.0), 2_000);
+        assert_eq!(reaction_delay_ms(2.0), 15_000);
+    }
+
+    #[test]
+    fn janken_counter_normalizes_variation_and_skin_tone() {
+        assert_eq!(janken_counter("🍕"), None);
+        assert_eq!(janken_counter("✊"), Some("🖐"));
+        assert_eq!(janken_counter("✌️"), Some("✊"));
+        assert_eq!(janken_counter("🖐️"), Some("✌"));
+        assert_eq!(janken_counter("✋🏻"), Some("✌"));
+    }
+
+    #[test]
+    fn immediate_reaction_bypasses_skip_lottery_but_not_rate_limit() {
+        let now = 1_800_000_000_000;
+        let mut history = ReactionHistory::default();
+        assert!(history.try_reserve("🖐", true, now, 0.0));
+        let mut full = ReactionHistory {
+            times_ms: (0..MAX_REACTIONS_PER_HOUR)
+                .map(|i| now - i as i64)
+                .collect(),
+            recent_emojis: Vec::new(),
+        };
+        assert!(!full.try_reserve("✊", true, now, 0.0));
+        // 通常リアクションは抽選に負けると予約しない
+        let mut normal = ReactionHistory::default();
+        assert!(!normal.try_reserve("🍕", false, now, 0.0));
+        assert!(normal.try_reserve("🍕", false, now, 0.99));
+    }
+
+    #[test]
+    fn rollback_releases_failed_reservation() {
+        let now = 1_800_000_000_000;
+        let mut history = ReactionHistory::default();
+        assert!(history.try_reserve("🍕", false, now, 0.99));
+        history.rollback(now, "🍕");
+        assert!(history.times_ms.is_empty());
+        assert!(history.recent_emojis.is_empty());
+    }
+
+    #[test]
+    fn rate_limit_window_boundary_is_inclusive() {
+        let now = 1_800_000_000_000;
+        let exactly_one_hour_ago = vec![now - RATE_LIMIT_WINDOW_MS; MAX_REACTIONS_PER_HOUR];
+        assert!(is_rate_limited(now, &exactly_one_hour_ago));
     }
 }

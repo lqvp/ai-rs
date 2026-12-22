@@ -649,13 +649,15 @@ impl AichatModule {
             let api2 = api_for_presence.clone();
             let fut = async move {
                 // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
-                presence.on_tool_call_start(
-                    &note_id2,
-                    is_chat_for_exec,
-                    &name,
-                    &presence_cfg,
-                    super::step2_audit::build_presence_api_call(api2.clone()),
-                );
+                presence
+                    .on_tool_call_start(
+                        &note_id2,
+                        is_chat_for_exec,
+                        &name,
+                        &presence_cfg,
+                        super::step2_audit::build_presence_api_call(api2.clone()),
+                    )
+                    .await;
                 let result = super::misskey_tools::execute_misskey_tool_call(
                     &name,
                     &arguments,
@@ -1325,12 +1327,14 @@ impl AichatModule {
             super::presence_signaler::PresenceReactionConfig::from_config(&ctx.runtime.config);
 
         if !msg.is_chat {
-            presence_signaler.start_thinking(
-                &msg.id,
-                msg.is_chat,
-                &presence_cfg,
-                super::step2_audit::build_presence_api_call(ctx.runtime.api.clone()),
-            );
+            presence_signaler
+                .start_thinking(
+                    &msg.id,
+                    msg.is_chat,
+                    &presence_cfg,
+                    super::step2_audit::build_presence_api_call(ctx.runtime.api.clone()),
+                )
+                .await;
         }
 
         // affinity/memory コンテキストの構築 (TS ChatHandler parity)

@@ -62,6 +62,21 @@ pub struct WanderState {
     pub poll_count_day: Option<String>,
     #[serde(rename = "pollCountToday", default)]
     pub poll_count_today: i64,
+    /// 日ごとの気分 (1日1回だけ決めて、その日の反応量にムラを持たせる)
+    #[serde(rename = "moodDay", default)]
+    pub mood_day: Option<String>,
+    #[serde(rename = "moodEnergy", default = "default_mood_energy")]
+    pub mood_energy: f64,
+    #[serde(rename = "moodLabel", default = "default_mood_label")]
+    pub mood_label: String,
+}
+
+fn default_mood_energy() -> f64 {
+    0.7
+}
+
+fn default_mood_label() -> String {
+    "ふつう".to_string()
 }
 
 fn create_default_state() -> WanderState {
@@ -78,6 +93,9 @@ fn create_default_state() -> WanderState {
         recent_emojis: Vec::new(),
         poll_count_day: None,
         poll_count_today: 0,
+        mood_day: None,
+        mood_energy: default_mood_energy(),
+        mood_label: default_mood_label(),
     }
 }
 
@@ -85,6 +103,7 @@ fn normalize_state(raw: serde_json::Value) -> WanderState {
     serde_json::from_value(raw).unwrap_or_else(|_| create_default_state())
 }
 
+#[derive(Clone)]
 pub struct WanderStore {
     store: Arc<JsonFileStore<WanderState>>,
 }
@@ -118,6 +137,38 @@ impl WanderStore {
             .load()
             .await
             .unwrap_or_else(|_| create_default_state())
+    }
+
+    /// その日の気分を取得する。日付が変わっていれば新しくサンプルして永続化する。
+    pub async fn ensure_daily_mood(
+        &self,
+        now_ms: i64,
+        rng: f64,
+    ) -> super::reaction_policy::DailyMood {
+        let today = super::reaction_policy::jst_day_key(now_ms);
+        let state = self.load().await;
+        if state.mood_day.as_deref() == Some(today.as_str()) {
+            return super::reaction_policy::DailyMood {
+                day: today,
+                energy: state.mood_energy,
+                label: state.mood_label,
+            };
+        }
+        let mood = super::reaction_policy::sample_daily_mood(now_ms, rng);
+        let to_store = mood.clone();
+        if let Err(e) = self
+            .store
+            .update(|state| {
+                state.mood_day = Some(to_store.day.clone());
+                state.mood_energy = to_store.energy;
+                state.mood_label = to_store.label.clone();
+                ((), true)
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "failed to persist daily mood");
+        }
+        mood
     }
 
     /// ティック判定と状態コミットを不可分に行う (TS checkAndCommitScheduleTick parity)
@@ -268,5 +319,18 @@ impl WanderStore {
                 ((), true)
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_state_without_mood_fields_uses_defaults() {
+        let state = normalize_state(serde_json::json!({ "version": 1 }));
+        assert!(state.mood_day.is_none());
+        assert!((state.mood_energy - 0.7).abs() < f64::EPSILON);
+        assert_eq!(state.mood_label, "ふつう");
     }
 }

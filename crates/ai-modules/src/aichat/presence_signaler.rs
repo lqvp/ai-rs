@@ -45,6 +45,12 @@ fn search_tool_pattern() -> regex::Regex {
         .unwrap()
 }
 
+/// presence 開始の待ち時間を ±20% の範囲で揺らす。
+pub fn jittered_delay_ms(base_ms: u64, jitter: f64) -> u64 {
+    let jitter = jitter.clamp(-1.0, 1.0) * 0.2;
+    ((base_ms as f64) * (1.0 + jitter)).max(0.0) as u64
+}
+
 pub type ApiCall = Arc<
     dyn Fn(
             String,
@@ -142,7 +148,7 @@ impl PresenceSignaler {
     }
 
     /// 思考開始 — 閾値後に思考中リアクションを1回だけ付与 (TS startThinking parity)
-    pub fn start_thinking(
+    pub async fn start_thinking(
         self: &Arc<Self>,
         note_id: &str,
         is_chat: bool,
@@ -153,14 +159,19 @@ impl PresenceSignaler {
             return;
         }
         let delay_ms = config.delay_ms.unwrap_or(2200);
+        // 毎回同じ間隔で反応し始めないよう少し揺らす
+        use rand::RngExt;
+        let jitter = rand::rng().random::<f64>() * 2.0 - 1.0;
+        let delay_ms = jittered_delay_ms(delay_ms, jitter);
         let emoji = config
             .thinking_emoji
             .clone()
             .unwrap_or_else(|| "👀".to_string());
         let this = self.clone();
         let note_id = note_id.to_string();
+        // clear / replace より前に世代を確定させる (spawn 後に読むと古い付与が復活する)
+        let epoch = self.current_epoch(&note_id).await;
         tokio::spawn(async move {
-            let epoch = this.current_epoch(&note_id).await;
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             // 世代が変わっていなければ適用
             this.apply_presence_reaction(&note_id, &emoji, epoch, &api)
@@ -169,7 +180,7 @@ impl PresenceSignaler {
     }
 
     /// ツール開始 — 調査系なら即 🔍 へ (TS onToolCallStart parity)
-    pub fn on_tool_call_start(
+    pub async fn on_tool_call_start(
         self: &Arc<Self>,
         note_id: &str,
         is_chat: bool,
@@ -189,8 +200,8 @@ impl PresenceSignaler {
             .unwrap_or_else(|| "🔍".to_string());
         let this = self.clone();
         let note_id = note_id.to_string();
+        let epoch = self.current_epoch(&note_id).await;
         tokio::spawn(async move {
-            let epoch = this.current_epoch(&note_id).await;
             this.apply_presence_reaction(&note_id, &emoji, epoch, &api)
                 .await;
         });
@@ -251,5 +262,18 @@ impl PresenceSignaler {
         };
         create_reaction(next.to_string()).await;
         FinalReactionReplacement::CreateAttempted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_stays_within_twenty_percent() {
+        assert_eq!(jittered_delay_ms(1_000, -1.0), 800);
+        assert_eq!(jittered_delay_ms(1_000, 0.0), 1_000);
+        assert_eq!(jittered_delay_ms(1_000, 1.0), 1_200);
+        assert_eq!(jittered_delay_ms(0, 1.0), 0);
     }
 }

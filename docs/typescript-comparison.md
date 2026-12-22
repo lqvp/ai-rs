@@ -9,14 +9,14 @@ TS 版 `src/modules/registry.ts` に登録されている 33 モジュールは�
 | モジュール | 機能 | Rust 版メモ |
 |---|---|---|
 | `core` | 記憶引継ぎ、呼び名設定、`modules`、バージョン応答 | 転送コードは使い捨てで、TS より厳密にダイレクトノートでのみ送受信する。friend 記憶は単一ストアスレッド上で直列化して移す。先頭メンションを除去してコマンド判定し、引継ぎ入力は 32 桁 hex 形式だけをコードとみなす。呼び名確認は依頼者本人だけが完了できる |
-| `aichat` | OpenAI 互換 LLM による会話、長期記憶、親愛度、自律反応・投稿、MCP/ツール実行 | playbook・presence reaction・wander・guardrails・会話収束制御を搭載。MCP 制約は後述 |
+| `aichat` | OpenAI 互換 LLM による会話、長期記憶、親愛度、自律反応・投稿、MCP/ツール実行 | playbook・presence reaction・wander・guardrails・会話収束制御を搭載。wander はスルー前提の人間らしい反応判断。MCP 制約は後述 |
 | `misskey-actions` | フォロー、ノート、リアクション等の高権限操作 | master 確認フローと確認待ち TTL 5 分を移植 |
 | `reminder` | やることリマインド | 12 時間毎の催促を永続化 |
 | `reaction-config` | ユーザー毎の自動リアクション on/off | 設定は friend 単位で保持 |
 | `talk` | 挨拶、褒め、なでなで等の会話反応 | 親愛度で応答が変わる |
 | `check-custom-emojis` | 新着カスタム絵文字の日次まとめ | `checkEmojisAtOnce` 対応 |
 | `emoji` | 顔文字・福笑い風の組み合わせ | TS 版の語彙・組み立てを移植 |
-| `emoji-react` | homeTimeline への自動リアクション | reaction-config と連動 |
+| `emoji-react` | homeTimeline への自動リアクション | reaction-config と連動。wander 有効時は自動停止し、スキップ・深夜抑制・間隔・上限で人間化 |
 | `fortune` | 日付+ユーザー ID の決定論的おみくじ | 再起動しても同じ結果になるよう固定シード RNG を使用 |
 | `guessing-game` | 0〜100 の数当て | 返信コンテキストで進行 |
 | `kazutori` | 数取りゲーム | ユニーク最大数字の勝者判定 |
@@ -61,6 +61,16 @@ TS 版 `src/modules/registry.ts` に登録されている 33 モジュールは�
 | 設定検証 | TypeScript schema | 不明なトップレベルセクションと既知キーの型違いは起動時エラー。拡張性の高い aichat 配下は既知キーを型付けしつつ未知キーを保持する |
 
 ## Rust 側で追加・強化された機能
+
+### 人間らしいリアクション挙動
+
+wander とリアクション周りを「全投稿に均一に反応する」機械的な挙動から、スルーを含む人間らしい行動へ寄せている (設計判断は `docs/adr/0003-human-like-reactions.md`)。
+
+wander の LLM には「何もしない」が最も自然な選択だと伝え、`reaction_budget` が 0 のティックではリアクションを禁止する。反応予算は日ごとの気分の強さ (`moodEnergy`) と時間帯係数から決まり、深夜は控えめになる。`moodLabel` はその日の気分をプロンプトに伝えるための表示用の値。絵文字は1投稿1つで、直近と同じものは `suggestedEmojis` から選び直し、代替がなければスキップする。`suggestedEmojis` には投稿に合いそうなカスタム絵文字候補を渡し、検証に通らない絵文字は決まりきった絵文字に差し替えずスキップする。リアクションの前には本文長に応じた読む時間と揺らぎを待ち、`humanizeReactions` / `minReactionDelaySeconds` / `maxReactionDelaySeconds` で調整できる。presence リアクションの開始も ±20% の範囲で揺らす。
+
+ブックマークは既定で有効、リノート/引用とフォローは既定で無効で、いずれも guardrail の予算と feature flag (`wanderBookmark` / `wanderRenote` / `wanderFollow`) で制限する。ブックマークは1ティック2件まで、リノートとフォローは1ティック1件まで。リアクションは会話の終端として扱い、`invitedOnly` (既定true) では「問いかけ・依頼・感想募集」へのリアクションだけ LLM に追いリプの是非を判断させる。旧来の確率による判定とプロンプト (`reaction-followup-legacy`) は `invitedOnly=false` のときだけ使う。
+
+wander が有効なときは LLM 側に反応判断を任せ、レガシーの emoji-react は停止する。停止するのは aichat が実際に動き、`wanderReaction` が無効化されておらず dry_run でもない場合に限る。それ以外は 70% スキップ、深夜 (JST 0:00〜5:59) の抑制、1時間あたり6件の上限、1時間より古い投稿の除外、直近絵文字の回避、ランダム遅延で機械感を減らす。
 
 ### 地震画像レンダリング
 
