@@ -19,12 +19,13 @@ mkdir -p ./agent-workspace
 TOOLBOX_WORKSPACE="$PWD/agent-workspace" python3 tools/agent-toolbox/server.py
 ```
 
-既定では `0.0.0.0:8791` で待ち受けます。ワークスペースは起動時に作成されます。
+既定では `127.0.0.1:8791` で待ち受けます。ワークスペースは起動時に作成されます。別のアドレスで待ち受けたい場合は `TOOLBOX_BIND` を指定してください。
 
 ### Docker で起動
 
 ```bash
 mkdir -p ./agent-workspace
+sudo chown -R 65532:65532 ./agent-workspace
 docker build -t agent-toolbox tools/agent-toolbox
 docker run --rm --name agent-toolbox \
   -p 127.0.0.1:8791:8791 \
@@ -36,6 +37,8 @@ docker run --rm --name agent-toolbox \
 
 `--read-only` はコンテナのルートファイルシステムを読み取り専用にします。`run_python` の一時ディレクトリは `/tmp` に作られるため、tmpfs をマウントしてください。ワークスペースを読み取り専用にしたい場合は、ボリュームの指定に `:ro` を付けてください。
 
+bind mount 先のホストディレクトリは、コンテナ内で動く uid/gid 65532 が書き込める所有者・権限にします。イメージ内の `/workspace` の `chown` は bind mount すると隠れるため、ホスト側で `sudo chown -R 65532:65532 ./agent-workspace` を実行してください。読み取り専用で使う場合は `:ro` を付ければ所有権の変更は不要です。
+
 ### docker compose で起動
 
 ai-rs と同じ内部ネットワークにだけ参加させ、ホストや tailnet へポートを公開しません。
@@ -46,6 +49,8 @@ services:
     build: ./tools/agent-toolbox
     restart: unless-stopped
     read_only: true
+    environment:
+      - TOOLBOX_BIND=0.0.0.0
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     volumes:
@@ -68,12 +73,15 @@ networks:
 
 `internal: true` のネットワークでは ai-rs からは到達できますが、toolbox から外部ネットワークへは出られません。`run_python` から公開 API を調べたい場合は、その用途に限って外向き通信を許可するネットワークを使ってください。
 
+compose で使う場合も、ホスト側の `./agent-workspace` をコンテナの uid/gid 65532 が書き込めるように準備してください（例: `sudo chown -R 65532:65532 ./agent-workspace`）。読み取り専用で使う場合はボリュームに `:ro` を付けます。
+
 ## 環境変数
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `TOOLBOX_PORT` | `8791` | 待ち受けポート |
 | `TOOLBOX_WORKSPACE` | `/workspace` | ファイルツールのルート。起動時に存在しなければ作成する |
+| `TOOLBOX_BIND` | `127.0.0.1` | 待ち受けアドレス。コンテナでは `0.0.0.0` を明示する |
 
 ## ai-rs からの接続
 
@@ -135,7 +143,7 @@ curl -sS http://127.0.0.1:8791/mcp \
 
 Python 3 をシェルを経由せずに起動し、一時ディレクトリを cwd と `HOME` にします。環境変数は `PATH`、`HOME`、`TMPDIR`、`LANG=C.UTF-8`、`AGENT_WORKSPACE` だけです。`AGENT_WORKSPACE` はワークスペースのルートを指します。
 
-stdout と stderr をまとめて終了コードとともに返します。出力は約 8000 文字で切り、切り捨てた場合はその旨を書きます。timeout を超えたプロセスはプロセスグループごと kill されます。`resource.setrlimit` が使える環境ではメモリを 512 MiB、ファイルサイズを 16 MiB、プロセス数を 64 に制限しています。
+stdout と stderr をまとめて終了コードとともに返します。出力は約 8000 文字で切り、切り捨てた場合はその旨を書きます。timeout を超えたプロセスはプロセスグループごと kill されます。`resource.setrlimit` が使える環境ではメモリを 512 MiB、ファイルサイズを 16 MiB に制限しています。プロセス数の上限はコンテナの `pids_limit` に任せます。
 
 ### `read_file`
 
@@ -147,13 +155,13 @@ stdout と stderr をまとめて終了コードとともに返します。出�
 
 引数は `path`（必須、string）、`content`（必須、string）、`mode`（任意、`overwrite` または `append`、既定 `overwrite`）です。
 
-ワークスペース内の相対パスだけを受け付けます。親ディレクトリがなければ作成します。`content` は UTF-8 で 256 KiB までです。成功すると書き込んだバイト数とモードを返します。
+ワークスペース内の相対パスだけを受け付けます。親ディレクトリがなければ作成します。既存の対象が通常ファイルでない場合（ディレクトリ、FIFO など）は拒否します。`content` は UTF-8 で 256 KiB までです。成功すると書き込んだバイト数とモードを返します。
 
 ### `list_files`
 
 引数は `path`（任意、string、既定 `.`）です。
 
-指定したディレクトリ配下のファイルを、ワークスペースからの相対パスで再帰的に列挙します。深さは 4、件数は 200 ファイルまでで、シンボリックリンクは一覧から除外します。上限で打ち切った場合はその旨が出力されます。
+指定したディレクトリ配下のファイルを、ワークスペースからの相対パスで再帰的に列挙します。深さは 4、件数は 200 ファイルまでで、シンボリックリンクは一覧から除外します。深さ上限または件数上限で打ち切った場合は、それぞれ区別してその旨が出力されます。
 
 ## セキュリティ上の注意
 

@@ -8,6 +8,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import json
+import http.client
 import os
 import sys
 import tempfile
@@ -29,7 +30,9 @@ class ToolFunctionsTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.workspace = Path(self._tmp.name).resolve()
+        self.root = Path(self._tmp.name).resolve()
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
 
     def test_run_python_returns_combined_output_and_exit_code(self) -> None:
         result = server.run_python(
@@ -171,8 +174,8 @@ print("lang=" + os.environ.get("LANG", ""))
             server.read_file("large.txt", workspace=self.workspace)
 
     def test_path_traversal_and_absolute_paths_are_rejected(self) -> None:
-        (self.workspace.parent / "outside.txt").write_text("secret")
-        self.addCleanup((self.workspace.parent / "outside.txt").unlink)
+        (self.root / "outside.txt").write_text("secret")
+        self.addCleanup((self.root / "outside.txt").unlink)
         (self.workspace / "inside.txt").write_text("inside")
 
         with self.assertRaises(server.ToolError):
@@ -185,7 +188,7 @@ print("lang=" + os.environ.get("LANG", ""))
             server.read_file(str(self.workspace / "inside.txt"), workspace=self.workspace)
 
     def test_symlink_escape_is_rejected(self) -> None:
-        outside = self.workspace.parent / "outside-secret.txt"
+        outside = self.root / "outside-secret.txt"
         outside.write_text("secret")
         self.addCleanup(outside.unlink)
         link = self.workspace / "link.txt"
@@ -214,6 +217,15 @@ print("lang=" + os.environ.get("LANG", ""))
         self.assertIn("dir/sub/c.txt", result)
         self.assertIn("d1/d2/d3/deep-ok.txt", result)
         self.assertNotIn("d1/d2/d3/d4/too-deep.txt", result)
+        self.assertIn("depth limit", result)
+
+    def test_list_files_reports_depth_truncation_with_empty_listing(self) -> None:
+        server.write_file("a/b/c/d/note.md", "x", workspace=self.workspace)
+
+        result = server.list_files(workspace=self.workspace)
+
+        self.assertIn("No files under .", result)
+        self.assertIn("depth limit", result)
 
     def test_list_files_stops_at_entry_limit(self) -> None:
         for index in range(server.MAX_LIST_ENTRIES + 5):
@@ -271,12 +283,53 @@ print("lang=" + os.environ.get("LANG", ""))
             False,
         )
 
+    def test_run_python_returns_while_descendant_holds_stdout(self) -> None:
+        code = (
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(30)'])\n"
+            "print('parent done')\n"
+        )
+        started = time.monotonic()
+        result = server.run_python(
+            code,
+            timeout_seconds=5,
+            workspace=self.workspace,
+        )
+
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("exit_code: 0", result)
+        self.assertIn("parent done", result)
+
+    def test_write_file_rejects_existing_non_regular_file(self) -> None:
+        fifo = self.workspace / "pipe"
+        try:
+            os.mkfifo(fifo)
+        except (AttributeError, OSError):
+            self.skipTest("FIFO is unavailable")
+
+        with self.assertRaises(server.ToolError):
+            server.write_file("pipe", "x", workspace=self.workspace)
+
+    def test_bind_address_defaults_to_loopback(self) -> None:
+        previous = os.environ.pop("TOOLBOX_BIND", None)
+        self.addCleanup(
+            lambda: os.environ.__setitem__("TOOLBOX_BIND", previous)
+            if previous is not None
+            else os.environ.pop("TOOLBOX_BIND", None)
+        )
+        self.assertEqual(server.bind_address(), "127.0.0.1")
+        os.environ["TOOLBOX_BIND"] = "0.0.0.0"
+        self.assertEqual(server.bind_address(), "0.0.0.0")
+
 
 class HttpServerTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.workspace = Path(self._tmp.name).resolve()
+        self.root = Path(self._tmp.name).resolve()
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
         self.server = server.ToolboxHTTPServer(
             ("127.0.0.1", 0),
             self.workspace,
@@ -326,6 +379,21 @@ class HttpServerTest(unittest.TestCase):
         ) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(json.loads(response.read()), {"status": "ok"})
+
+    def test_early_error_response_closes_connection(self) -> None:
+        host, port = self.server.server_address[:2]
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request(
+            "POST",
+            "/other",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        response.read()
+        self.assertEqual(response.status, 404)
+        self.assertEqual(response.getheader("Connection"), "close")
 
     def test_jsonrpc_initialize_list_and_call_flow(self) -> None:
         status, init = self._post_json(

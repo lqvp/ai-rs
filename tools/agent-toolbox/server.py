@@ -14,7 +14,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath
@@ -30,6 +29,7 @@ SERVER_VERSION = "0.1.0"
 PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_PORT = 8791
 DEFAULT_WORKSPACE = "/workspace"
+DEFAULT_BIND = "127.0.0.1"
 
 MAX_FILE_BYTES = 256 * 1024
 DEFAULT_READ_MAX_CHARS = 8000
@@ -42,7 +42,6 @@ MAX_REQUEST_BYTES = 4 * 1024 * 1024
 
 PYTHON_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 PYTHON_FILE_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
-PYTHON_PROCESS_LIMIT = 64
 
 # 制限は子プロセス側のブートストラップで設定する。ThreadingHTTPServer の
 # スレッドから preexec_fn を使うと fork 後の Python コード実行がデッドロック
@@ -59,8 +58,6 @@ PYTHON_BOOTSTRAP = (
     "        pass\n"
     f"_lower(resource.RLIMIT_AS, {PYTHON_MEMORY_LIMIT_BYTES})\n"
     f"_lower(resource.RLIMIT_FSIZE, {PYTHON_FILE_SIZE_LIMIT_BYTES})\n"
-    "if hasattr(resource, 'RLIMIT_NPROC'):\n"
-    f"    _lower(resource.RLIMIT_NPROC, {PYTHON_PROCESS_LIMIT})\n"
     "sys.argv = ['toolbox']\n"
     "exec(compile(sys.stdin.read(), '<toolbox>', 'exec'), {'__name__': '__main__'})\n"
 )
@@ -74,6 +71,10 @@ def _workspace_root(workspace: Path | None) -> Path:
     if workspace is None:
         workspace = Path(os.environ.get("TOOLBOX_WORKSPACE", DEFAULT_WORKSPACE))
     return Path(workspace).resolve()
+
+
+def bind_address() -> str:
+    return os.environ.get("TOOLBOX_BIND", DEFAULT_BIND)
 
 
 def _safe_path(root: Path, raw_path: str) -> Path:
@@ -117,6 +118,16 @@ def _truncate_chars(text: str, limit: int, label: str) -> str:
     return f"{text[:limit]}\n... ({label} truncated: {omitted} chars omitted)"
 
 
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run_python(
     code: str,
     timeout_seconds: int = 15,
@@ -135,7 +146,6 @@ def run_python(
     root = _workspace_root(workspace)
     tmpdir = tempfile.mkdtemp(prefix="agent-toolbox-")
     proc: subprocess.Popen[bytes] | None = None
-    reader: threading.Thread | None = None
     try:
         env = {
             "PATH": os.environ.get(
@@ -148,85 +158,62 @@ def run_python(
         }
 
         python = sys.executable or "python3"
-        proc = subprocess.Popen(
-            [python, "-c", PYTHON_BOOTSTRAP],
-            cwd=tmpdir,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(code.encode("utf-8"))
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-
-        chunks: list[bytes] = []
-        captured = 0
-        capture_truncated = False
-
-        def drain_output() -> None:
-            nonlocal captured, capture_truncated
-            assert proc is not None and proc.stdout is not None
-            while True:
-                try:
-                    chunk = proc.stdout.read(8192)
-                except (OSError, ValueError):
-                    break
-                if not chunk:
-                    break
-                if captured < MAX_CAPTURE_BYTES:
-                    remaining = MAX_CAPTURE_BYTES - captured
-                    take = chunk[:remaining]
-                    chunks.append(take)
-                    captured += len(take)
-                    if len(take) < len(chunk):
-                        capture_truncated = True
-                else:
-                    capture_truncated = True
-
-        reader = threading.Thread(target=drain_output, daemon=True)
-        reader.start()
-
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        # stdout をパイプではなく一時ファイルへ向ける。子孫が stdout を
+        # 保持したままでも EOF 待ちで呼び出しが止まらないようにするため。
+        with tempfile.TemporaryFile(dir=tmpdir) as output_file:
+            proc = subprocess.Popen(
+                [python, "-c", PYTHON_BOOTSTRAP],
+                cwd=tmpdir,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=output_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+            assert proc.stdin is not None
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                proc.kill()
-            proc.wait()
-
-        reader.join(timeout=5)
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
+                proc.stdin.write(code.encode("utf-8"))
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
                 pass
 
-        output = b"".join(chunks).decode("utf-8", errors="replace")
+            timed_out = False
+            try:
+                proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process_group(proc)
+                try:
+                    proc.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+
+            # 直接の子が終了しても残っている同一プロセスグループを先に終わらせる。
+            _kill_process_group(proc)
+            output_file.seek(0)
+            raw_output = output_file.read(MAX_CAPTURE_BYTES + 1)
+
+        capture_truncated = len(raw_output) > MAX_CAPTURE_BYTES
+        output = raw_output[:MAX_CAPTURE_BYTES].decode("utf-8", errors="replace")
         if not output:
             output = "(no output)"
         elif capture_truncated:
             output += "\n... (output truncated)"
         output = _truncate_chars(output, MAX_OUTPUT_CHARS, "output")
 
-        header = f"exit_code: {proc.returncode}"
+        exit_code = proc.returncode if proc.returncode is not None else -9
+        header = f"exit_code: {exit_code}"
         if timed_out:
             header += f" (timed out after {timeout_seconds}s)"
         return f"{header}\n--- output ---\n{output}"
     finally:
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass
+            _kill_process_group(proc)
             try:
                 proc.wait(timeout=1)
             except (subprocess.TimeoutExpired, OSError):
@@ -285,8 +272,10 @@ def write_file(
 
     root = _workspace_root(workspace)
     target = _safe_path(root, path)
-    if target.exists() and target.is_dir():
-        raise ToolError(f"path is a directory: {path}")
+    if target.exists() and not target.is_file():
+        if target.is_dir():
+            raise ToolError(f"path is a directory: {path}")
+        raise ToolError(f"path is not a regular file: {path}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     open_mode = "a" if mode == "append" else "w"
@@ -320,9 +309,10 @@ def list_files(
     )
     files: list[str] = []
     truncated = False
+    depth_truncated = False
 
     def walk(directory: Path, rel_prefix: str, depth: int) -> None:
-        nonlocal truncated
+        nonlocal truncated, depth_truncated
         if len(files) >= MAX_LIST_ENTRIES:
             truncated = True
             return
@@ -345,6 +335,8 @@ def list_files(
                 if entry.is_dir(follow_symlinks=False):
                     if depth < MAX_LIST_DEPTH:
                         walk(Path(entry.path), rel, depth + 1)
+                    else:
+                        depth_truncated = True
                 elif entry.is_file(follow_symlinks=False):
                     files.append(rel)
             except OSError:
@@ -354,12 +346,21 @@ def list_files(
 
     display = "." if not prefix else prefix
     if not files:
-        return f"No files under {display}."
+        message = f"No files under {display}."
+        if depth_truncated:
+            message += (
+                f"\n... (depth limit {MAX_LIST_DEPTH} reached; deeper entries omitted)"
+            )
+        return message
     lines = [
         f"Files under {display} "
         f"(max depth {MAX_LIST_DEPTH}, max {MAX_LIST_ENTRIES}):"
     ]
     lines.extend(files)
+    if depth_truncated:
+        lines.append(
+            f"... (depth limit {MAX_LIST_DEPTH} reached; deeper entries omitted)"
+        )
     if truncated:
         lines.append(
             f"... (truncated at {MAX_LIST_ENTRIES} entries; more files exist)"
@@ -695,6 +696,7 @@ class ToolboxHTTPServer(ThreadingHTTPServer):
 
 class ToolboxHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep normal operation quiet; unexpected exceptions still reach stderr.
@@ -705,6 +707,11 @@ class ToolboxHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if status >= 400:
+            # 早期エラーで本文を読まずに返す場合も、未読データが
+            # keep-alive 接続の次の要求として解釈されないよう閉じる。
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -767,7 +774,7 @@ def main() -> None:
     workspace = Path(
         os.environ.get("TOOLBOX_WORKSPACE", DEFAULT_WORKSPACE)
     ).resolve()
-    server = ToolboxHTTPServer(("0.0.0.0", port), workspace)
+    server = ToolboxHTTPServer((bind_address(), port), workspace)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
