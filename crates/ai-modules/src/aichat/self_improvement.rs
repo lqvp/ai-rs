@@ -142,11 +142,9 @@ pub async fn run_self_improvement_tick(
         .requests_path
         .as_deref()
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| tail_chars(&text, MAX_REQUESTS_CHARS))
-        .unwrap_or_default();
+        .map_or_default(|text| tail_chars(&text, MAX_REQUESTS_CHARS));
     let existing = std::fs::read_to_string(&output_path)
-        .map(|text| tail_chars(&text, MAX_PROMPT_EXISTING_CHARS))
-        .unwrap_or_default();
+        .map_or_default(|text| tail_chars(&text, MAX_PROMPT_EXISTING_CHARS));
 
     let prompt = format!(
         "あなたは Misskey bot「ツナ」の自己改善担当です。以下の最近の会話・長期記憶・改善依頼・既存の成長メモを読み、次回以降の振る舞いで改善できる点を整理してください。\n\
