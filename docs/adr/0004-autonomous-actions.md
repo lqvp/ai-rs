@@ -86,4 +86,5 @@ write capability の送信は `ActionLedger` (`memoryDir/aichat-action-ledger.js
 - 第三者コンテキストやツール結果を読んだ後の write は、T1 に明示されていない限り確認待ちになる。master の明示依頼でも、target/action/本文が T1 から決定的に検証できない場合は確認が必要になる。
 - 確認待ちは再起動後も保持され、確認文ノートへの返信が必須になる。別ルームや別メッセージからの「実行」は通らない。
 - 新規に `memoryDir/aichat-autonomy-state.json`、`aichat-pending-confirmations.json`、`aichat-action-ledger.json` が作られる。旧形式の state は既定値で読める。
+- 自律フォロー由来のユーザーは `memoryDir/aichat-autonomous-follows.json` に記録し、非フォロワー整理による解除対象から外す。
 - `[aichat.llmGuard] maxCallsPerUserPerDay` が増える。`example.config.toml` と `docs/typescript-comparison.md` を同期更新する。
