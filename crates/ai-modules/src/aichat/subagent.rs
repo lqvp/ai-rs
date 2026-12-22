@@ -2,7 +2,7 @@
 //! 長い調査・計算・コード実行を別の LLM リクエストとして走らせ、
 //! メインの会話には先に返事を返せるようにする。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -245,6 +245,7 @@ async fn run_subagent(
         include_memory_tools: false,
         mcp_runtime,
         extra_system_sections: Vec::new(),
+        external_content_seen: Arc::new(AtomicBool::new(false)),
         misskey_api: None,
     };
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

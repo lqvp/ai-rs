@@ -641,7 +641,7 @@ pub(super) async fn run_wander_tick(
                     let decision = safety.check_autonomous_action(
                         "eventFollowUp",
                         Some(&candidate.user_id),
-                        false,
+                        true,
                         &build_guardrail_config(&ctx.runtime.config),
                     );
                     match decision {

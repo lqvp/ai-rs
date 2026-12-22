@@ -595,8 +595,14 @@ impl Module for AichatModule {
                                 return;
                             };
                             let llm_guard = state.llm_guard.clone();
+                            let safety_controller = state.safety_controller.clone();
                             drop(guard);
-                            super::autonomous_posts::run_auto_note(&ctx2, &llm_guard).await;
+                            super::autonomous_posts::run_auto_note(
+                                &ctx2,
+                                &llm_guard,
+                                &safety_controller,
+                            )
+                            .await;
                         }
                     },
                 );
@@ -615,12 +621,14 @@ impl Module for AichatModule {
                         return;
                     };
                     let llm_guard = state.llm_guard.clone();
+                    let safety_controller = state.safety_controller.clone();
                     let playbook_text = state.playbook_loader.load();
                     let template_loader = state.prompt_template_loader.clone();
                     drop(guard);
                     super::autonomous_posts::run_keyword_composition(
                         &ctx2,
                         &llm_guard,
+                        &safety_controller,
                         playbook_text,
                         &template_loader,
                     )

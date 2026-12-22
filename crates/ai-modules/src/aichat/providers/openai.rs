@@ -20,6 +20,7 @@ use crate::aichat::tools::{
 };
 use crate::aichat::types::{AiChat, Base64File, OpenaiMessage, OpenaiToolCall};
 use ai_core::ModuleContext;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn parsed_to_openai(call: &crate::aichat::tool_call_parser::ParsedToolCall) -> OpenaiToolCall {
@@ -289,6 +290,8 @@ pub struct OpenaiProviderContext<'a> {
     /// capability 名の判定用 — ルーティングで使う
     pub capability_names: std::collections::HashSet<String>,
     pub extra_system_sections: Vec<String>,
+    /// ツール結果や外部コンテンツがモデル文脈へ入った場合 true。
+    pub external_content_seen: Arc<AtomicBool>,
     /// misskey api 呼び出し (endpoint, params) → json
     pub misskey_api: Option<
         Arc<
@@ -309,7 +312,6 @@ fn is_read_only_tool(name: &str) -> bool {
 
 fn is_parallel_safe_tool(name: &str) -> bool {
     is_read_only_tool(name)
-        || name == "run_python"
         || name == "misskey_search_users"
         || name == "mcp__agent_toolbox__read_file"
         || name == "mcp__agent_toolbox__list_files"
@@ -873,6 +875,7 @@ pub async fn gen_text_by_openai_detailed(
         }
 
         for (call, content, _) in &results {
+            provider.external_content_seen.store(true, Ordering::SeqCst);
             messages.push(OpenaiMessage::Tool {
                 tool_call_id: call.id.clone(),
                 content: content.clone(),
@@ -940,7 +943,7 @@ mod tests {
         assert!(is_parallel_safe_tool("kagi_search"));
         assert!(is_parallel_safe_tool("misskey_show_note"));
         assert!(is_parallel_safe_tool("misskey_search_users"));
-        assert!(is_parallel_safe_tool("run_python"));
+        assert!(!is_parallel_safe_tool("run_python"));
         assert!(is_parallel_safe_tool("mcp__agent_toolbox__read_file"));
         assert!(is_parallel_safe_tool("mcp__kagi__kagi_search_fetch"));
         assert!(!is_parallel_safe_tool("misskey_create_note"));

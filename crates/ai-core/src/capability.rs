@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -72,6 +73,7 @@ impl CapabilityResult {
 
 /// 実行コンテキスト。risk ベースのアクセス制御に使う情報を保持。
 /// TS 版の `ctx.msg` 相当のフィールドを持ち、capability が依頼者に応答できるようにする。
+#[derive(Clone)]
 pub struct CapabilityExecutionContext {
     pub is_master: bool,
     /// 設定済み masterUserId とローカルユーザーの ID が厳密一致した場合だけ true。
@@ -92,6 +94,10 @@ pub struct CapabilityExecutionContext {
     pub visibility: Option<String>,
     /// specified visibility の宛先。
     pub visible_user_ids: Vec<String>,
+    /// ツール結果や URL プレビューなど外部コンテンツがモデル文脈へ入った場合 true。
+    pub external_content_seen: Arc<AtomicBool>,
+    /// 直接ユーザー発言の生テキスト (T1 grounding 判定用)。
+    pub t1_user_text: String,
 }
 
 impl CapabilityExecutionContext {
@@ -108,6 +114,8 @@ impl CapabilityExecutionContext {
             msg_id: String::new(),
             visibility: None,
             visible_user_ids: Vec::new(),
+            external_content_seen: Arc::new(AtomicBool::new(false)),
+            t1_user_text: String::new(),
         }
     }
 }
