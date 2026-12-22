@@ -105,6 +105,7 @@ fn react(
     reaction: &str,
     immediate: bool,
     history: Arc<Mutex<ReactionHistory>>,
+    reservation_id: u64,
     now_ms: i64,
 ) {
     let delay_ms = if immediate {
@@ -120,52 +121,83 @@ fn react(
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         let r = ai_misskey::Reaction::parse(&reaction);
-        if let Err(e) = api.create_reaction(&note_id, &r).await {
-            tracing::warn!(error = %e, "emoji-react failed");
-            // 失敗した試行でレート上限や直近絵文字を消費しない
-            if let Ok(mut h) = history.lock() {
-                h.rollback(now_ms, &reaction);
+        match api.create_reaction(&note_id, &r).await {
+            Ok(()) => {
+                if let Ok(mut h) = history.lock() {
+                    h.complete(reservation_id, now_ms, &reaction);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "emoji-react failed");
+                // 失敗した予約だけを取り消し、成功済みの履歴は変えない
+                if let Ok(mut h) = history.lock() {
+                    h.cancel(reservation_id);
+                }
             }
         }
     });
 }
 
+#[derive(Debug, PartialEq)]
+struct PendingReservation {
+    id: u64,
+    at_ms: i64,
+    emoji: String,
+}
+
 #[derive(Default)]
 struct ReactionHistory {
-    times_ms: Vec<i64>,
+    successful_times_ms: Vec<i64>,
     recent_emojis: Vec<String>,
+    pending: Vec<PendingReservation>,
+    next_id: u64,
 }
 
 impl ReactionHistory {
-    fn try_reserve(&mut self, reaction: &str, immediate: bool, now_ms: i64, roll: f64) -> bool {
-        self.times_ms
-            .retain(|&t| t >= now_ms.saturating_sub(RATE_LIMIT_WINDOW_MS));
-        if is_rate_limited(now_ms, &self.times_ms) {
-            return false;
+    fn try_reserve(
+        &mut self,
+        reaction: &str,
+        immediate: bool,
+        now_ms: i64,
+        roll: f64,
+    ) -> Option<u64> {
+        let cutoff = now_ms.saturating_sub(RATE_LIMIT_WINDOW_MS);
+        self.successful_times_ms.retain(|&t| t >= cutoff);
+        self.pending.retain(|p| p.at_ms >= cutoff);
+        let mut active_times = self.successful_times_ms.clone();
+        active_times.extend(self.pending.iter().map(|p| p.at_ms));
+        if is_rate_limited(now_ms, &active_times) {
+            return None;
         }
         // じゃんけん連鎖の即時返しはゲームの応答なのでスキップ抽選の対象外
         if !immediate && skip_by_chance(roll) {
-            return false;
+            return None;
         }
         // じゃんけん連鎖の即時返しは同じ絵文字を続けるため例外にする
         if !immediate && is_recently_used(reaction, &self.recent_emojis) {
-            return false;
+            return None;
         }
-        self.times_ms.push(now_ms);
-        self.recent_emojis.push(reaction.to_string());
-        if self.recent_emojis.len() > RECENT_EMOJI_WINDOW {
-            self.recent_emojis.remove(0);
-        }
-        true
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.pending.push(PendingReservation {
+            id,
+            at_ms: now_ms,
+            emoji: reaction.to_string(),
+        });
+        Some(id)
     }
 
-    fn rollback(&mut self, now_ms: i64, reaction: &str) {
-        if let Some(pos) = self.times_ms.iter().rposition(|&t| t == now_ms) {
-            self.times_ms.remove(pos);
+    fn complete(&mut self, id: u64, now_ms: i64, reaction: &str) {
+        self.pending.retain(|p| p.id != id);
+        self.successful_times_ms.push(now_ms);
+        self.recent_emojis.push(reaction.to_string());
+        while self.recent_emojis.len() > RECENT_EMOJI_WINDOW {
+            self.recent_emojis.remove(0);
         }
-        if let Some(pos) = self.recent_emojis.iter().rposition(|e| e == reaction) {
-            self.recent_emojis.remove(pos);
-        }
+    }
+
+    fn cancel(&mut self, id: u64) {
+        self.pending.retain(|p| p.id != id);
     }
 }
 
@@ -180,9 +212,10 @@ fn try_react(
     let Ok(mut h) = history.lock() else {
         return;
     };
-    if !h.try_reserve(reaction, immediate, now_ms, rand::random::<f64>()) {
+    let Some(reservation_id) = h.try_reserve(reaction, immediate, now_ms, rand::random::<f64>())
+    else {
         return;
-    }
+    };
     drop(h);
     react(
         ctx,
@@ -190,6 +223,7 @@ fn try_react(
         reaction,
         immediate,
         Arc::clone(history),
+        reservation_id,
         now_ms,
     );
 }
@@ -473,28 +507,66 @@ mod tests {
     fn immediate_reaction_bypasses_skip_lottery_but_not_rate_limit() {
         let now = 1_800_000_000_000;
         let mut history = ReactionHistory::default();
-        assert!(history.try_reserve("🖐", true, now, 0.0));
+        let id = history
+            .try_reserve("🖐", true, now, 0.0)
+            .expect("immediate reserve");
+        history.complete(id, now, "🖐");
         let mut full = ReactionHistory {
-            times_ms: (0..MAX_REACTIONS_PER_HOUR)
+            successful_times_ms: (0..MAX_REACTIONS_PER_HOUR)
                 .map(|i| now - i as i64)
                 .collect(),
-            recent_emojis: Vec::new(),
+            ..Default::default()
         };
-        assert!(!full.try_reserve("✊", true, now, 0.0));
+        assert!(full.try_reserve("✊", true, now, 0.0).is_none());
         // 通常リアクションは抽選に負けると予約しない
         let mut normal = ReactionHistory::default();
-        assert!(!normal.try_reserve("🍕", false, now, 0.0));
-        assert!(normal.try_reserve("🍕", false, now, 0.99));
+        assert!(normal.try_reserve("🍕", false, now, 0.0).is_none());
+        assert!(normal.try_reserve("🍕", false, now, 0.99).is_some());
     }
 
     #[test]
-    fn rollback_releases_failed_reservation() {
+    fn cancel_releases_failed_reservation() {
         let now = 1_800_000_000_000;
         let mut history = ReactionHistory::default();
-        assert!(history.try_reserve("🍕", false, now, 0.99));
-        history.rollback(now, "🍕");
-        assert_eq!(history.times_ms, Vec::<i64>::new());
+        let id = history
+            .try_reserve("🍕", false, now, 0.99)
+            .expect("reserve");
+        history.cancel(id);
+        assert_eq!(history.successful_times_ms, Vec::<i64>::new());
         assert_eq!(history.recent_emojis, Vec::<String>::new());
+        assert_eq!(history.pending, Vec::<PendingReservation>::new());
+    }
+
+    #[test]
+    fn failed_reservation_keeps_successful_history_and_other_reservations() {
+        let now = 1_800_000_000_000;
+        let mut history = ReactionHistory::default();
+        for emoji in ["🍕", "🍮", "🍣"] {
+            let id = history
+                .try_reserve(emoji, false, now, 0.99)
+                .expect("reserve");
+            history.complete(id, now, emoji);
+        }
+        let failed = history
+            .try_reserve("🍜", false, now, 0.99)
+            .expect("reserve");
+        history.cancel(failed);
+        assert_eq!(
+            history.recent_emojis,
+            vec!["🍕".to_string(), "🍮".to_string(), "🍣".to_string()]
+        );
+        assert_eq!(history.successful_times_ms.len(), 3);
+
+        let a = history
+            .try_reserve("🖐", true, now, 0.0)
+            .expect("immediate a");
+        let b = history
+            .try_reserve("🖐", true, now, 0.0)
+            .expect("immediate b");
+        history.complete(b, now, "🖐");
+        history.cancel(a);
+        assert_eq!(history.recent_emojis.last().map(String::as_str), Some("🖐"));
+        assert_eq!(history.successful_times_ms.len(), 4);
     }
 
     #[test]

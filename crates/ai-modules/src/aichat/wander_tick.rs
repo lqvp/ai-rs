@@ -384,11 +384,9 @@ pub(super) async fn run_wander_tick(
                 .get("localOnly")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let is_favorited = note
-                .get("isFavorited")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let can_bookmark = enable_bookmarks && !is_favorited;
+            // タイムラインの note には isFavorited が含まれないため、
+            // 既に行動したノートは acted_note_ids 側で除外する
+            let can_bookmark = enable_bookmarks;
             let can_renote = enable_renotes && !local_only;
             let can_follow = enable_follows && !is_following;
 
