@@ -35,6 +35,7 @@ pub mod reaction_handler;
 pub mod reaction_policy;
 pub mod self_improvement;
 pub mod session_lifecycle;
+pub mod social_ack;
 pub mod step2_audit;
 pub mod structured_llm;
 pub mod subagent;

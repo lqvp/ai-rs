@@ -72,6 +72,8 @@ wander の LLM には「何もしない」が最も自然な選択だと伝え�
 
 wander が有効なときは LLM 側に反応判断を任せ、レガシーの emoji-react は停止する。停止するのは aichat が実際に動き、`wanderReaction` が無効化されておらず dry_run でもない場合に限る。それ以外は 70% スキップ、深夜 (JST 0:00〜5:59) の抑制、1時間あたり6件の上限、1時間より古い投稿の除外、直近絵文字の回避、ランダム遅延で機械感を減らす。
 
+受信側の社会的行動として、リノート/引用通知には `[aichat.social]` の `renoteAck` (既定 true) に従い、35% の確率とユーザーごと12時間のクールダウンで通知のノートへ `❤️` を1つ付ける。自分自身・bot・opt-out ユーザー・restricted visibility は除外し、`reaction-config` による自動リアクション無効化と guardrail (`renoteAck`) の feature flag・予算・dry_run を尊重する。フォロー通知へのフォローバックは `followBack` (既定 false) を有効化したときだけ行い、`follow.allowedHosts` / `follow.excludeInstances` と既フォローを確認して guardrail (`followBack`) の予算を通す。どちらも実行前に2〜10秒の揺らぎを置き、既存のリアクション追いリプの遅延処理とは独立している。
+
 ### 地震画像レンダリング
 
 TS 版の `earthquake_warning` は通知文生成が中心だが、Rust 版では `docs/earthquake-renderer-design.md` に基づく画像生成まで実装されている。

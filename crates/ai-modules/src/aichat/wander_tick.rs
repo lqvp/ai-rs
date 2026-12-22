@@ -180,6 +180,9 @@ pub(super) async fn run_wander_tick(
         affinity_score: i64,
         relationship: &'static str,
         age_minutes: i64,
+        reaction_count: u64,
+        reply_count: u64,
+        renote_count: u64,
         can_bookmark: bool,
         can_renote: bool,
         can_follow: bool,
@@ -278,6 +281,18 @@ pub(super) async fn run_wander_tick(
                 .and_then(|t| t.as_str())
                 .unwrap_or("")
                 .to_string();
+            let reaction_count = note
+                .get("reactionCount")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let reply_count = note
+                .get("replyCount")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let renote_count = note
+                .get("renoteCount")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
 
             // TS parity の除外条件
             if note.get("cw").is_some_and(|c| !c.is_null()) {
@@ -406,6 +421,9 @@ pub(super) async fn run_wander_tick(
                 affinity_score: entry.score,
                 relationship,
                 age_minutes: age_ms / 60_000,
+                reaction_count,
+                reply_count,
+                renote_count,
                 can_bookmark,
                 can_renote,
                 can_follow,
@@ -666,6 +684,9 @@ pub(super) async fn run_wander_tick(
                 "affinity": c.affinity_score,
                 "relationship": c.relationship,
                 "ageMinutes": c.age_minutes,
+                "reactionCount": c.reaction_count,
+                "replyCount": c.reply_count,
+                "renoteCount": c.renote_count,
                 "canBookmark": c.can_bookmark,
                 "canRenote": c.can_renote,
                 "canFollow": c.can_follow,
@@ -1276,6 +1297,8 @@ pub(super) async fn run_wander_tick(
             if candidate.can_reply
                 && reply_feature_enabled
                 && !acted_ids.contains(&candidate.note_id)
+                && rand::rng().random::<f64>()
+                    < super::reaction_policy::reply_probability_bias(daily_mood.energy, hour)
             {
                 // 自律アクションのガードレール判定 (TS checkAutonomousAction parity)
                 let action_decision = {
@@ -1373,6 +1396,17 @@ pub(super) async fn run_wander_tick(
                     );
                 }
                 if reply_allowed && !reply_dry_run && !already_in_chain {
+                    if humanize_reactions {
+                        let delay = super::reaction_policy::reading_delay_ms(
+                            candidate.text.chars().count(),
+                            min_reaction_delay_seconds,
+                            max_reaction_delay_seconds,
+                            rand::rng().random::<f64>(),
+                        );
+                        if delay > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                    }
                     let result = ctx
                         .runtime
                         .api
@@ -1600,6 +1634,11 @@ pub(super) async fn run_wander_tick(
         } else {
             base_prob
         };
+        let scaled_prob = super::reaction_policy::scaled_post_probability(
+            effective_prob,
+            daily_mood.energy,
+            hour,
+        );
         // poll は allowPoll に加えて日次上限 (TS maxPollsPerDay parity)
         let today = chrono::Utc::now()
             .with_timezone(&chrono_tz::Asia::Tokyo)
@@ -1621,7 +1660,7 @@ pub(super) async fn run_wander_tick(
         let poll_allowed =
             allow_poll_cfg && poll_count_effective < max_polls_per_day && wander_poll_feature;
         elapsed_min >= cooldown_min as f64
-            && rand::rng().random::<f64>() < effective_prob
+            && rand::rng().random::<f64>() < scaled_prob
             && (post.poll.is_none() || poll_allowed)
     } else {
         false

@@ -42,6 +42,23 @@ pub fn time_of_day_factor(hour: u32) -> f64 {
     }
 }
 
+/// 気分 (energy) と時間帯から、行動の起こりやすさを決める係数。
+fn mood_time_factor(mood_energy: f64, hour: u32) -> f64 {
+    (0.5 + 0.5 * mood_energy.clamp(0.0, 1.0)) * time_of_day_factor(hour)
+}
+
+/// 自律投稿の実効確率。気分と時間帯でスケールし、上限 0.5 を超えない。
+pub fn scaled_post_probability(effective_prob: f64, mood_energy: f64, hour: u32) -> f64 {
+    let base = effective_prob.clamp(0.0, 1.0);
+    (base * mood_time_factor(mood_energy, hour)).clamp(0.0, 0.5)
+}
+
+/// 返信の実行可否に掛ける軽い確率バイアス。低エネルギー・深夜は控えめ。
+/// 既存の can_reply / reply_max_age / クールダウンを通過した後にだけ使う。
+pub fn reply_probability_bias(mood_energy: f64, hour: u32) -> f64 {
+    mood_time_factor(mood_energy, hour).clamp(0.25, 1.0)
+}
+
 /// その日の気分を1回だけ決める。energy は 0.35..=1.0。
 pub fn sample_daily_mood(now_ms: i64, rng: f64) -> DailyMood {
     let energy = 0.35 + rng.clamp(0.0, 1.0) * 0.65;
@@ -199,6 +216,51 @@ mod tests {
     }
 
     #[test]
+    fn time_of_day_factor_boundaries() {
+        assert_eq!(time_of_day_factor(0), 0.35);
+        assert_eq!(time_of_day_factor(5), 0.35);
+        assert_eq!(time_of_day_factor(6), 0.75);
+        assert_eq!(time_of_day_factor(8), 0.75);
+        assert_eq!(time_of_day_factor(9), 1.0);
+        assert_eq!(time_of_day_factor(18), 1.0);
+        assert_eq!(time_of_day_factor(19), 1.1);
+        assert_eq!(time_of_day_factor(22), 1.1);
+        assert_eq!(time_of_day_factor(23), 0.6);
+    }
+
+    #[test]
+    fn post_probability_scales_with_mood_and_time_and_clamps() {
+        // 元気な昼は素の確率のまま
+        assert!((scaled_post_probability(0.25, 1.0, 12) - 0.25).abs() < 1e-12);
+        // 低エネルギー・深夜は下がる
+        let low_energy = scaled_post_probability(0.25, 0.35, 12);
+        let night = scaled_post_probability(0.25, 1.0, 3);
+        assert!(low_energy < 0.25);
+        assert!(night < low_energy);
+        // 上限 0.5 を超えない
+        assert_eq!(scaled_post_probability(0.5, 1.0, 20), 0.5);
+        assert_eq!(scaled_post_probability(1.0, 1.0, 12), 0.5);
+        // 0 や範囲外はクランプされる
+        assert_eq!(scaled_post_probability(0.0, 1.0, 12), 0.0);
+        assert_eq!(scaled_post_probability(-1.0, 1.0, 12), 0.0);
+        assert_eq!(scaled_post_probability(0.25, 2.0, 12), 0.25);
+        assert!(scaled_post_probability(0.25, -1.0, 12) > 0.0);
+    }
+
+    #[test]
+    fn reply_bias_scales_with_mood_and_time() {
+        let high = reply_probability_bias(1.0, 12);
+        let low = reply_probability_bias(0.35, 12);
+        let night = reply_probability_bias(1.0, 3);
+        assert_eq!(high, 1.0);
+        assert_eq!(reply_probability_bias(1.0, 20), 1.0);
+        assert!(low < high);
+        assert!(night < high);
+        assert!(night >= 0.25);
+        assert_eq!(reply_probability_bias(0.0, 3), 0.25);
+    }
+
+    #[test]
     fn delay_is_clamped_and_jittered() {
         let short = reading_delay_ms(10, 2, 20, 0.5);
         assert!((2_000..=20_000).contains(&short));
@@ -208,6 +270,17 @@ mod tests {
         assert!((2_000..=20_000).contains(&reading_delay_ms(10, 2, 20, 0.0)));
         assert!((2_000..=20_000).contains(&reading_delay_ms(1_000, 2, 20, 1.0)));
         assert_eq!(reading_delay_ms(10, 5, 2, 0.5), 5_000);
+    }
+
+    #[test]
+    fn reading_delay_respects_text_length_and_bounds() {
+        // 返信の読む時間として使う場合も、本文が長いほど待ち上限を超えない
+        let short = reading_delay_ms(5, 2, 20, 0.0);
+        let long = reading_delay_ms(100, 2, 20, 0.0);
+        assert_eq!(short, 2_000);
+        assert!(short <= long);
+        assert!(long <= 20_000);
+        assert_eq!(reading_delay_ms(10, 0, 0, 0.5), 0);
     }
 
     #[test]
@@ -251,5 +324,12 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.energy >= 0.35 && a.energy <= 1.0);
         assert_ne!(a.label, "");
+    }
+
+    #[test]
+    fn mood_energy_is_clamped_to_range() {
+        assert_eq!(sample_daily_mood(0, -1.0).energy, 0.35);
+        assert_eq!(sample_daily_mood(0, 2.0).energy, 1.0);
+        assert_eq!(sample_daily_mood(0, 1.0).label, "おしゃべり");
     }
 }

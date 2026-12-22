@@ -129,6 +129,10 @@ poll = true
 # userCooldownMinutes = 360
 # noteMaxAgeMinutes = 15
 
+[aichat.social]
+# renoteAck = true             # リノート/引用通知への絵文字リアクション (確率・クールダウンあり)
+# followBack = false           # フォロー通知へのフォローバック (既定OFF)
+
 [aichat.memory]
 # enabled = true               # 長期記憶の抽出
 # readEnabled = true

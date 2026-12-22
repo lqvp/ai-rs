@@ -129,6 +129,9 @@ impl Config {
     pub fn aichat_reaction_follow_up(&self) -> Option<&AichatReactionFollowUp> {
         self.aichat.as_ref()?.reaction_follow_up.as_ref()
     }
+    pub fn aichat_social(&self) -> Option<&AichatSocial> {
+        self.aichat.as_ref()?.social.as_ref()
+    }
     pub fn aichat_self_improvement(&self) -> Option<&AichatSelfImprovement> {
         self.aichat.as_ref()?.self_improvement.as_ref()
     }
@@ -390,6 +393,22 @@ invitedOnly = false
             .aichat_reaction_follow_up()
             .expect("reaction follow up");
         assert!(follow_up.invited_only_enabled());
+    }
+
+    #[test]
+    fn social_defaults_and_overrides() {
+        let toml_src = format!("{MINIMAL}\n[aichat.social]\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let social = config.aichat_social().expect("social");
+        assert!(social.renote_ack_enabled());
+        assert!(!social.follow_back_enabled());
+
+        let toml_src =
+            format!("{MINIMAL}\n[aichat.social]\nrenoteAck = false\nfollowBack = true\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let social = config.aichat_social().expect("social");
+        assert!(!social.renote_ack_enabled());
+        assert!(social.follow_back_enabled());
     }
 
     #[test]
@@ -683,6 +702,7 @@ pub struct AichatSection {
     pub chat: Option<AichatChat>,
     pub guardrails: Option<AichatGuardrails>,
     pub reaction_follow_up: Option<AichatReactionFollowUp>,
+    pub social: Option<AichatSocial>,
     pub self_improvement: Option<AichatSelfImprovement>,
     pub subagent: Option<AichatSubagent>,
     pub tools: Option<AichatTools>,
@@ -1030,6 +1050,27 @@ pub struct AichatReactionFollowUp {
 impl AichatReactionFollowUp {
     pub fn invited_only_enabled(&self) -> bool {
         self.invited_only.unwrap_or(true)
+    }
+}
+
+/// 受信側の社会的行動 (リノート/引用への反応、フォローバック)。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSocial {
+    /// リノート/引用通知への絵文字リアクション (既定 true)
+    pub renote_ack: Option<bool>,
+    /// フォロー通知へのフォローバック (既定 false)
+    pub follow_back: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl AichatSocial {
+    pub fn renote_ack_enabled(&self) -> bool {
+        self.renote_ack.unwrap_or(true)
+    }
+    pub fn follow_back_enabled(&self) -> bool {
+        self.follow_back.unwrap_or(false)
     }
 }
 

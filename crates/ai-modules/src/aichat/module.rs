@@ -73,6 +73,8 @@ pub struct AichatState {
     pub reply_markers: Arc<super::reaction_followup::UserReplyMarkers>,
     /// ユーザーごとの追いリプ最終実行時刻 (クールダウン永続化)
     pub followup_store: Arc<super::reaction_followup::ReactionFollowUpStore>,
+    /// リノート/引用への反応のクールダウン永続化
+    pub social_ack_store: Arc<super::social_ack::SocialAckStore>,
     /// MCP クライアントマネージャ (TS parity — サーバー discovery をキャッシュ)
     pub mcp_manager: Arc<super::mcp_tools::McpClientManager>,
     /// Step2 背景監査 (TS step2Audit parity)
@@ -347,6 +349,9 @@ impl Module for AichatModule {
             followup_store: Arc::new(super::reaction_followup::ReactionFollowUpStore::new(
                 PathBuf::from(&ctx.runtime.config.bot.memory_dir)
                     .join("aichat-reaction-followup.json"),
+            )),
+            social_ack_store: Arc::new(super::social_ack::SocialAckStore::new(
+                PathBuf::from(&memory_dir).join("aichat-social-ack.json"),
             )),
             mcp_manager: Arc::new(super::mcp_tools::McpClientManager::new()),
             step2_audit: Arc::new(super::step2_audit::Step2AuditCoordinator::new()),
@@ -624,7 +629,7 @@ impl Module for AichatModule {
             });
         }
 
-        // リアクション通知の購読 (TS onNotification parity — 好感度微増 + 追いリプ)
+        // 通知の購読 (TS onNotification parity — リアクション/リノート/フォロー)
         {
             let state_ref = self.state.clone();
             let ctxn = ctx.clone();
@@ -634,15 +639,33 @@ impl Module for AichatModule {
                     if event.event_type != "notification" {
                         continue;
                     }
-                    if event.body.get("type").and_then(|t| t.as_str()) != Some("reaction") {
-                        continue;
+                    match event.body.get("type").and_then(|t| t.as_str()) {
+                        Some("reaction") => {
+                            super::reaction_handler::handle_reaction_notification(
+                                &ctxn,
+                                &state_ref,
+                                &event.body,
+                            )
+                            .await;
+                        }
+                        Some("renote" | "quote") => {
+                            super::social_ack::handle_renote_notification(
+                                &ctxn,
+                                &state_ref,
+                                &event.body,
+                            )
+                            .await;
+                        }
+                        Some("follow") => {
+                            super::social_ack::handle_follow_notification(
+                                &ctxn,
+                                &state_ref,
+                                &event.body,
+                            )
+                            .await;
+                        }
+                        _ => {}
                     }
-                    super::reaction_handler::handle_reaction_notification(
-                        &ctxn,
-                        &state_ref,
-                        &event.body,
-                    )
-                    .await;
                 }
             });
         }

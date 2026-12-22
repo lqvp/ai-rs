@@ -47,6 +47,7 @@ pub fn default_template(name: &str) -> Option<&'static str> {
 判断のしかた:
 - まず candidates を一通り読み、mood と reaction_budget を踏まえて反応する投稿を選ぶ。reaction_budget が 0 なら reactions は空にする。
 - 全投稿にリアクションしない。宣伝・スパム・攻撃的/センシティブな話題・興味を持てない投稿・古すぎる投稿はスルーする。
+- 反応が多い投稿（reactionCount / replyCount / renoteCount が多い投稿）に無理に乗らず、自分が心から反応したい投稿だけを選ぶ。
 - affinity が高い相手や relationship が mutual / follower / following の相手には少し心が向きやすい。stranger には控えめに。
 - 同じ相手・同じ投稿に何度もアクションしない。recent_actions と同じ内容を繰り返さない。
 - reactions は reaction_budget 件以内。1投稿につき絵文字1個だけ。canReact=true のみ指定可。
@@ -188,5 +189,14 @@ mod tests {
         assert!(default_template("reaction-followup-legacy")
             .expect("legacy template")
             .contains("基本的には無理に返さず"));
+    }
+
+    #[test]
+    fn wander_template_avoids_popularity_bandwagon() {
+        let template = default_template("wander").expect("wander template");
+        assert!(template.contains("反応が多い投稿"));
+        assert!(template.contains("自分が心から反応したい投稿だけを選ぶ"));
+        assert!(template.contains("reaction_budget"));
+        assert!(template.contains("何もしない"));
     }
 }
