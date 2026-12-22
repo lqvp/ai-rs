@@ -77,6 +77,17 @@ fn success_response(text: String) -> ProviderDetailedResponse {
     }
 }
 
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
 #[allow(dead_code)] // memory ツール有効化時に使用
 fn memory_reference_pattern() -> regex::Regex {
     regex::Regex::new(r"(?i)(?:memory|メモリ|記憶|覚えて|覚えている|覚えてる|思い出して)").unwrap()
@@ -203,6 +214,7 @@ async fn post_chat_completion(
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()
         .map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
 
     let mut request = client
         .post(api_url)
@@ -219,10 +231,11 @@ async fn post_chat_completion(
                 let status = response.status().as_u16();
                 let body = response.text().await.unwrap_or_default();
                 let body: String = body.chars().take(300).collect();
+                let elapsed = started.elapsed().as_secs_f64();
                 return Err(if body.trim().is_empty() {
-                    format!("HTTP {status}")
+                    format!("HTTP {status} after {elapsed:.1}s")
                 } else {
-                    format!("HTTP {status}: {}", body.trim())
+                    format!("HTTP {status} after {elapsed:.1}s: {}", body.trim())
                 });
             }
             match response.json::<serde_json::Value>().await {
@@ -232,13 +245,21 @@ async fn post_chat_completion(
                 }
                 Err(e) => {
                     outcome.record(false, Some(LlmFailureKind::General)).await;
-                    Err(e.to_string())
+                    Err(format!(
+                        "response decode failed after {:.1}s: {}",
+                        started.elapsed().as_secs_f64(),
+                        error_chain(&e)
+                    ))
                 }
             }
         }
         Err(e) => {
             outcome.record(false, Some(LlmFailureKind::General)).await;
-            Err(e.to_string())
+            Err(format!(
+                "request failed after {:.1}s: {}",
+                started.elapsed().as_secs_f64(),
+                error_chain(&e)
+            ))
         }
     }
 }
