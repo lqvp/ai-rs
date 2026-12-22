@@ -52,7 +52,8 @@ fn client(timeout_secs: u64) -> reqwest::Client {
 }
 
 fn response_error(data: &serde_json::Value, prefix: &str) -> Option<String> {
-    let error = data.get("error")?;
+    // Kagi v1 は `errors` 配列、legacy v0 は `error` 配列を返す
+    let error = data.get("errors").or_else(|| data.get("error"))?;
     if error.is_array() && error.as_array().is_none_or(std::vec::Vec::is_empty) {
         return None;
     }
@@ -63,6 +64,19 @@ fn response_error(data: &serde_json::Value, prefix: &str) -> Option<String> {
         "Error: kagi {prefix}: {}",
         serde_json::to_string(error).unwrap_or_default()
     ))
+}
+
+fn v1_auth_header(api_key: &str) -> String {
+    format!("Bearer {api_key}")
+}
+
+async fn kagi_status_error(response: reqwest::Response, prefix: &str) -> String {
+    let status = response.status().as_u16();
+    let data = response.json::<serde_json::Value>().await.ok();
+    if let Some(error) = data.as_ref().and_then(|d| response_error(d, prefix)) {
+        return format!("{error} (status {status})");
+    }
+    format!("Error: kagi API returned status {status}")
 }
 
 fn format_kagi_error(err: &reqwest::Error, source: &str) -> String {
@@ -147,7 +161,7 @@ pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
     let result = client(timeout_secs)
         .post(format!("{KAGI_V1_ENDPOINT}/search"))
         .headers(v1_headers())
-        .header("Authorization", format!("Bot {api_key}"))
+        .header("Authorization", v1_auth_header(api_key))
         .json(&body)
         .send()
         .await;
@@ -157,10 +171,7 @@ pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
         Err(e) => return format_kagi_error(&e, "kagiSearch"),
     };
     if !response.status().is_success() {
-        return format!(
-            "Error: kagi API returned status {}",
-            response.status().as_u16()
-        );
+        return kagi_status_error(response, "search failed").await;
     }
     let data: serde_json::Value = match response.json().await {
         Ok(d) => d,
@@ -346,7 +357,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
     let result = client(options.timeout_seconds.unwrap_or(KAGI_TIMEOUT_SECS) + 10)
         .post(format!("{KAGI_V1_ENDPOINT}/extract"))
         .headers(v1_headers())
-        .header("Authorization", format!("Bot {api_key}"))
+        .header("Authorization", v1_auth_header(api_key))
         .json(&body)
         .send()
         .await;
@@ -356,10 +367,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
         Err(e) => return format_kagi_error(&e, "kagiExtract"),
     };
     if !response.status().is_success() {
-        return format!(
-            "Error: kagi API returned status {}",
-            response.status().as_u16()
-        );
+        return kagi_status_error(response, "extract failed").await;
     }
     let data: serde_json::Value = match response.json().await {
         Ok(d) => d,
@@ -439,10 +447,7 @@ pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) ->
         Err(e) => return format_kagi_error(&e, "kagiFastGpt"),
     };
     if !response.status().is_success() {
-        return format!(
-            "Error: kagi API returned status {}",
-            response.status().as_u16()
-        );
+        return kagi_status_error(response, "fastgpt failed").await;
     }
     let data: serde_json::Value = match response.json().await {
         Ok(d) => d,
@@ -509,10 +514,7 @@ pub async fn kagi_summarize(url: &str, api_key: &Option<String>) -> String {
         Err(e) => return format_kagi_error(&e, "kagiSummarize"),
     };
     if !response.status().is_success() {
-        return format!(
-            "Error: kagi API returned status {}",
-            response.status().as_u16()
-        );
+        return kagi_status_error(response, "summarize failed").await;
     }
     let data: serde_json::Value = match response.json().await {
         Ok(d) => d,
@@ -545,5 +547,34 @@ mod review_tests {
         let value = "あ".repeat(500);
         let out = truncate(&value, 100);
         assert_eq!(out.chars().count(), 103);
+    }
+
+    #[test]
+    fn v1_auth_header_uses_bearer() {
+        assert_eq!(v1_auth_header("test-key"), "Bearer test-key");
+    }
+
+    #[test]
+    fn response_error_handles_v1_errors_array() {
+        let data = serde_json::json!({
+            "errors": [{"code": "general.malformed_token", "message": "bad token"}]
+        });
+        let err = response_error(&data, "search failed").expect("error");
+        assert!(err.contains("malformed_token"));
+    }
+
+    #[test]
+    fn response_error_handles_legacy_error_array() {
+        let data = serde_json::json!({
+            "error": [{"code": 2, "msg": "Unauthorized"}]
+        });
+        let err = response_error(&data, "summarize failed").expect("error");
+        assert!(err.contains("Unauthorized"));
+    }
+
+    #[test]
+    fn response_error_ignores_empty_errors() {
+        assert!(response_error(&serde_json::json!({"errors": []}), "search failed").is_none());
+        assert!(response_error(&serde_json::json!({"errors": null}), "search failed").is_none());
     }
 }
