@@ -622,6 +622,7 @@ impl AichatModule {
         // misskey ツール executor — api クライアントを包む (TS parity)。
         // 入力を即座にクローンするため future は 'static
         let api_for_exec = ctx.runtime.api.clone();
+        let server_host_for_exec = ctx.runtime.config.server.host.clone();
         let presence_for_exec = presence_signaler.clone();
         let step2_for_exec = step2_audit.clone();
         let presence_cfg_for_exec = super::presence_signaler::PresenceReactionConfig {
@@ -647,6 +648,7 @@ impl AichatModule {
             };
             let note_id2 = note_id_for_exec.clone();
             let api2 = api_for_presence.clone();
+            let server_host = server_host_for_exec.clone();
             let fut = async move {
                 // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
                 presence
@@ -662,10 +664,20 @@ impl AichatModule {
                     &name,
                     &arguments,
                     allow_reaction_exec,
+                    Some(server_host.as_str()),
                     move |endpoint: String, params: serde_json::Value| {
                         let api = api.clone();
                         async move {
-                            api.api::<serde_json::Value>(&endpoint, &params, false)
+                            // 読み取り系は冪等なので 429/5xx のリトライを許可する
+                            let idempotent = matches!(
+                                endpoint.as_str(),
+                                "notes/search"
+                                    | "notes/show"
+                                    | "users/search"
+                                    | "users/show"
+                                    | "users/notes"
+                            );
+                            api.api::<serde_json::Value>(&endpoint, &params, idempotent)
                                 .await
                                 .map_err(|e| {
                                     tracing::warn!(endpoint, error = %e, "misskey tool api failed");

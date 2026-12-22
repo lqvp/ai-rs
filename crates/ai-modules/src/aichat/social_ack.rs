@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn renote_gate_excludes_self_bot_optout_and_restricted() {
         assert!(passes_renote_ack_gate(false, false, "public", false));
-        assert!(passes_renote_ack_gate(false, false, "home", false));
+        assert!(!passes_renote_ack_gate(false, false, "home", false));
         assert!(!passes_renote_ack_gate(true, false, "public", false));
         assert!(!passes_renote_ack_gate(false, true, "public", false));
         assert!(!passes_renote_ack_gate(false, false, "public", true));

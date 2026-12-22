@@ -49,7 +49,7 @@ fn optional_note_id(args: &serde_json::Value, key: &str, server_host: &str) -> O
     None
 }
 
-enum UserTarget {
+pub(crate) enum UserTarget {
     Id(String),
     Acct {
         username: String,
@@ -58,7 +58,7 @@ enum UserTarget {
 }
 
 /// ユーザー指定の正規化 (TS normalizeUserTarget parity)
-fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String> {
+pub(crate) fn normalize_user_target(args: &serde_json::Value) -> Result<UserTarget, String> {
     if let Some(user_id) = optional_string(args, "userId") {
         return Ok(UserTarget::Id(user_id));
     }

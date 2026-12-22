@@ -1,11 +1,32 @@
 //! note-context.ts の移植。返信チェーン/投稿文脈の構築。
 
-const RESTRICTED_VISIBILITIES: [&str; 2] = ["specified", "followers"];
 pub const REPLY_CHAIN_CONTEXT_LIMIT: usize = 8;
 pub const USER_RECENT_CONTEXT_LIMIT: usize = 5;
 
+fn visibility_rank(visibility: &str) -> Option<u8> {
+    match visibility {
+        "public" => Some(3),
+        "home" => Some(2),
+        "followers" => Some(1),
+        "specified" => Some(0),
+        _ => None,
+    }
+}
+
+/// `source` の可視性を持つノートを `target` の公開範囲まで参照してよいかを返す。
+/// public(最も広い) > home > followers > specified(最も狭い)。
+/// target が source より広い場合は false。未知の可視性は fail-closed で false。
+/// `localOnly` は可視性とは別軸なので呼び出し側で扱う。
+pub fn visibility_allows_source_for_target(source: &str, target: &str) -> bool {
+    match (visibility_rank(source), visibility_rank(target)) {
+        (Some(source_rank), Some(target_rank)) => target_rank <= source_rank,
+        _ => false,
+    }
+}
+
 /// コンテキスト用ノートテキスト (TS contextNoteText parity)。
-/// restricted/localOnly は null、空白正規化して500字
+/// 既定では public のみ許可 (home/followers/specified/localOnly/欠落は null)、
+/// 空白正規化して500字
 pub fn context_note_text(
     local_only: bool,
     visibility: Option<&str>,
@@ -14,10 +35,9 @@ pub fn context_note_text(
     if local_only {
         return None;
     }
-    if let Some(v) = visibility {
-        if RESTRICTED_VISIBILITIES.contains(&v) {
-            return None;
-        }
+    let visibility = visibility?;
+    if !visibility_allows_source_for_target(visibility, "public") {
+        return None;
     }
     let text = text?;
     if text.trim().is_empty() {
@@ -221,11 +241,15 @@ pub async fn fetch_quoted_note_context(
         )
         .await
         .ok()?;
+    let local_only = quoted
+        .get("localOnly")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let visibility = quoted
         .get("visibility")
         .and_then(|v| v.as_str())
-        .unwrap_or("public");
-    if visibility == "specified" || visibility == "followers" {
+        .unwrap_or("");
+    if local_only || !visibility_allows_source_for_target(visibility, "public") {
         tracing::info!(%quote_id, "限定公開の引用元ノートは情報漏えい防止のためスキップします");
         return None;
     }
@@ -262,4 +286,69 @@ pub async fn find_existing_history_in_chain(
         })
         .collect();
     history.find_any_by_post_ids(&ids).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_lattice_allows_only_targets_not_wider_than_source() {
+        let cases = [
+            ("public", "public", true),
+            ("public", "home", true),
+            ("public", "followers", true),
+            ("public", "specified", true),
+            ("home", "public", false),
+            ("home", "home", true),
+            ("home", "followers", true),
+            ("home", "specified", true),
+            ("followers", "public", false),
+            ("followers", "home", false),
+            ("followers", "followers", true),
+            ("followers", "specified", true),
+            ("specified", "public", false),
+            ("specified", "home", false),
+            ("specified", "followers", false),
+            ("specified", "specified", true),
+            ("public", "localOnly", false),
+            ("localOnly", "public", false),
+            ("", "public", false),
+            ("public", "", false),
+        ];
+        for (source, target, expected) in cases {
+            assert_eq!(
+                visibility_allows_source_for_target(source, target),
+                expected,
+                "source={source} target={target}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_note_text_allows_public_only() {
+        assert_eq!(
+            context_note_text(false, Some("public"), Some("hello  world")).as_deref(),
+            Some("hello world")
+        );
+        for visibility in ["home", "followers", "specified", "localOnly", "unknown"] {
+            assert_eq!(
+                context_note_text(false, Some(visibility), Some("secret")),
+                None,
+                "visibility={visibility}"
+            );
+        }
+        assert_eq!(context_note_text(false, None, Some("secret")), None);
+        assert_eq!(
+            context_note_text(true, Some("public"), Some("secret")),
+            None
+        );
+    }
+
+    #[test]
+    fn context_note_text_truncates_to_500_chars() {
+        let long = "あ".repeat(600);
+        let text = context_note_text(false, Some("public"), Some(&long)).expect("public text");
+        assert_eq!(text.chars().count(), 500);
+    }
 }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub const RESTRICTED_VISIBILITIES: [&str; 2] = ["specified", "followers"];
+pub const RESTRICTED_VISIBILITIES: [&str; 3] = ["home", "specified", "followers"];
 /// 会話終了シグナルとみなすリアクション (TS parity)
 pub const CONVERSATION_ENDER_REACTIONS: [&str; 5] = ["👍", "👌", "✅", "👀", "like"];
 const USER_REPLY_MARKER_TTL_MS: i64 = 60 * 60 * 1000;
