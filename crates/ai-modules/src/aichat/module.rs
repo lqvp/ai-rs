@@ -465,6 +465,33 @@ impl Module for AichatModule {
 
         *self.state.lock().await = Some(state);
 
+        if ctx
+            .runtime
+            .config
+            .aichat_self_improvement()
+            .and_then(|s| s.enabled)
+            .unwrap_or(false)
+        {
+            let interval_hours = ctx
+                .runtime
+                .config
+                .aichat_self_improvement()
+                .and_then(|s| s.interval_hours)
+                .unwrap_or(12)
+                .max(1);
+            let state_ref = self.state.clone();
+            ctx.every(
+                Duration::from_secs(interval_hours * 3600),
+                move |ctx_growth| {
+                    let state_ref = state_ref.clone();
+                    async move {
+                        super::self_improvement::run_self_improvement_tick(&ctx_growth, &state_ref)
+                            .await;
+                    }
+                },
+            );
+        }
+
         // 定期タスク — wander ティックとセッションスイープ (TS parity)
         ctx.every(Duration::from_secs(WANDER_TICK_SECS), {
             let state_ref = self.state.clone();

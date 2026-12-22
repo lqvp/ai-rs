@@ -14,6 +14,29 @@ use super::module::{
     check_is_master, is_verified_master_user_id, AichatModule, ToolExecBox, MODULE_KEY,
 };
 
+async fn delete_previous_own_note(ctx: &ModuleContext, note_id: &str) -> Result<(), String> {
+    let note = ctx
+        .runtime
+        .api
+        .api::<serde_json::Value>("notes/show", &serde_json::json!({"noteId": note_id}), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = note.get("userId").and_then(|v| v.as_str()).or_else(|| {
+        note.get("user")
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+    });
+    match (owner, ctx.runtime.self_user_id.as_deref()) {
+        (Some(owner), Some(self_id)) if owner == self_id => {}
+        _ => return Err("previous note is not owned by this bot".to_string()),
+    }
+    ctx.runtime
+        .api
+        .delete_note(note_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Step2 背景監査を spawn する共通ヘルパー (TS runStep2Audit parity)
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_step2_audit(
@@ -1461,6 +1484,14 @@ impl AichatModule {
                 // フォールバック URL 情報 (TS collectUrlInfo parity —
                 // web ツール有効時にURLプレビューを参考データとして注入)
                 let mut sections = Vec::new();
+                if is_verified_master_user_id(&ctx.runtime.config, msg) && !has_third_party_context
+                {
+                    if let Some(growth) =
+                        super::self_improvement::growth_digest(&ctx.runtime.config)
+                    {
+                        sections.push(growth);
+                    }
+                }
                 if web_tools_enabled {
                     let preview = super::url_context::collect_url_info(
                         &prep.ai_chat,
@@ -1604,6 +1635,11 @@ impl AichatModule {
         let display_text = deterministic_confirmation
             .clone()
             .unwrap_or_else(|| sanitize_display_text(&result.text, Some(&msg.username)));
+        let (retract_previous, display_text) = if deterministic_confirmation.is_none() {
+            super::chat_handler::extract_retract_previous_marker(&display_text)
+        } else {
+            (false, display_text)
+        };
 
         // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
         // 決定論的確認プロンプトではスキップ — 確認対象の本文に sentinel 文字列が
@@ -1708,6 +1744,18 @@ impl AichatModule {
         let posted = crate::util::reply_note(ctx, msg, outgoing_text.clone(), None).await;
         if posted.is_err() {
             return Ok(MentionResult::handled());
+        }
+        if retract_previous {
+            let previous_id = exist
+                .latest_post_id
+                .clone()
+                .or_else(|| Some(exist.post_id.clone()))
+                .filter(|id| id != &msg.id);
+            if let Some(previous_id) = previous_id {
+                if let Err(error) = delete_previous_own_note(ctx, &previous_id).await {
+                    tracing::warn!(note_id = %previous_id, error = %error, "failed to retract previous reply");
+                }
+            }
         }
 
         // 通常返信 — Step2 が非同期でリアクションする (TS parity)

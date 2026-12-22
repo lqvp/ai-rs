@@ -28,6 +28,8 @@
 - capability オーケストレーターによる自然言語のモジュール実行
 - Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP)
 - `agent-toolbox` MCP サーバーによる master 向けの Python 実行と Markdown メモの読み書き
+- 複数ツール呼び出しの並列実行、誤返信の自己削除・再返信 (`[[RETRACT_PREVIOUS]]`)
+- 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成
 - master 確認付きの高権限 Misskey 操作
 
 ### ゲーム・ユーティリティ
@@ -89,6 +91,13 @@ apiKey = "sk-..."
 enabled = true
 # playbookPath = "data/PLAYBOOK.md" # 省略時は memoryDir/PLAYBOOK.md
 # playbookMaxChars = 12000         # 省略時の上限は 12000 字
+
+[aichat.selfImprovement]
+enabled = true
+intervalHours = 12
+# outputPath = "data/aichat-growth.md"
+# requestsPath = "data/REQUESTS.md"
+# injectToPrompt = true
 ```
 
 設定は起動時に検証される。不明なトップレベルセクションや既知キーの型違いはエラーになる。`aichat` / `llm` 内の未知キーは拡張用に保持される。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。

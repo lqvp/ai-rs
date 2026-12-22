@@ -24,7 +24,7 @@ fn resolve_llm(config: &ai_config::Config) -> (String, String) {
 }
 
 /// シンプルな1回生成 (ツールなし)。TS genText parity
-async fn gen_simple_text(
+pub(super) async fn gen_simple_text(
     ctx: &ModuleContext,
     guard: &Arc<LlmUsageGuard>,
     ai_chat: &AiChat,

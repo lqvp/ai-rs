@@ -32,6 +32,7 @@ pub mod prompt_templates;
 pub mod providers;
 pub mod reaction_followup;
 pub mod reaction_handler;
+pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod step2_audit;
 pub mod structured_llm;

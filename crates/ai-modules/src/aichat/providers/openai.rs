@@ -307,10 +307,61 @@ fn is_read_only_tool(name: &str) -> bool {
     KNOWN_READ_ONLY_TOOLS.contains(&name)
 }
 
+fn is_parallel_safe_tool(name: &str) -> bool {
+    is_read_only_tool(name)
+        || name == "run_python"
+        || name == "misskey_search_users"
+        || name == "mcp__agent_toolbox__read_file"
+        || name == "mcp__agent_toolbox__list_files"
+        || name.starts_with("mcp__kagi__")
+}
+
 /// ツール実行クロージャの型エイリアス
 type ToolExecutor = dyn Fn(&str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
     + Send
     + Sync;
+
+async fn execute_single_tool(
+    call: &OpenaiToolCall,
+    provider: &OpenaiProviderContext<'_>,
+    web_tool_context: &WebToolContext,
+    misskey_executor: Option<&ToolExecutor>,
+    memory_executor: Option<&ToolExecutor>,
+    capability_executor: Option<&ToolExecutor>,
+) -> String {
+    if web_tool_context.is_web_tool(&call.function.name) {
+        execute_web_tool_call(
+            &call.function.name,
+            &call.function.arguments,
+            provider.integrations,
+            Some(web_tool_context),
+        )
+        .await
+    } else if is_misskey_tool(&call.function.name) {
+        match misskey_executor {
+            Some(exec) => exec(&call.function.name, &call.function.arguments).await,
+            None => format!("Error: tool \"{}\" is not available.", call.function.name),
+        }
+    } else if is_memory_tool(&call.function.name) {
+        match memory_executor {
+            Some(exec) => exec(&call.function.name, &call.function.arguments).await,
+            None => format!("Error: tool \"{}\" is not available.", call.function.name),
+        }
+    } else if provider.capability_names.contains(&call.function.name) {
+        match capability_executor {
+            Some(exec) => exec(&call.function.name, &call.function.arguments).await,
+            None => format!("Error: tool \"{}\" is not available.", call.function.name),
+        }
+    } else if let Some(mcp) = &provider.mcp_runtime {
+        if mcp.has_tool(&call.function.name) {
+            mcp.execute(call).await
+        } else {
+            format!("Error: unknown tool \"{}\".", call.function.name)
+        }
+    } else {
+        format!("Error: unknown tool \"{}\".", call.function.name)
+    }
+}
 
 /// メインのテキスト生成 (TS genTextByOpenaiDetailed parity)。
 /// ツールループ・停滞検出・漏えい検査まで実装
@@ -720,55 +771,73 @@ pub async fn gen_text_by_openai_detailed(
             .any(|c| !is_read_only_tool(&c.function.name));
         let _ = has_potential_write_tool;
 
-        // ツール実行 (TS parity — 重複抑制/cache/webコンテキスト登録)
-        let mut results: Vec<(OpenaiToolCall, String, bool)> = Vec::new();
-        for call in &effective_tool_calls {
+        // ツール実行 (TS parity — 重複抑制/cache/webコンテキスト登録)。
+        // 読み取り系は同じ round 内で並列実行し、書き込み系は順番を保つ。
+        let mut special_results: Vec<Option<String>> = vec![None; effective_tool_calls.len()];
+        let mut raw_results: Vec<Option<String>> = vec![None; effective_tool_calls.len()];
+        let mut parallel_indices: Vec<usize> = Vec::new();
+        let mut parallel_futures: Vec<
+            std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>>,
+        > = Vec::new();
+
+        for (idx, call) in effective_tool_calls.iter().enumerate() {
             if duplicate_in_batch.contains(&call.id) {
-                results.push((
-                    call.clone(),
-                    "同一round内で同じツール呼び出しが既に実行されています。その結果を参照し、別方針に切り替えるか最終回答してください。".to_string(),
-                    false,
-                ));
+                special_results[idx] = Some("同一round内で同じツール呼び出しが既に実行されています。その結果を参照し、別方針に切り替えるか最終回答してください。".to_string());
                 continue;
             }
             if let Some(cached) = web_tool_context.cached_call(call) {
-                results.push((call.clone(), cached, false));
+                special_results[idx] = Some(cached);
                 continue;
             }
-
-            let raw_result = if web_tool_context.is_web_tool(&call.function.name) {
-                execute_web_tool_call(
-                    &call.function.name,
-                    &call.function.arguments,
-                    provider.integrations,
-                    Some(&web_tool_context),
+            if !is_parallel_safe_tool(&call.function.name) {
+                continue;
+            }
+            let call = call.clone();
+            let web_tool_context = &web_tool_context;
+            parallel_indices.push(idx);
+            parallel_futures.push(Box::pin(async move {
+                execute_single_tool(
+                    &call,
+                    provider,
+                    web_tool_context,
+                    misskey_executor,
+                    memory_executor,
+                    capability_executor,
                 )
                 .await
-            } else if is_misskey_tool(&call.function.name) {
-                match misskey_executor {
-                    Some(exec) => exec(&call.function.name, &call.function.arguments).await,
-                    None => format!("Error: tool \"{}\" is not available.", call.function.name),
-                }
-            } else if is_memory_tool(&call.function.name) {
-                match memory_executor {
-                    Some(exec) => exec(&call.function.name, &call.function.arguments).await,
-                    None => format!("Error: tool \"{}\" is not available.", call.function.name),
-                }
-            } else if provider.capability_names.contains(&call.function.name) {
-                match capability_executor {
-                    Some(exec) => exec(&call.function.name, &call.function.arguments).await,
-                    None => format!("Error: tool \"{}\" is not available.", call.function.name),
-                }
-            } else if let Some(mcp) = &provider.mcp_runtime {
-                if mcp.has_tool(&call.function.name) {
-                    mcp.execute(call).await
-                } else {
-                    format!("Error: unknown tool \"{}\".", call.function.name)
-                }
-            } else {
-                format!("Error: unknown tool \"{}\".", call.function.name)
-            };
+            }));
+        }
 
+        let parallel_outputs = futures_util::future::join_all(parallel_futures).await;
+        for (idx, output) in parallel_indices.into_iter().zip(parallel_outputs) {
+            raw_results[idx] = Some(output);
+        }
+
+        for (idx, call) in effective_tool_calls.iter().enumerate() {
+            if special_results[idx].is_some() || raw_results[idx].is_some() {
+                continue;
+            }
+            let raw_result = execute_single_tool(
+                call,
+                provider,
+                &web_tool_context,
+                misskey_executor,
+                memory_executor,
+                capability_executor,
+            )
+            .await;
+            raw_results[idx] = Some(raw_result);
+        }
+
+        let mut results: Vec<(OpenaiToolCall, String, bool)> = Vec::new();
+        for (idx, call) in effective_tool_calls.iter().enumerate() {
+            if let Some(special) = &special_results[idx] {
+                results.push((call.clone(), special.clone(), false));
+                continue;
+            }
+            let raw_result = raw_results[idx]
+                .clone()
+                .unwrap_or_else(|| "Error: tool result missing.".to_string());
             let (registered_result, progress) = web_tool_context.register_result(call, &raw_result);
             results.push((call.clone(), registered_result, progress));
         }
@@ -830,4 +899,21 @@ pub async fn gen_text_by_openai_detailed(
     }
 
     build_success_response(response_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_parallel_safe_tool;
+
+    #[test]
+    fn parallel_safe_tools_include_reads_and_exclude_writes() {
+        assert!(is_parallel_safe_tool("kagi_search"));
+        assert!(is_parallel_safe_tool("misskey_show_note"));
+        assert!(is_parallel_safe_tool("misskey_search_users"));
+        assert!(is_parallel_safe_tool("run_python"));
+        assert!(is_parallel_safe_tool("mcp__agent_toolbox__read_file"));
+        assert!(is_parallel_safe_tool("mcp__kagi__kagi_search_fetch"));
+        assert!(!is_parallel_safe_tool("misskey_create_note"));
+        assert!(!is_parallel_safe_tool("mcp__agent_toolbox__write_file"));
+    }
 }

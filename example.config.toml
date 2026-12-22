@@ -85,6 +85,13 @@ poll = true
 # playbookPath = "data/PLAYBOOK.md" # 人格プロンプト (省略時は memoryDir/PLAYBOOK.md)
 # playbookMaxChars = 12000     # PLAYBOOK の文字数上限 (省略時 12000)
 
+[aichat.selfImprovement]
+# enabled = false              # 定期的な自己振り返り (growth journal)
+# intervalHours = 12
+# outputPath = "data/aichat-growth.md"
+# requestsPath = "data/REQUESTS.md"
+# injectToPrompt = true
+
 [aichat.orchestrator]
 # enabled = false              # capability オーケストレーター (dice/weather/timer/misskey操作等をLLMツール化)
 # mode = "hybrid"              # exact keyword優先 ("assist" も同義) / "full" にすると対象モジュールのmention応答を完全にLLMへ集約

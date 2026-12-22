@@ -129,6 +129,9 @@ impl Config {
     pub fn aichat_reaction_follow_up(&self) -> Option<&AichatReactionFollowUp> {
         self.aichat.as_ref()?.reaction_follow_up.as_ref()
     }
+    pub fn aichat_self_improvement(&self) -> Option<&AichatSelfImprovement> {
+        self.aichat.as_ref()?.self_improvement.as_ref()
+    }
     pub fn aichat_tools(&self) -> Option<&AichatTools> {
         self.aichat.as_ref()?.tools.as_ref()
     }
@@ -502,6 +505,31 @@ token = "test-token"
             None
         );
     }
+
+    #[test]
+    fn aichat_self_improvement_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.selfImprovement]
+    enabled = true
+    intervalHours = 6
+    outputPath = "/workspace/GROWTH.md"
+    requestsPath = "/workspace/REQUESTS.md"
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let growth = config.aichat_self_improvement().expect("selfImprovement");
+        assert_eq!(growth.enabled, Some(true));
+        assert_eq!(growth.interval_hours, Some(6));
+        assert_eq!(growth.output_path.as_deref(), Some("/workspace/GROWTH.md"));
+        assert_eq!(
+            growth.requests_path.as_deref(),
+            Some("/workspace/REQUESTS.md")
+        );
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -582,12 +610,26 @@ pub struct AichatSection {
     pub chat: Option<AichatChat>,
     pub guardrails: Option<AichatGuardrails>,
     pub reaction_follow_up: Option<AichatReactionFollowUp>,
+    pub self_improvement: Option<AichatSelfImprovement>,
     pub tools: Option<AichatTools>,
     pub conversation: Option<AichatConversation>,
     pub respond_to_all_mentions: Option<bool>,
     pub random_talk: Option<AichatRandomTalk>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+/// 自律的な振り返り (growth journal) の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSelfImprovement {
+    pub enabled: Option<bool>,
+    pub interval_hours: Option<u64>,
+    pub max_recent_sessions: Option<usize>,
+    pub max_recent_memories: Option<usize>,
+    pub output_path: Option<String>,
+    pub requests_path: Option<String>,
+    pub inject_to_prompt: Option<bool>,
 }
 
 /// オーケストレーターモード (TS capabilities/mode.ts parity)。
