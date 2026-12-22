@@ -41,6 +41,7 @@ pub mod structured_llm;
 pub mod subagent;
 pub mod tool_call_parser;
 pub mod tool_context;
+pub mod tool_policy;
 pub mod tools;
 pub mod turn_controller;
 pub mod types;

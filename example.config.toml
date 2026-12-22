@@ -148,6 +148,7 @@ poll = true
 
 [aichat.llmGuard]
 # maxCallsPerDay = 500
+# maxCallsPerUserPerDay = 200
 # maxConsecutiveErrors = 5
 # errorBackoffMinutes = 30
 

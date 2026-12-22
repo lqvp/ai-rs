@@ -622,6 +622,22 @@ invitedOnly = false
         assert_eq!(subagent.timeout_seconds, Some(300));
         assert_eq!(subagent.max_rounds, Some(6));
     }
+
+    #[test]
+    fn aichat_llm_guard_user_daily_limit() {
+        let toml_src = format!("{MINIMAL}\n[aichat.llmGuard]\nmaxCallsPerUserPerDay = 123\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_user_per_day, Some(123));
+        assert_eq!(guard.max_calls_per_user_per_day(), 123);
+        assert!(!guard.extra.contains_key("maxCallsPerUserPerDay"));
+
+        let default_src = format!("{MINIMAL}\n[aichat.llmGuard]\n");
+        let config: crate::Config = toml::from_str(&default_src).expect("parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_user_per_day, None);
+        assert_eq!(guard.max_calls_per_user_per_day(), 200);
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -919,11 +935,20 @@ pub struct AichatLlmGuard {
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_calls_per_day: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
+    pub max_calls_per_user_per_day: Option<i64>,
+    #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_consecutive_errors: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub error_backoff_minutes: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl AichatLlmGuard {
+    /// 未設定時は 1 ユーザーあたり 200 回/日。
+    pub fn max_calls_per_user_per_day(&self) -> i64 {
+        self.max_calls_per_user_per_day.unwrap_or(200)
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]

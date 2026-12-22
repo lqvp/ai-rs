@@ -365,6 +365,11 @@ impl Module for AichatModule {
                 ctx.runtime
                     .config
                     .aichat_llm_guard()
+                    .and_then(|s| s.max_calls_per_user_per_day)
+                    .unwrap_or(200),
+                ctx.runtime
+                    .config
+                    .aichat_llm_guard()
                     .and_then(|s| s.max_consecutive_errors)
                     .unwrap_or(5),
                 ctx.runtime

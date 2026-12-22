@@ -3,7 +3,7 @@
 //! 最終テキスト再取得まで TS parity。
 
 use crate::aichat::llm_usage_guard::{
-    acquire_llm_call_budget, LlmFailureKind, LlmOutcomeRecorder, LlmUsageGuard,
+    acquire_llm_call_budget_for_user, LlmFailureKind, LlmOutcomeRecorder, LlmUsageGuard,
 };
 use crate::aichat::mcp_tools::ConnectedMcpToolRuntime;
 use crate::aichat::openai_settings::resolve_openai_settings;
@@ -15,6 +15,7 @@ use crate::aichat::tool_call_parser::{ensure_unique_tool_call_ids, parse_tool_ca
 use crate::aichat::tool_context::{
     canonical_tool_call_key, compact_old_tool_messages, WebToolContext,
 };
+use crate::aichat::tool_policy::ToolPolicy;
 use crate::aichat::tools::{
     execute_web_tool_call, is_memory_tool, is_misskey_tool, BuildToolsOptions, IntegrationConfig,
 };
@@ -203,10 +204,11 @@ async fn post_chat_completion(
     body: &serde_json::Value,
     reserved_outcome: Option<LlmOutcomeRecorder>,
     guard: &Arc<LlmUsageGuard>,
+    user_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let outcome = match reserved_outcome {
         Some(o) => o,
-        None => acquire_llm_call_budget(guard, LlmFailureKind::General)
+        None => acquire_llm_call_budget_for_user(guard, user_id, LlmFailureKind::General)
             .await
             .map_err(std::string::ToString::to_string)?,
     };
@@ -306,8 +308,8 @@ pub struct OpenaiProviderContext<'a> {
     >,
 }
 
-fn is_read_only_tool(name: &str) -> bool {
-    KNOWN_READ_ONLY_TOOLS.contains(&name)
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    KNOWN_READ_ONLY_TOOLS.contains(&name) || name.starts_with("misskey_search_")
 }
 
 fn is_parallel_safe_tool(name: &str) -> bool {
@@ -549,6 +551,7 @@ pub async fn gen_text_by_openai_detailed(
         guard: &Arc<LlmUsageGuard>,
         tool_limit_reached: bool,
         extra_user_message: Option<&str>,
+        user_id: Option<&str>,
     ) -> Result<String, String> {
         let mut final_messages = messages.to_vec();
         if tool_limit_reached {
@@ -569,7 +572,8 @@ pub async fn gen_text_by_openai_detailed(
             body["tools"] = serde_json::to_value(tools).unwrap_or_default();
             body["tool_choice"] = serde_json::json!("none");
         }
-        let res = post_chat_completion(api_url, api_key, timeout_ms, &body, None, guard).await?;
+        let res =
+            post_chat_completion(api_url, api_key, timeout_ms, &body, None, guard, user_id).await?;
         let content = res
             .get("choices")
             .and_then(|c| c.as_array())
@@ -591,6 +595,7 @@ pub async fn gen_text_by_openai_detailed(
         base_options: &serde_json::Value,
         guard: &Arc<LlmUsageGuard>,
         tool_limit_reached: bool,
+        user_id: Option<&str>,
     ) -> Result<String, String> {
         let mut text = fetch_final_text(
             api_url,
@@ -602,12 +607,14 @@ pub async fn gen_text_by_openai_detailed(
             guard,
             tool_limit_reached,
             None,
+            user_id,
         )
         .await?;
         if text.is_empty() {
             text = fetch_final_text(
                 api_url, api_key, timeout_ms, messages, tools, base_options, guard, tool_limit_reached,
                 Some("（システム通知: このリクエストではツール呼び出しを使用できません。必ず通常の文章で応答してください。）"),
+                user_id,
             ).await?;
         }
         Ok(text)
@@ -621,6 +628,7 @@ pub async fn gen_text_by_openai_detailed(
 
     let mut response_text = String::new();
     let mut reserved_next_request: Option<LlmOutcomeRecorder> = None;
+    let mut tool_policy = ToolPolicy::new();
 
     for round in 0..hard_max_rounds {
         let is_hard_limit_round = round == hard_max_rounds - 1;
@@ -650,6 +658,7 @@ pub async fn gen_text_by_openai_detailed(
                     None
                 },
                 &provider.guard,
+                provider.user_id.as_deref(),
             )
             .await
             {
@@ -758,6 +767,7 @@ pub async fn gen_text_by_openai_detailed(
                 &base_options,
                 &provider.guard,
                 false,
+                provider.user_id.as_deref(),
             )
             .await
             {
@@ -768,8 +778,12 @@ pub async fn gen_text_by_openai_detailed(
         }
 
         // 次のリクエスト分の予約 (TS parity)
-        reserved_next_request = if let Ok(o) =
-            acquire_llm_call_budget(&provider.guard, LlmFailureKind::General).await
+        reserved_next_request = if let Ok(o) = acquire_llm_call_budget_for_user(
+            &provider.guard,
+            provider.user_id.as_deref(),
+            LlmFailureKind::General,
+        )
+        .await
         {
             Some(o)
         } else {
@@ -824,6 +838,13 @@ pub async fn gen_text_by_openai_detailed(
             if !is_parallel_safe_tool(&call.function.name) {
                 continue;
             }
+            let is_capability = provider.capability_names.contains(&call.function.name);
+            if let Err(reason) =
+                tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
+            {
+                special_results[idx] = Some(reason);
+                continue;
+            }
             let call = call.clone();
             let web_tool_context = &web_tool_context;
             parallel_indices.push(idx);
@@ -842,11 +863,26 @@ pub async fn gen_text_by_openai_detailed(
 
         let parallel_outputs = futures_util::future::join_all(parallel_futures).await;
         for (idx, output) in parallel_indices.into_iter().zip(parallel_outputs) {
+            let call = &effective_tool_calls[idx];
+            let is_capability = provider.capability_names.contains(&call.function.name);
+            tool_policy.record(
+                &call.function.name,
+                &call.function.arguments,
+                &output,
+                is_capability,
+            );
             raw_results[idx] = Some(output);
         }
 
         for (idx, call) in effective_tool_calls.iter().enumerate() {
             if special_results[idx].is_some() || raw_results[idx].is_some() {
+                continue;
+            }
+            let is_capability = provider.capability_names.contains(&call.function.name);
+            if let Err(reason) =
+                tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
+            {
+                special_results[idx] = Some(reason);
                 continue;
             }
             let raw_result = execute_single_tool(
@@ -858,6 +894,12 @@ pub async fn gen_text_by_openai_detailed(
                 capability_executor,
             )
             .await;
+            tool_policy.record(
+                &call.function.name,
+                &call.function.arguments,
+                &raw_result,
+                is_capability,
+            );
             raw_results[idx] = Some(raw_result);
         }
 
@@ -913,6 +955,7 @@ pub async fn gen_text_by_openai_detailed(
                 &base_options,
                 &provider.guard,
                 true,
+                provider.user_id.as_deref(),
             )
             .await
             {
