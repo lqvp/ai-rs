@@ -1219,9 +1219,12 @@ for line in sys.stdin:
             std::env::temp_dir().join(format!("mcp-invalidate-discovery-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create tempdir");
         let server_path = dir.join("fake_mcp.py");
+        let count_path = dir.join("tools-list-count.txt");
+        std::fs::write(&count_path, "0").expect("write counter");
         std::fs::write(
             &server_path,
-            r#"import sys, json
+            r#"import sys, json, pathlib
+count_path = pathlib.Path(sys.argv[1])
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1233,7 +1236,10 @@ for line in sys.stdin:
     if method == "initialize":
         resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}}
     elif method == "tools/list":
-        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "echo", "description": "echo", "inputSchema": {"type": "object"}}]}}
+        count = int(count_path.read_text())
+        count_path.write_text(str(count + 1))
+        name = "echo" if count == 0 else "echo2"
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": name, "description": name, "inputSchema": {"type": "object"}}]}}
     elif method == "tools/call":
         resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "echo-ok"}]}}
     else:
@@ -1247,7 +1253,10 @@ for line in sys.stdin:
         let config = McpServerConfig {
             transport_type: Some("stdio".to_string()),
             command: Some("python3".to_string()),
-            args: Some(vec![server_path.to_string_lossy().to_string()]),
+            args: Some(vec![
+                server_path.to_string_lossy().to_string(),
+                count_path.to_string_lossy().to_string(),
+            ]),
             ..Default::default()
         };
         let first = manager
@@ -1255,6 +1264,7 @@ for line in sys.stdin:
             .await
             .expect("discover");
         assert_eq!(first.len(), 1);
+        assert_eq!(first[0].original_name, "echo");
         manager.invalidate_discovery("invalidate-test").await;
         // 接続を維持したまま、同じターンの後続呼び出しが成功する
         let result = manager
@@ -1274,6 +1284,7 @@ for line in sys.stdin:
             .await
             .expect("rediscover");
         assert_eq!(second.len(), 1);
+        assert_eq!(second[0].original_name, "echo2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
