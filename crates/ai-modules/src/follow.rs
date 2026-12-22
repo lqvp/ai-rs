@@ -23,8 +23,7 @@ impl FollowModule {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-            .map(|ids| ids.into_iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|ids| ids.into_iter().collect())
     }
 
     fn save_autonomous_follows_to(memory_dir: &str, ids: &HashSet<String>) -> bool {
