@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Confirmed エントリの有効期間。同じ内容の write を恒久的に禁止しないため、
+/// 一定時間を過ぎたら新しい操作として扱う。
+pub const CONFIRMED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerStatus {
     Prepared,
@@ -122,10 +126,37 @@ impl ActionLedger {
     /// Sending/Prepared のまま残っている場合は前回プロセスが途中終了した可能性があるため
     /// Unknown へ移し、照合を要求する。
     pub async fn begin(&self, key: &str, endpoint: &str, params_digest: &str) -> LedgerBegin {
+        self.begin_at(key, endpoint, params_digest, now_ms()).await
+    }
+
+    async fn begin_at(
+        &self,
+        key: &str,
+        endpoint: &str,
+        params_digest: &str,
+        now: i64,
+    ) -> LedgerBegin {
         let result = self
             .store
             .update(|state| {
-                let now = now_ms();
+                let confirmed_expired = state.entries.get(key).is_some_and(|entry| {
+                    entry.status == LedgerStatus::Confirmed
+                        && now.saturating_sub(entry.updated_at) >= CONFIRMED_TTL_MS
+                });
+                if confirmed_expired {
+                    state.entries.insert(
+                        key.to_string(),
+                        LedgerEntry {
+                            endpoint: endpoint.to_string(),
+                            params_digest: params_digest.to_string(),
+                            status: LedgerStatus::Sending,
+                            created_at: now,
+                            updated_at: now,
+                            attempts: 1,
+                        },
+                    );
+                    return (LedgerBegin::Proceed, true);
+                }
                 if let Some(entry) = state.entries.get_mut(key) {
                     match entry.status {
                         LedgerStatus::Confirmed => (LedgerBegin::AlreadyConfirmed, false),
@@ -337,6 +368,23 @@ mod tests {
         assert_eq!(
             second.begin(&key, "notes/unrenote", "d").await,
             LedgerBegin::AlreadyConfirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_operation_expires_after_ttl() {
+        let dir = TempDir::new("ttl");
+        let ledger = ledger(&dir);
+        let key = action_key("following/create", &json!({"userId": "u1"}));
+        assert_eq!(
+            ledger.begin(&key, "following/create", "d").await,
+            LedgerBegin::Proceed
+        );
+        ledger.mark_confirmed(&key).await;
+        let future = chrono::Utc::now().timestamp_millis() + CONFIRMED_TTL_MS + 1;
+        assert_eq!(
+            ledger.begin_at(&key, "following/create", "d", future).await,
+            LedgerBegin::Proceed
         );
     }
 }

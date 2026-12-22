@@ -164,18 +164,22 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
     false
 }
 
-fn contains_at_token(t1: &str, name: &str) -> bool {
-    let needle = format!("@{name}");
+fn is_account_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@' | b'.')
+}
+
+fn contains_account_token(t1: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let bytes = t1.as_bytes();
     let mut start = 0;
-    while let Some(pos) = t1[start..].find(&needle) {
+    while let Some(pos) = t1[start..].find(needle) {
         let abs = start + pos;
         let end = abs + needle.len();
-        let after_ok = end >= bytes.len() || {
-            let b = bytes[end];
-            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'@')
-        };
-        if after_ok {
+        let before_ok = abs == 0 || !is_account_token_byte(bytes[abs - 1]);
+        let after_ok = end >= bytes.len() || !is_account_token_byte(bytes[end]);
+        if before_ok && after_ok {
             return true;
         }
         start = abs + 1;
@@ -184,6 +188,10 @@ fn contains_at_token(t1: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+fn contains_at_token(t1: &str, name: &str) -> bool {
+    contains_account_token(t1, &format!("@{name}"))
 }
 
 fn strip_leading_at(value: &str) -> &str {
@@ -284,7 +292,7 @@ fn acct_explicit(t1: &str, raw_acct: &str) -> bool {
         return false;
     }
     if acct.contains('@') {
-        t1.contains(&acct)
+        contains_account_token(t1, &format!("@{acct}")) || contains_account_token(t1, &acct)
     } else {
         contains_at_token(t1, &acct)
     }
@@ -338,7 +346,7 @@ fn note_target_explicit(t1: &str, args: &serde_json::Value) -> bool {
     for key in ["noteId", "replyId", "renoteId"] {
         if let Some(raw) = optional_string(args, key) {
             let id = extract_note_id_for_match(&raw);
-            if id.is_empty() || !t1.contains(&id) {
+            if id.is_empty() || !contains_account_token(t1, &id) {
                 return false;
             }
         }
@@ -456,14 +464,17 @@ fn reconcile_create_note_outcome(
     let expected_text = params.get("text").and_then(|v| v.as_str());
     let expected_renote = params.get("renoteId").and_then(|v| v.as_str());
     let expected_reply = params.get("replyId").and_then(|v| v.as_str());
+    if expected_text.is_none() && expected_renote.is_none() && expected_reply.is_none() {
+        return ReconcileOutcome::Unknown;
+    }
     for note in items {
-        let text_match =
-            expected_text.is_some() && note.get("text").and_then(|v| v.as_str()) == expected_text;
-        let renote_match = expected_renote.is_some()
-            && note.get("renoteId").and_then(|v| v.as_str()) == expected_renote;
-        let reply_match = expected_reply.is_some()
-            && note.get("replyId").and_then(|v| v.as_str()) == expected_reply;
-        if text_match || renote_match || reply_match {
+        let text_match = expected_text
+            .is_none_or(|expected| note.get("text").and_then(|v| v.as_str()) == Some(expected));
+        let renote_match = expected_renote
+            .is_none_or(|expected| note.get("renoteId").and_then(|v| v.as_str()) == Some(expected));
+        let reply_match = expected_reply
+            .is_none_or(|expected| note.get("replyId").and_then(|v| v.as_str()) == Some(expected));
+        if text_match && renote_match && reply_match {
             return ReconcileOutcome::Confirmed;
         }
     }
@@ -492,7 +503,13 @@ impl MisskeyActionDeps {
                     }
                     ReconcileOutcome::Failed => {
                         self.ledger.mark_failed(&key).await;
-                        Ok(key)
+                        match self.ledger.begin(&key, endpoint, &digest).await {
+                            LedgerBegin::Proceed => Ok(key),
+                            _ => {
+                                Err("前回の実行結果の照合後に再送を開始できませんでした。"
+                                    .to_string())
+                            }
+                        }
                     }
                     ReconcileOutcome::Unknown => Err(
                         "前回の実行結果が不明です。二重実行を防ぐため自動再送しません。"
@@ -1441,6 +1458,17 @@ mod tests {
             "misskey_follow_user",
             &json!({"username": "alice", "host": "example.com"})
         ));
+        // 部分文字列一致で別アカウントを許可しない
+        assert!(!is_t1_grounded(
+            "@bob@example.com をフォローして",
+            "misskey_follow_user",
+            &json!({"username": "ob", "host": "example.com"})
+        ));
+        assert!(!is_t1_grounded(
+            "@bob@example.com をフォローして",
+            "misskey_follow_user",
+            &json!({"acct": "bob@example.com.evil"})
+        ));
     }
 
     #[test]
@@ -1518,6 +1546,14 @@ mod tests {
         assert_eq!(
             reconcile_create_note_outcome(&reply, &json!({"replyId": "p1"})),
             ReconcileOutcome::Confirmed
+        );
+        let mixed = json!([
+            {"id": "n5", "text": "hello", "replyId": "other"},
+            {"id": "n6", "text": "different", "replyId": "p1"}
+        ]);
+        assert_eq!(
+            reconcile_create_note_outcome(&mixed, &json!({"text": "hello", "replyId": "p1"})),
+            ReconcileOutcome::Unknown
         );
         assert_eq!(
             reconcile_create_note_outcome(&json!({"not": "array"}), &json!({"text": "hello"})),

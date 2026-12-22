@@ -838,7 +838,8 @@ pub async fn gen_text_by_openai_detailed(
             if !is_parallel_safe_tool(&call.function.name) {
                 continue;
             }
-            let is_capability = provider.capability_names.contains(&call.function.name);
+            let is_capability = provider.capability_names.contains(&call.function.name)
+                && call.function.name != crate::aichat::subagent::SUBAGENT_TOOL_START;
             if let Err(reason) =
                 tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
             {
@@ -864,7 +865,8 @@ pub async fn gen_text_by_openai_detailed(
         let parallel_outputs = futures_util::future::join_all(parallel_futures).await;
         for (idx, output) in parallel_indices.into_iter().zip(parallel_outputs) {
             let call = &effective_tool_calls[idx];
-            let is_capability = provider.capability_names.contains(&call.function.name);
+            let is_capability = provider.capability_names.contains(&call.function.name)
+                && call.function.name != crate::aichat::subagent::SUBAGENT_TOOL_START;
             tool_policy.record(
                 &call.function.name,
                 &call.function.arguments,
@@ -878,7 +880,8 @@ pub async fn gen_text_by_openai_detailed(
             if special_results[idx].is_some() || raw_results[idx].is_some() {
                 continue;
             }
-            let is_capability = provider.capability_names.contains(&call.function.name);
+            let is_capability = provider.capability_names.contains(&call.function.name)
+                && call.function.name != crate::aichat::subagent::SUBAGENT_TOOL_START;
             if let Err(reason) =
                 tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
             {
