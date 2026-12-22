@@ -458,8 +458,25 @@ pub(super) async fn run_wander_tick(
         }
         match relation {
             Ok(serde_json::Value::Array(arr)) => {
-                for (candidate, rel) in prepared.iter_mut().zip(arr.iter()) {
-                    apply(candidate, rel);
+                // 同一ユーザーの重複候補では配列が一意化されるため id で突き合わせる
+                let has_ids = arr
+                    .iter()
+                    .all(|rel| rel.get("id").and_then(serde_json::Value::as_str).is_some());
+                if has_ids {
+                    for rel in &arr {
+                        let Some(id) = rel.get("id").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        for candidate in &mut prepared {
+                            if candidate.user_id == id {
+                                apply(candidate, rel);
+                            }
+                        }
+                    }
+                } else {
+                    for (candidate, rel) in prepared.iter_mut().zip(arr.iter()) {
+                        apply(candidate, rel);
+                    }
                 }
             }
             Ok(obj @ serde_json::Value::Object(_)) if prepared.len() == 1 => {

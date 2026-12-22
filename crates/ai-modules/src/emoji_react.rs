@@ -174,7 +174,9 @@ impl ReactionHistory {
             return None;
         }
         // じゃんけん連鎖の即時返しは同じ絵文字を続けるため例外にする
-        if !immediate && is_recently_used(reaction, &self.recent_emojis) {
+        let mut recent_with_pending = self.recent_emojis.clone();
+        recent_with_pending.extend(self.pending.iter().map(|p| p.emoji.clone()));
+        if !immediate && is_recently_used(reaction, &recent_with_pending) {
             return None;
         }
         self.next_id = self.next_id.wrapping_add(1);
@@ -567,6 +569,18 @@ mod tests {
         history.cancel(a);
         assert_eq!(history.recent_emojis.last().map(String::as_str), Some("🖐"));
         assert_eq!(history.successful_times_ms.len(), 4);
+    }
+
+    #[test]
+    fn pending_reservation_blocks_same_emoji_until_cancelled() {
+        let now = 1_800_000_000_000;
+        let mut history = ReactionHistory::default();
+        let id = history
+            .try_reserve("🍕", false, now, 0.99)
+            .expect("reserve");
+        assert!(history.try_reserve("🍕", false, now, 0.99).is_none());
+        history.cancel(id);
+        assert!(history.try_reserve("🍕", false, now, 0.99).is_some());
     }
 
     #[test]
