@@ -84,6 +84,10 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 `AutonomySafetyController` と `PendingConfirmations` は `memoryDir` の JSON へ永続化し、`aichat-autonomy-state.stop` を置くと自律機能を停止できる。write は `ActionLedger` の `Sending` / `Confirmed` / `Unknown` / `Failed` 状態機械を通し、結果不明時は読み取り API で照合できない限り再送しない。`[aichat.llmGuard] maxCallsPerUserPerDay` (既定200) でユーザー別の LLM 日次上限も設ける。`run_auto_note` / `run_keyword_composition` は guardrail と dryRun を通し、`run_python` は parallel-safe から外して直列実行する。
 
+### agent-toolbox のプラグイン自己改善
+
+`agent-toolbox` は bot が `/workspace/plugins/plugin_*.py` に追加した Python プラグインを `reload_tools` で読み込み、MCP ツールとして公開する（設計は `docs/adr/0005-toolbox-plugins.md`）。コアの `server.py` は人間が管理し、bot はプラグインだけを書き換える。プラグインのメタデータは AST から読み取り、ロード時には実行せず、呼び出し時は `run_python` と同じ隔離子プロセスで timeout・出力上限付きで実行する。`reload_tools` の成功後、ai-rs は MCP の discovery キャッシュを無効化し、次のターンから新しいツールを使える。プラグインは master 限定・第三者コンテキスト無効の既存の公開条件と、toolbox コンテナのサンドボックス境界をそのまま引き継ぐ。
+
 ### 地震画像レンダリング
 
 TS 版の `earthquake_warning` は通知文生成が中心だが、Rust 版では `docs/earthquake-renderer-design.md` に基づく画像生成まで実装されている。

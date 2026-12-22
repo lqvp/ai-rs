@@ -309,10 +309,16 @@ pub struct OpenaiProviderContext<'a> {
 }
 
 pub(crate) fn is_read_only_tool(name: &str) -> bool {
-    KNOWN_READ_ONLY_TOOLS.contains(&name) || name.starts_with("misskey_search_")
+    KNOWN_READ_ONLY_TOOLS.contains(&name)
+        || name.starts_with("misskey_search_")
+        || name == "mcp__agent_toolbox__reload_tools"
 }
 
 fn is_parallel_safe_tool(name: &str) -> bool {
+    // レジストリ更新中に他ツールを並列実行しない
+    if name == "mcp__agent_toolbox__reload_tools" {
+        return false;
+    }
     is_read_only_tool(name)
         || name == "misskey_search_users"
         || name == "mcp__agent_toolbox__read_file"
@@ -982,7 +988,7 @@ pub async fn gen_text_by_openai_detailed(
 
 #[cfg(test)]
 mod tests {
-    use super::is_parallel_safe_tool;
+    use super::{is_parallel_safe_tool, is_read_only_tool};
 
     #[test]
     fn parallel_safe_tools_include_reads_and_exclude_writes() {
@@ -994,5 +1000,14 @@ mod tests {
         assert!(is_parallel_safe_tool("mcp__kagi__kagi_search_fetch"));
         assert!(!is_parallel_safe_tool("misskey_create_note"));
         assert!(!is_parallel_safe_tool("mcp__agent_toolbox__write_file"));
+    }
+
+    #[test]
+    fn reload_tools_is_read_only_but_not_parallel_safe() {
+        assert!(is_read_only_tool("mcp__agent_toolbox__reload_tools"));
+        assert!(!is_parallel_safe_tool("mcp__agent_toolbox__reload_tools"));
+        assert!(is_parallel_safe_tool("mcp__agent_toolbox__read_file"));
+        assert!(is_parallel_safe_tool("mcp__agent_toolbox__list_files"));
+        assert!(!is_read_only_tool("run_python"));
     }
 }

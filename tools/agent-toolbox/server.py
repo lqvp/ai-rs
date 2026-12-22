@@ -7,14 +7,20 @@ access, and recursive listing) over stateless Streamable HTTP JSON-RPC.
 
 from __future__ import annotations
 
+import ast
+import base64
+import copy
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath
 from typing import Any
@@ -43,6 +49,12 @@ MAX_REQUEST_BYTES = 4 * 1024 * 1024
 PYTHON_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 PYTHON_FILE_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
 
+PLUGIN_DIR_NAME = "plugins"
+MAX_PLUGINS = 20
+MAX_PLUGIN_DESCRIPTION_CHARS = 1000
+DEFAULT_PLUGIN_TIMEOUT_SECONDS = 15
+PLUGIN_NAME_PATTERN = re.compile(r"^plugin_[a-z][a-z0-9_]{0,32}$")
+
 # 制限は子プロセス側のブートストラップで設定する。ThreadingHTTPServer の
 # スレッドから preexec_fn を使うと fork 後の Python コード実行がデッドロック
 # しうるため、exec 前のコールバックには依存しない。
@@ -65,6 +77,20 @@ PYTHON_BOOTSTRAP = (
 
 class ToolError(Exception):
     """A user-facing tool error (reported as isError, not a protocol error)."""
+
+
+class _PluginInvalid(Exception):
+    """A plugin file that cannot be loaded (reported by reload_tools)."""
+
+
+@dataclass(frozen=True)
+class PluginSpec:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    timeout_seconds: int
+    path: Path
+    source: str
 
 
 def _workspace_root(workspace: Path | None) -> Path:
@@ -495,9 +521,422 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "reload_tools",
+        "description": (
+            "Rescan the workspace 'plugins/' directory and reload plugin "
+            "tools. Each plugin is a single Python file named "
+            "'<TOOL_NAME>.py' whose top-level TOOL_NAME, DESCRIPTION, "
+            "INPUT_SCHEMA, optional TIMEOUT_SECONDS, and "
+            "run(arguments, workspace) function are read without executing "
+            "the plugin. Invalid plugins are skipped and their reasons are "
+            "reported. Call this after writing or changing a plugin file. "
+            "Takes no arguments."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_NAMES = {tool["name"] for tool in TOOLS}
+
+_PLUGIN_LOCK = threading.Lock()
+_PLUGIN_REGISTRY: dict[Path, dict[str, PluginSpec]] = {}
+
+
+def _run_signature_accepts_two(node: ast.FunctionDef) -> bool:
+    args = node.args
+    positional = len(args.posonlyargs) + len(args.args)
+    required_positional = positional - len(args.defaults)
+    if required_positional > 2:
+        return False
+    if args.vararg is None and positional < 2:
+        return False
+    if any(default is None for default in args.kw_defaults):
+        return False
+    return True
+
+
+def _extract_plugin_metadata(
+    source: str,
+    filename: str,
+) -> tuple[dict[str, Any], bool]:
+    """Read plugin metadata from the AST without executing plugin code."""
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError as exc:
+        raise _PluginInvalid(
+            f"syntax error: {exc.msg} (line {exc.lineno})"
+        ) from exc
+
+    metadata: dict[str, Any] = {}
+    has_run = False
+    metadata_keys = {
+        "TOOL_NAME",
+        "DESCRIPTION",
+        "INPUT_SCHEMA",
+        "TIMEOUT_SECONDS",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target] if node.value is not None else []
+        else:
+            targets = []
+        for target in targets:
+            if not isinstance(target, ast.Name) or target.id not in metadata_keys:
+                continue
+            try:
+                value = ast.literal_eval(node.value)  # type: ignore[arg-type]
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError) as exc:
+                raise _PluginInvalid(
+                    f"{target.id} must be a Python literal"
+                ) from exc
+            metadata[target.id] = value
+        if isinstance(node, ast.FunctionDef) and node.name == "run":
+            has_run = True
+            if not _run_signature_accepts_two(node):
+                raise _PluginInvalid(
+                    "run must accept two positional arguments "
+                    "(arguments, workspace)"
+                )
+    return metadata, has_run
+
+
+def _parse_plugin(path: Path) -> PluginSpec:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise _PluginInvalid(f"cannot read file: {exc}") from exc
+    if len(data) > MAX_FILE_BYTES:
+        raise _PluginInvalid(
+            f"file is too large ({len(data)} bytes; "
+            f"maximum is {MAX_FILE_BYTES} bytes)"
+        )
+    try:
+        source = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _PluginInvalid("file is not valid UTF-8") from exc
+
+    metadata, has_run = _extract_plugin_metadata(source, path.name)
+
+    name = metadata.get("TOOL_NAME")
+    if not isinstance(name, str) or not name:
+        raise _PluginInvalid("TOOL_NAME is missing or not a string")
+    if name in _TOOL_NAMES:
+        raise _PluginInvalid(f"TOOL_NAME '{name}' is a built-in tool name")
+    if not PLUGIN_NAME_PATTERN.fullmatch(name):
+        raise _PluginInvalid(
+            f"TOOL_NAME '{name}' must match {PLUGIN_NAME_PATTERN.pattern}"
+        )
+    if path.stem != name:
+        raise _PluginInvalid(
+            f"TOOL_NAME '{name}' does not match file name '{path.stem}'"
+        )
+
+    description = metadata.get("DESCRIPTION")
+    if not isinstance(description, str) or not description.strip():
+        raise _PluginInvalid("DESCRIPTION must be a non-empty string")
+    if len(description) > MAX_PLUGIN_DESCRIPTION_CHARS:
+        raise _PluginInvalid(
+            f"DESCRIPTION is too long ({len(description)} chars; "
+            f"maximum is {MAX_PLUGIN_DESCRIPTION_CHARS})"
+        )
+
+    schema = metadata.get("INPUT_SCHEMA")
+    if not isinstance(schema, dict):
+        raise _PluginInvalid("INPUT_SCHEMA must be a dict")
+    if "type" in schema and schema["type"] != "object":
+        raise _PluginInvalid("INPUT_SCHEMA type must be omitted or 'object'")
+    if "properties" in schema and not isinstance(schema["properties"], dict):
+        raise _PluginInvalid("INPUT_SCHEMA properties must be a dict")
+    if "required" in schema:
+        required = schema["required"]
+        if not isinstance(required, list) or any(
+            not isinstance(item, str) for item in required
+        ):
+            raise _PluginInvalid(
+                "INPUT_SCHEMA required must be a list of strings"
+            )
+    try:
+        json.dumps(schema, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise _PluginInvalid("INPUT_SCHEMA must be JSON-serializable") from exc
+
+    timeout = metadata.get("TIMEOUT_SECONDS", DEFAULT_PLUGIN_TIMEOUT_SECONDS)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int)
+        or not 1 <= timeout <= 20
+    ):
+        raise _PluginInvalid(
+            "TIMEOUT_SECONDS must be an integer between 1 and 20"
+        )
+
+    if not has_run:
+        raise _PluginInvalid(
+            "top-level def run(arguments, workspace) is missing"
+        )
+
+    return PluginSpec(
+        name=name,
+        description=description,
+        input_schema=schema,
+        timeout_seconds=timeout,
+        path=path,
+        source=source,
+    )
+
+
+def _discover_plugins(root: Path) -> tuple[list[PluginSpec], list[str]]:
+    plugins_dir = root / PLUGIN_DIR_NAME
+    loaded: list[PluginSpec] = []
+    skipped: list[str] = []
+    try:
+        if plugins_dir.is_symlink():
+            skipped.append(
+                f"{PLUGIN_DIR_NAME}/: directory is a symlink; skipped"
+            )
+            return loaded, skipped
+        if not plugins_dir.exists():
+            return loaded, skipped
+        if not plugins_dir.is_dir():
+            skipped.append(f"{PLUGIN_DIR_NAME}/: not a directory; skipped")
+            return loaded, skipped
+        try:
+            plugins_dir.resolve().relative_to(root)
+        except ValueError:
+            skipped.append(f"{PLUGIN_DIR_NAME}/: escapes the workspace; skipped")
+            return loaded, skipped
+        with os.scandir(plugins_dir) as entries:
+            ordered = sorted(entries, key=lambda entry: entry.name)
+    except OSError as exc:
+        skipped.append(
+            f"{PLUGIN_DIR_NAME}/: cannot list directory: {exc}"
+        )
+        return loaded, skipped
+
+    seen_names: set[str] = set()
+    for entry in ordered:
+        if not entry.name.endswith(".py"):
+            continue
+        try:
+            if entry.is_symlink():
+                skipped.append(f"{entry.name}: symlink; skipped")
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                skipped.append(f"{entry.name}: not a regular file; skipped")
+                continue
+            size = entry.stat(follow_symlinks=False).st_size
+        except OSError as exc:
+            skipped.append(f"{entry.name}: cannot stat file: {exc}")
+            continue
+        if size > MAX_FILE_BYTES:
+            skipped.append(
+                f"{entry.name}: file is too large ({size} bytes; "
+                f"maximum is {MAX_FILE_BYTES} bytes)"
+            )
+            continue
+        try:
+            spec = _parse_plugin(Path(entry.path))
+        except _PluginInvalid as exc:
+            skipped.append(f"{entry.name}: {exc}")
+            continue
+        except Exception as exc:  # Keep the server alive on unexpected input.
+            skipped.append(f"{entry.name}: unexpected error: {exc}")
+            continue
+        if spec.name in seen_names:
+            skipped.append(
+                f"{entry.name}: duplicate TOOL_NAME '{spec.name}'; skipped"
+            )
+            continue
+        if len(loaded) >= MAX_PLUGINS:
+            skipped.append(
+                f"{entry.name}: too many plugins (maximum {MAX_PLUGINS}); "
+                "skipped"
+            )
+            continue
+        seen_names.add(spec.name)
+        loaded.append(spec)
+    return loaded, skipped
+
+
+def reload_tools(workspace: Path | None = None) -> str:
+    """Rescan the workspace plugins directory and update the registry."""
+    root = _workspace_root(workspace)
+    loaded, skipped = _discover_plugins(root)
+    with _PLUGIN_LOCK:
+        _PLUGIN_REGISTRY[root] = {spec.name: spec for spec in loaded}
+
+    lines = [f"Reloaded plugins from {PLUGIN_DIR_NAME}/:"]
+    if loaded:
+        lines.append(
+            f"Loaded {len(loaded)}: "
+            + ", ".join(spec.name for spec in loaded)
+        )
+    else:
+        lines.append("Loaded 0: (none)")
+    if not (root / PLUGIN_DIR_NAME).exists():
+        lines.append(f"Note: {PLUGIN_DIR_NAME}/ directory not found.")
+    if skipped:
+        lines.append(f"Skipped {len(skipped)}:")
+        lines.extend(f"- {reason}" for reason in skipped)
+    else:
+        lines.append("Skipped 0.")
+    return "\n".join(lines)
+
+
+def _plugin_spec(root: Path, name: str) -> PluginSpec | None:
+    with _PLUGIN_LOCK:
+        return _PLUGIN_REGISTRY.get(root, {}).get(name)
+
+
+def _plugin_names(root: Path) -> list[str]:
+    with _PLUGIN_LOCK:
+        return sorted(_PLUGIN_REGISTRY.get(root, {}))
+
+
+def list_tools(workspace: Path | None = None) -> list[dict[str, Any]]:
+    """Return built-in tool specs followed by active plugin tool specs."""
+    root = _workspace_root(workspace)
+    with _PLUGIN_LOCK:
+        specs = sorted(
+            _PLUGIN_REGISTRY.get(root, {}).values(),
+            key=lambda spec: spec.name,
+        )
+    plugin_tools = [
+        {
+            "name": spec.name,
+            "description": spec.description,
+            "inputSchema": spec.input_schema,
+        }
+        for spec in specs
+    ]
+    return copy.deepcopy([*TOOLS, *plugin_tools])
+
+
+_PLUGIN_RUNNER = '''\
+import base64
+import contextlib
+import io
+import json
+import os
+import pathlib
+import sys
+import traceback
+import types
+
+_PLUGIN_PATH = %(plugin_path)s
+_PLUGIN_SOURCE = %(plugin_source)s
+_RESULT_PATH = %(result_path)s
+_ARGUMENTS = json.loads(base64.b64decode(%(arguments_b64)s).decode("utf-8"))
+_WORKSPACE = pathlib.Path(os.environ["AGENT_WORKSPACE"])
+_CAPTURED = io.StringIO()
+
+def _flush_captured():
+    text = _CAPTURED.getvalue()
+    if text:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+
+try:
+    sys.path.insert(0, str(_WORKSPACE))
+    with contextlib.redirect_stdout(_CAPTURED):
+        _module = types.ModuleType("toolbox_plugin")
+        _module.__file__ = _PLUGIN_PATH
+        exec(compile(_PLUGIN_SOURCE, _PLUGIN_PATH, "exec"), _module.__dict__)
+        _run = _module.__dict__.get("run")
+        if not callable(_run):
+            raise RuntimeError(
+                "plugin does not define a callable run(arguments, workspace)"
+            )
+        _result = _run(_ARGUMENTS, _WORKSPACE)
+    if isinstance(_result, str):
+        _text = _result
+    else:
+        _text = json.dumps(_result, ensure_ascii=False)
+    with open(_RESULT_PATH, "w", encoding="utf-8") as _handle:
+        _handle.write(_text)
+except BaseException:
+    _flush_captured()
+    traceback.print_exc()
+    sys.exit(1)
+_flush_captured()
+'''
+
+
+def _parse_run_python_output(raw: str) -> tuple[int, bool, str]:
+    header, separator, body = raw.partition("\n--- output ---\n")
+    if not separator:
+        return -1, False, raw
+    first_line = header.splitlines()[0] if header else ""
+    exit_code = -1
+    if first_line.startswith("exit_code: "):
+        try:
+            exit_code = int(first_line.split()[1])
+        except (IndexError, ValueError):
+            exit_code = -1
+    return exit_code, "timed out after" in first_line, body
+
+
+def _execute_plugin(
+    spec: PluginSpec,
+    arguments: dict[str, Any],
+    root: Path,
+) -> str:
+    try:
+        arguments_json = json.dumps(
+            arguments,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ToolError("arguments must be JSON-serializable") from exc
+    arguments_b64 = base64.b64encode(
+        arguments_json.encode("utf-8")
+    ).decode("ascii")
+
+    result_fd, result_path = tempfile.mkstemp(
+        prefix="agent-toolbox-plugin-result-"
+    )
+    os.close(result_fd)
+    try:
+        code = _PLUGIN_RUNNER % {
+            "plugin_path": repr(str(spec.path)),
+            "plugin_source": repr(spec.source),
+            "result_path": repr(result_path),
+            "arguments_b64": repr(arguments_b64),
+        }
+        raw = run_python(
+            code,
+            timeout_seconds=spec.timeout_seconds,
+            workspace=root,
+        )
+        exit_code, timed_out, _ = _parse_run_python_output(raw)
+        if timed_out or exit_code != 0:
+            raise ToolError(f"plugin {spec.name} failed:\n{raw}")
+        try:
+            result_text = Path(result_path).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError as exc:
+            raise ToolError(
+                f"plugin {spec.name} did not return a result: {exc}"
+            ) from exc
+        return _truncate_chars(result_text, MAX_OUTPUT_CHARS, "result")
+    finally:
+        try:
+            os.unlink(result_path)
+        except OSError:
+            pass
 
 
 def _require_string(arguments: dict[str, Any], key: str) -> str:
@@ -547,15 +986,30 @@ def call_tool(
     """Dispatch a tools/call request and return an MCP CallToolResult."""
     if not isinstance(name, str) or not name:
         return _tool_result("unknown tool: tool name must be a non-empty string", True)
-    if name not in _TOOL_NAMES:
-        return _tool_result(
-            f"unknown tool: {name} (available: {', '.join(sorted(_TOOL_NAMES))})",
-            True,
-        )
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, dict):
         return _tool_result("arguments must be an object", True)
+
+    if name not in _TOOL_NAMES:
+        root = _workspace_root(workspace)
+        spec = _plugin_spec(root, name)
+        if spec is None:
+            available = sorted(_TOOL_NAMES | set(_plugin_names(root)))
+            return _tool_result(
+                f"unknown tool: {name} (available: {', '.join(available)}). "
+                f"If you added or changed a plugin under {PLUGIN_DIR_NAME}/, "
+                "call reload_tools first.",
+                True,
+            )
+        try:
+            text = _execute_plugin(spec, arguments, root)
+        except ToolError as exc:
+            return _tool_result(f"error: {exc}", True)
+        except Exception as exc:  # Keep the JSON-RPC connection healthy.
+            traceback.print_exc(file=sys.stderr)
+            return _tool_result(f"internal tool error: {exc}", True)
+        return _tool_result(text)
 
     try:
         if name == "run_python":
@@ -597,6 +1051,9 @@ def call_tool(
             if not isinstance(path, str):
                 raise ToolError("argument 'path' must be a string")
             text = list_files(path=path, workspace=workspace)
+        elif name == "reload_tools":
+            _reject_unknown(arguments, set())
+            text = reload_tools(workspace=workspace)
         else:  # pragma: no cover - guarded by _TOOL_NAMES
             raise ToolError(f"unknown tool: {name}")
     except ToolError as exc:
@@ -659,7 +1116,7 @@ def handle_jsonrpc(
         return {
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": {"tools": TOOLS},
+            "result": {"tools": list_tools(workspace=workspace)},
         }, 200
 
     if method == "tools/call":
@@ -691,6 +1148,7 @@ class ToolboxHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
+        reload_tools(self.workspace)
         super().__init__(server_address, ToolboxHandler)
 
 

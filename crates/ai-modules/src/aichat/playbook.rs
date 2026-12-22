@@ -43,6 +43,12 @@ pub const DEFAULT_PLAYBOOK_TEMPLATE: &str = r"# Misskey 交流ルール（{{aiNa
 ## TL散策・独り言
 - タイムラインを見て気になった投稿に自然な範囲でリアクションや短い返答をしてください。何もしない回もあって構いません。
 - 喧嘩・政治・重い愚痴・CW・センシティブ・bot投稿は避け、同じ相手や同じ話題を連続で繰り返さないでください。
+
+## ツールの自己改善
+- 新しい汎用ツールが必要になったら、`/workspace/plugins/plugin_<name>.py` に Python プラグインを追加してよい。`TOOL_NAME`（`plugin_` で始まる）、`DESCRIPTION`、`INPUT_SCHEMA`、`def run(arguments, workspace)` を定義します。
+- 追加したプラグインは `write_file` で書き、`run_python` で動作確認し、`reload_tools` を呼ぶと次のターンから使えます。プラグインのトップレベルでは重い処理をせず、`run` に処理を書いてください。
+- コアの `server.py` や Dockerfile、既存ツールの制限は変更しないでください。秘密情報をプラグインやワークスペースに書かず、既存ツールで足りるなら無理に増やさないでください。
+- プラグインは master の依頼・承認の範囲で作り、失敗したら理由を確認して直してください。動作確認前に既存のツールを消したり壊したりしないでください。
 ";
 
 fn truncate_code_points(value: &str, max: usize) -> String {
@@ -207,5 +213,13 @@ mod tests {
         assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("一段だけ大げさに乗って"));
         assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("茶化さないでください"));
         assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("作業完了を作らないでください"));
+    }
+
+    #[test]
+    fn default_template_has_tool_plugin_guidance() {
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("## ツールの自己改善"));
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("reload_tools"));
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("plugin_<name>.py"));
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("server.py"));
     }
 }
