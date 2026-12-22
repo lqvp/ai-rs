@@ -57,6 +57,7 @@ pub struct ProviderDetailedResponse {
 }
 
 fn error_response(code: Option<i64>, message: String) -> ProviderDetailedResponse {
+    tracing::warn!(code = ?code, error = %message, "llm provider error");
     ProviderDetailedResponse {
         error: true,
         error_code: code,
@@ -215,7 +216,14 @@ async fn post_chat_completion(
         Ok(response) => {
             if !response.status().is_success() {
                 outcome.record(false, Some(LlmFailureKind::General)).await;
-                return Err(format!("HTTP {}", response.status().as_u16()));
+                let status = response.status().as_u16();
+                let body = response.text().await.unwrap_or_default();
+                let body: String = body.chars().take(300).collect();
+                return Err(if body.trim().is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {}", body.trim())
+                });
             }
             match response.json::<serde_json::Value>().await {
                 Ok(data) => {
