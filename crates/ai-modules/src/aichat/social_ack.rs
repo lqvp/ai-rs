@@ -327,19 +327,20 @@ pub(super) async fn handle_renote_notification(
     if !passes_renote_ack_probability(RENOTE_ACK_PROBABILITY, rand::rng().random::<f64>()) {
         return;
     }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !social_ack_store
+        .try_reserve_renote_ack(&actor.id, now_ms, RENOTE_ACK_COOLDOWN_MS)
+        .await
+    {
+        return;
+    }
     if !guardrail_action_allowed(
         &safety_controller,
         FEATURE_RENOTE_ACK,
         &actor.id,
         &guardrail_config,
     ) {
-        return;
-    }
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    if !social_ack_store
-        .try_reserve_renote_ack(&actor.id, now_ms, RENOTE_ACK_COOLDOWN_MS)
-        .await
-    {
+        social_ack_store.release_renote_ack(&actor.id, now_ms).await;
         return;
     }
     let delay_ms = social_ack_delay_ms(rand::rng().random::<f64>());
