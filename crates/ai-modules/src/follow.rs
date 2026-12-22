@@ -5,7 +5,16 @@ use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static AUTONOMOUS_FOLLOW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn autonomous_follow_lock() -> std::sync::MutexGuard<'static, ()> {
+    AUTONOMOUS_FOLLOW_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub struct FollowModule;
 
@@ -51,6 +60,7 @@ impl FollowModule {
 
     /// 自律フォロー由来のユーザーを記録し、非フォロワー整理の対象から外す。
     pub(crate) fn record_autonomous_follow(ctx: &ModuleContext, user_id: &str) {
+        let _guard = autonomous_follow_lock();
         let memory_dir = &ctx.runtime.config.bot.memory_dir;
         let mut ids = Self::load_autonomous_follows_from(memory_dir);
         if ids.insert(user_id.to_string()) {
@@ -59,6 +69,7 @@ impl FollowModule {
     }
 
     pub(crate) fn forget_autonomous_follow(ctx: &ModuleContext, user_id: &str) {
+        let _guard = autonomous_follow_lock();
         let memory_dir = &ctx.runtime.config.bot.memory_dir;
         let mut ids = Self::load_autonomous_follows_from(memory_dir);
         if ids.remove(user_id) {
