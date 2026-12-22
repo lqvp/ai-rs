@@ -2,6 +2,7 @@
 //! フォロー/ノート作成/リアクション等の破壊的 capability を
 //! master 確認フロー付きで公開する。
 
+pub mod action_ledger;
 pub mod pending_confirmations;
 
 use ai_core::{InstallOutcome, Module, ModuleContext};

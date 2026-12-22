@@ -98,7 +98,15 @@ pub(super) fn build_guardrail_config(
             .and_then(|v| v.as_table())
             .map(|t| {
                 t.iter()
-                    .filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b)))
+                    .filter_map(|(k, v)| {
+                        if !super::guardrails::provenance_gate::is_known_feature(k) {
+                            tracing::warn!(
+                                feature = %k,
+                                "unknown aichat guardrails feature name"
+                            );
+                        }
+                        v.as_bool().map(|b| (k.clone(), b))
+                    })
                     .collect()
             }),
         max_autonomous_actions_per_hour: config
@@ -266,7 +274,9 @@ impl Module for AichatModule {
             .unwrap_or_default();
 
         let pending_confirmations = std::sync::Arc::new(
-            crate::misskey_actions::pending_confirmations::PendingConfirmations::new(),
+            crate::misskey_actions::pending_confirmations::PendingConfirmations::with_path(
+                PathBuf::from(&memory_dir).join("aichat-pending-confirmations.json"),
+            ),
         );
         // capability の共有レジストリ登録 (TS 各モジュールの getModuleCapabilities parity)
         let server_host = url::Url::parse(&ctx.runtime.config.server.host)
@@ -340,7 +350,9 @@ impl Module for AichatModule {
                     None
                 }
             },
-            safety_controller: Arc::new(AutonomySafetyController::new()),
+            safety_controller: Arc::new(AutonomySafetyController::with_path(
+                PathBuf::from(&memory_dir).join("aichat-autonomy-state.json"),
+            )),
             turn_controller: SessionTurnController::new(),
             pending_confirmations: pending_confirmations.clone(),
             presence_signaler: Arc::new(PresenceSignaler::new()),

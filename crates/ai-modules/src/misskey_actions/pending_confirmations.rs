@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const MISSKEY_ACTION_CONFIRM_TEXT: &str = "実行";
@@ -20,11 +21,12 @@ pub struct PendingItem {
     pub args: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingConfirmation {
     pub user_id: String,
     pub source_message_id: String,
     /// 確認待ちを登録したメッセージがチャット経由だったか。
+    #[serde(default)]
     pub source_is_chat: bool,
     /// 決定論的な確認文を投稿したノートID
     pub confirmation_note_id: Option<String>,
@@ -37,8 +39,33 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+fn write_pending_atomic(path: &Path, state: &PersistedConfirmations) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 pub struct PendingConfirmations {
     inner: Mutex<HashMap<String, PendingConfirmation>>,
+    path: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedConfirmations {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    pending: HashMap<String, PendingConfirmation>,
 }
 
 impl Default for PendingConfirmations {
@@ -51,6 +78,54 @@ impl PendingConfirmations {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            path: None,
+        }
+    }
+
+    /// 状態ファイルから復元し、変更のたびに JSON へ原子的に永続化する。
+    pub fn with_path(path: PathBuf) -> Self {
+        let pending = match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<PersistedConfirmations>(&raw) {
+                Ok(state) => state.pending,
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "pending confirmations file is corrupted; starting empty"
+                    );
+                    HashMap::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to read pending confirmations file; starting empty"
+                );
+                HashMap::new()
+            }
+        };
+        Self {
+            inner: Mutex::new(pending),
+            path: Some(path),
+        }
+    }
+
+    fn persist_locked(&self, map: &HashMap<String, PendingConfirmation>) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let state = PersistedConfirmations {
+            version: 1,
+            pending: map.clone(),
+        };
+        if let Err(e) = write_pending_atomic(path, &state) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to persist pending confirmations"
+            );
         }
     }
 
@@ -73,12 +148,15 @@ impl PendingConfirmations {
         // 期限切れ掃除
         if map.get(user_id).is_some_and(|p| now >= p.expires_at) {
             map.remove(user_id);
+            self.persist_locked(&map);
         }
         if let Some(existing) = map.get_mut(user_id) {
             if existing.source_message_id == source_message_id {
                 existing.items.push(item);
                 existing.expires_at = now + MISSKEY_ACTION_CONFIRMATION_TTL_MS;
-                return Ok(existing.clone());
+                let result = existing.clone();
+                self.persist_locked(&map);
+                return Ok(result);
             }
             return Err(existing.clone());
         }
@@ -92,6 +170,7 @@ impl PendingConfirmations {
             expires_at: now + MISSKEY_ACTION_CONFIRMATION_TTL_MS,
         };
         map.insert(user_id.to_string(), pending.clone());
+        self.persist_locked(&map);
         Ok(pending)
     }
 
@@ -102,10 +181,15 @@ impl PendingConfirmations {
         note_id: &str,
     ) {
         let mut map = self.inner.lock().unwrap();
+        let mut changed = false;
         if let Some(pending) = map.get_mut(user_id) {
             if pending.source_message_id == source_message_id {
                 pending.confirmation_note_id = Some(note_id.to_string());
+                changed = true;
             }
+        }
+        if changed {
+            self.persist_locked(&map);
         }
     }
 
@@ -115,6 +199,7 @@ impl PendingConfirmations {
         let mut map = self.inner.lock().unwrap();
         if map.get(user_id).is_some_and(|p| now >= p.expires_at) {
             map.remove(user_id);
+            self.persist_locked(&map);
         }
         map.get(user_id).cloned()
     }
@@ -135,6 +220,7 @@ impl PendingConfirmations {
         let mut map = self.inner.lock().unwrap();
         if map.get(user_id).is_some_and(|p| now >= p.expires_at) {
             map.remove(user_id);
+            self.persist_locked(&map);
         }
         let pending = map.get(user_id)?.clone();
 
@@ -150,6 +236,7 @@ impl PendingConfirmations {
             return None;
         }
         map.remove(user_id);
+        self.persist_locked(&map);
         Some((normalized == MISSKEY_ACTION_CONFIRM_TEXT, pending))
     }
 
@@ -221,7 +308,7 @@ fn content_digest(raw: &str) -> String {
     clippy::needless_range_loop,
     clippy::unreadable_literal
 )]
-fn sha256_hex_prefix16(input: &str) -> String {
+pub(crate) fn sha256_hex(input: &str) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -295,8 +382,11 @@ fn sha256_hex_prefix16(input: &str) -> String {
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
     }
-    let hex: String = state.iter().map(|v| format!("{v:08x}")).collect();
-    hex[..16].to_string()
+    state.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+fn sha256_hex_prefix16(input: &str) -> String {
+    sha256_hex(input)[..16].to_string()
 }
 
 /// ノート本文の表示。上限以内なら全文、超える場合は先頭 + 全文字数 + 生本文の digest。
@@ -409,6 +499,35 @@ pub fn format_pending_confirmation(pending: &PendingConfirmation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "ai-rs-pending-confirmations-{}-{label}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn create_note_args(text: &str) -> serde_json::Map<String, serde_json::Value> {
         let mut args = serde_json::Map::new();
@@ -625,5 +744,37 @@ mod tests {
         assert!(!confirmed);
         assert_eq!(pending.items.len(), 1);
         assert!(store.get("u1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_and_note_binding_persist_across_restart() {
+        let dir = TempDir::new("persist");
+        let path = dir.path().join("aichat-pending-confirmations.json");
+        {
+            let store = PendingConfirmations::with_path(path.clone());
+            store
+                .set(
+                    "u1",
+                    "m1",
+                    true,
+                    "misskey_create_note",
+                    create_note_args("hello"),
+                )
+                .await
+                .unwrap();
+            store.bind_confirmation_note("u1", "m1", "note-1").await;
+        }
+
+        let restored = PendingConfirmations::with_path(path);
+        let pending = restored.get_pending("u1").await.unwrap();
+        assert_eq!(pending.source_message_id, "m1");
+        assert!(pending.source_is_chat);
+        assert_eq!(pending.confirmation_note_id.as_deref(), Some("note-1"));
+        assert_eq!(pending.items.len(), 1);
+        assert_eq!(pending.items[0].capability_name, "misskey_create_note");
+        assert_eq!(
+            pending.items[0].args.get("text"),
+            Some(&serde_json::json!("hello"))
+        );
     }
 }

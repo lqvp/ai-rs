@@ -637,7 +637,7 @@ pub(super) async fn run_wander_tick(
                     ) {
                         continue;
                     }
-                    // 自律アクションのガードレール判定 (TS parity — consumeBudget: false)
+                    // 自律アクションのガードレール判定 (TS parity — consumeBudget: true)
                     let decision = safety.check_autonomous_action(
                         "eventFollowUp",
                         Some(&candidate.user_id),

@@ -84,6 +84,8 @@ poll = true
 # respondToAllMentions = false # aichat キーワード無しの通常メンションにも応答
 # playbookPath = "data/PLAYBOOK.md" # 人格プロンプト (省略時は memoryDir/PLAYBOOK.md)
 # playbookMaxChars = 12000     # PLAYBOOK の文字数上限 (省略時 12000)
+# 自律機能の kill switch: memoryDir に aichat-autonomy-state.stop ファイルを置くと
+# wander・自動投稿・追いリプ等の自律アクションを停止する。ファイルを削除すると再開する。
 
 [aichat.selfImprovement]
 # enabled = false              # 定期的な自己振り返り (growth journal)

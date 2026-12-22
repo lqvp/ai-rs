@@ -10,6 +10,7 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::misskey_actions::action_ledger::{action_key, params_digest, ActionLedger, LedgerBegin};
 use crate::misskey_actions::pending_confirmations::{
     PendingConfirmations, MISSKEY_ACTION_CANCEL_TEXT, MISSKEY_ACTION_CONFIRM_TEXT,
 };
@@ -394,29 +395,237 @@ pub struct MisskeyActionDeps {
     pub server_host: String,
     pub pending: Arc<PendingConfirmations>,
     pub bot_user_id: String,
+    pub ledger: Arc<ActionLedger>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+fn api_error_message(error: ai_misskey::ApiError) -> String {
+    // API のレスポンス本文にはサーバー内部情報が含まれうるため、
+    // ツール結果・返信本文には status だけを出す。
+    match error {
+        ai_misskey::ApiError::Api { status, .. } => format!("API error (status {status})"),
+        other => other.to_string(),
+    }
+}
+
+fn reconcile_follow_outcome(endpoint: &str, user: &serde_json::Value) -> ReconcileOutcome {
+    let Some(is_following) = user.get("isFollowing").and_then(serde_json::Value::as_bool) else {
+        return ReconcileOutcome::Unknown;
+    };
+    let desired = endpoint == "following/create";
+    if is_following == desired {
+        ReconcileOutcome::Confirmed
+    } else {
+        ReconcileOutcome::Failed
+    }
+}
+
+fn reconcile_react_outcome(note: &serde_json::Value, expected: Option<&str>) -> ReconcileOutcome {
+    let actual = note.get("myReaction").and_then(serde_json::Value::as_str);
+    match (expected, actual) {
+        (Some(expected), Some(actual)) if expected == actual => ReconcileOutcome::Confirmed,
+        _ => ReconcileOutcome::Failed,
+    }
+}
+
+fn reconcile_unreact_outcome(note: &serde_json::Value) -> ReconcileOutcome {
+    if note
+        .get("myReaction")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        ReconcileOutcome::Confirmed
+    } else {
+        ReconcileOutcome::Failed
+    }
+}
+
+fn reconcile_create_note_outcome(
+    notes: &serde_json::Value,
+    params: &serde_json::Value,
+) -> ReconcileOutcome {
+    let Some(items) = notes.as_array() else {
+        return ReconcileOutcome::Unknown;
+    };
+    let expected_text = params.get("text").and_then(|v| v.as_str());
+    let expected_renote = params.get("renoteId").and_then(|v| v.as_str());
+    let expected_reply = params.get("replyId").and_then(|v| v.as_str());
+    for note in items {
+        let text_match =
+            expected_text.is_some() && note.get("text").and_then(|v| v.as_str()) == expected_text;
+        let renote_match = expected_renote.is_some()
+            && note.get("renoteId").and_then(|v| v.as_str()) == expected_renote;
+        let reply_match = expected_reply.is_some()
+            && note.get("replyId").and_then(|v| v.as_str()) == expected_reply;
+        if text_match || renote_match || reply_match {
+            return ReconcileOutcome::Confirmed;
+        }
+    }
+    ReconcileOutcome::Unknown
 }
 
 impl MisskeyActionDeps {
+    /// 台帳で開始判定し、照合が必要ならリモート状態を確認する。
+    async fn begin_ledger_write(
+        &self,
+        endpoint: &str,
+        params: &serde_json::Value,
+    ) -> Result<String, String> {
+        let key = action_key(endpoint, params);
+        let digest = params_digest(params);
+        match self.ledger.begin(&key, endpoint, &digest).await {
+            LedgerBegin::Proceed => Ok(key),
+            LedgerBegin::AlreadyConfirmed => {
+                Err("同じ操作は既に実行済みです。二重実行を防ぐため送信しません。".to_string())
+            }
+            LedgerBegin::NeedsReconciliation => {
+                match self.reconcile_unknown(endpoint, params).await {
+                    ReconcileOutcome::Confirmed => {
+                        self.ledger.mark_confirmed(&key).await;
+                        Err("前回の操作は既に実行済みでした。".to_string())
+                    }
+                    ReconcileOutcome::Failed => {
+                        self.ledger.mark_failed(&key).await;
+                        Ok(key)
+                    }
+                    ReconcileOutcome::Unknown => Err(
+                        "前回の実行結果が不明です。二重実行を防ぐため自動再送しません。"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+    }
+
+    async fn record_write_failure(&self, key: &str, error: &ai_misskey::ApiError) {
+        match error {
+            ai_misskey::ApiError::Api { status, .. } if *status < 500 => {
+                self.ledger.mark_failed(key).await;
+            }
+            _ => {
+                self.ledger.mark_unknown(key).await;
+            }
+        }
+    }
+
     async fn api_post(
         &self,
         endpoint: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        self.api
+        let key = self.begin_ledger_write(endpoint, params).await?;
+        match self
+            .api
             // 書き込み系は再送で二重実行しうるためリトライしない。
             .api::<serde_json::Value>(endpoint, params, false)
             .await
-            .map_err(|e| {
+        {
+            Ok(value) => {
+                self.ledger.mark_confirmed(&key).await;
+                Ok(value)
+            }
+            Err(e) => {
+                self.record_write_failure(&key, &e).await;
                 tracing::warn!(endpoint, error = %e, "misskey capability api failed");
                 // API のレスポンス本文にはサーバー内部情報が含まれうるため、
                 // ツール結果・返信本文には status だけを出す。
-                match e {
-                    ai_misskey::ApiError::Api { status, .. } => {
-                        format!("API error (status {status})")
-                    }
-                    other => other.to_string(),
+                Err(api_error_message(e))
+            }
+        }
+    }
+
+    /// ノート投稿は ApiClient::create_note の posting policy を通しつつ、
+    /// 同じ台帳の exactly-once 状態機械で送信する。
+    async fn api_create_note(
+        &self,
+        create: ai_misskey::types::CreateNote,
+    ) -> Result<ai_misskey::types::Note, String> {
+        let endpoint = "notes/create";
+        let params = match serde_json::to_value(&create) {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::warn!(endpoint, error = %e, "failed to serialize create note params");
+                serde_json::Value::Null
+            }
+        };
+        let key = self.begin_ledger_write(endpoint, &params).await?;
+        match self.api.create_note(create).await {
+            Ok(note) => {
+                self.ledger.mark_confirmed(&key).await;
+                Ok(note)
+            }
+            Err(e) => {
+                self.record_write_failure(&key, &e).await;
+                tracing::warn!(endpoint, error = %e, "misskey capability api failed");
+                Err(api_error_message(e))
+            }
+        }
+    }
+
+    /// 前回の結果が不明な write を読み取り API で照合する。
+    async fn reconcile_unknown(
+        &self,
+        endpoint: &str,
+        params: &serde_json::Value,
+    ) -> ReconcileOutcome {
+        match endpoint {
+            "following/create" | "following/delete" => {
+                let Some(user_id) = params.get("userId").and_then(|v| v.as_str()) else {
+                    return ReconcileOutcome::Unknown;
+                };
+                match self
+                    .api_read("users/show", &json!({"userId": user_id}))
+                    .await
+                {
+                    Ok(user) => reconcile_follow_outcome(endpoint, &user),
+                    Err(_) => ReconcileOutcome::Unknown,
                 }
-            })
+            }
+            "notes/reactions/create" => {
+                let Some(note_id) = params.get("noteId").and_then(|v| v.as_str()) else {
+                    return ReconcileOutcome::Unknown;
+                };
+                let expected = params.get("reaction").and_then(|v| v.as_str());
+                match self
+                    .api_read("notes/show", &json!({"noteId": note_id}))
+                    .await
+                {
+                    Ok(note) => reconcile_react_outcome(&note, expected),
+                    Err(_) => ReconcileOutcome::Unknown,
+                }
+            }
+            "notes/reactions/delete" => {
+                let Some(note_id) = params.get("noteId").and_then(|v| v.as_str()) else {
+                    return ReconcileOutcome::Unknown;
+                };
+                match self
+                    .api_read("notes/show", &json!({"noteId": note_id}))
+                    .await
+                {
+                    Ok(note) => reconcile_unreact_outcome(&note),
+                    Err(_) => ReconcileOutcome::Unknown,
+                }
+            }
+            "notes/create" => {
+                let query = json!({
+                    "userId": self.bot_user_id,
+                    "limit": 20,
+                    "withReplies": true,
+                    "withRenotes": true,
+                });
+                match self.api_read("users/notes", &query).await {
+                    Ok(notes) => reconcile_create_note_outcome(&notes, params),
+                    Err(_) => ReconcileOutcome::Unknown,
+                }
+            }
+            _ => ReconcileOutcome::Unknown,
+        }
     }
 
     /// 読み取り専用 API。冪等なので 429/5xx のリトライを許可する。
@@ -802,7 +1011,7 @@ impl CreateNoteCapability {
             ..Default::default()
         };
         let _ = params;
-        match self.deps.api.create_note(create).await {
+        match self.deps.api_create_note(create).await {
             Ok(created) => {
                 let created_id = created.id.clone();
                 let mut r = CapabilityResult::ok(format!("ノート {created_id} を作成しました。"));
@@ -905,7 +1114,7 @@ impl RenoteCapability {
             renote_id: Some(note_id.clone()),
             ..Default::default()
         };
-        match self.deps.api.create_note(create).await {
+        match self.deps.api_create_note(create).await {
             Ok(created) => {
                 let created_id = created.id.clone();
                 let mut r = CapabilityResult::ok(format!("ノート {note_id} をリノートしました。"));
@@ -1052,7 +1261,10 @@ impl UnreactCapability {
 
 #[cfg(test)]
 mod tests {
-    use super::is_t1_grounded;
+    use super::{
+        is_t1_grounded, reconcile_create_note_outcome, reconcile_follow_outcome,
+        reconcile_react_outcome, reconcile_unreact_outcome, ReconcileOutcome,
+    };
     use serde_json::json;
 
     struct Case {
@@ -1229,5 +1441,87 @@ mod tests {
             "misskey_follow_user",
             &json!({"username": "alice", "host": "example.com"})
         ));
+    }
+
+    #[test]
+    fn reconcile_follow_outcome_matches_remote_state() {
+        let followed = json!({"isFollowing": true});
+        let not_followed = json!({"isFollowing": false});
+        assert_eq!(
+            reconcile_follow_outcome("following/create", &followed),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/create", &not_followed),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/delete", &not_followed),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/delete", &followed),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_follow_outcome("following/create", &json!({})),
+            ReconcileOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn reconcile_reaction_outcome_matches_my_reaction() {
+        let note = json!({"id": "n1", "myReaction": "👍"});
+        assert_eq!(
+            reconcile_react_outcome(&note, Some("👍")),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_react_outcome(&note, Some("❤️")),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_react_outcome(&json!({"id": "n1"}), Some("👍")),
+            ReconcileOutcome::Failed
+        );
+        assert_eq!(
+            reconcile_unreact_outcome(&json!({"id": "n1", "myReaction": null})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_unreact_outcome(&json!({"id": "n1"})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(reconcile_unreact_outcome(&note), ReconcileOutcome::Failed);
+    }
+
+    #[test]
+    fn reconcile_create_note_outcome_matches_recent_bot_notes() {
+        let notes = json!([
+            {"id": "n1", "text": "other", "renoteId": "r0"},
+            {"id": "n2", "text": "hello"}
+        ]);
+        assert_eq!(
+            reconcile_create_note_outcome(&notes, &json!({"text": "hello"})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_create_note_outcome(&notes, &json!({"text": "missing"})),
+            ReconcileOutcome::Unknown
+        );
+        let renote = json!([{"id": "n3", "renoteId": "r1"}]);
+        assert_eq!(
+            reconcile_create_note_outcome(&renote, &json!({"renoteId": "r1"})),
+            ReconcileOutcome::Confirmed
+        );
+        let reply = json!([{"id": "n4", "replyId": "p1"}]);
+        assert_eq!(
+            reconcile_create_note_outcome(&reply, &json!({"replyId": "p1"})),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_create_note_outcome(&json!({"not": "array"}), &json!({"text": "hello"})),
+            ReconcileOutcome::Unknown
+        );
     }
 }
