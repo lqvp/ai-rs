@@ -3,6 +3,8 @@
 
 use ai_core::{InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct FollowModule;
@@ -10,6 +12,59 @@ pub struct FollowModule;
 impl FollowModule {
     pub fn new() -> Arc<Self> {
         Arc::new(Self)
+    }
+
+    fn autonomous_follows_path(memory_dir: &str) -> PathBuf {
+        PathBuf::from(memory_dir).join("aichat-autonomous-follows.json")
+    }
+
+    fn load_autonomous_follows_from(memory_dir: &str) -> HashSet<String> {
+        let path = Self::autonomous_follows_path(memory_dir);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn save_autonomous_follows_to(memory_dir: &str, ids: &HashSet<String>) -> bool {
+        let path = Self::autonomous_follows_path(memory_dir);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        let mut sorted: Vec<&String> = ids.iter().collect();
+        sorted.sort();
+        let Ok(body) = serde_json::to_string(&sorted) else {
+            return false;
+        };
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, body).is_err() {
+            return false;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    /// 自律フォロー由来のユーザーを記録し、非フォロワー整理の対象から外す。
+    pub(crate) fn record_autonomous_follow(ctx: &ModuleContext, user_id: &str) {
+        let memory_dir = &ctx.runtime.config.bot.memory_dir;
+        let mut ids = Self::load_autonomous_follows_from(memory_dir);
+        if ids.insert(user_id.to_string()) {
+            Self::save_autonomous_follows_to(memory_dir, &ids);
+        }
+    }
+
+    pub(crate) fn forget_autonomous_follow(ctx: &ModuleContext, user_id: &str) {
+        let memory_dir = &ctx.runtime.config.bot.memory_dir;
+        let mut ids = Self::load_autonomous_follows_from(memory_dir);
+        if ids.remove(user_id) {
+            Self::save_autonomous_follows_to(memory_dir, &ids);
+        }
     }
 
     fn serif(ctx: &ModuleContext, key: &str, vars: &[(&str, &str)]) -> String {
@@ -152,7 +207,8 @@ impl FollowModule {
     }
 
     async fn following_delete(ctx: &ModuleContext, user_id: &str) -> bool {
-        ctx.runtime
+        let ok = ctx
+            .runtime
             .api
             .api::<serde_json::Value>(
                 "following/delete",
@@ -160,7 +216,11 @@ impl FollowModule {
                 false,
             )
             .await
-            .is_ok()
+            .is_ok();
+        if ok {
+            Self::forget_autonomous_follow(ctx, user_id);
+        }
+        ok
     }
 
     /// users/following / users/followers の全件ページネーション (TS 版 fetchAllUsers)
@@ -230,12 +290,13 @@ impl FollowModule {
                     .map(std::string::ToString::to_string)
             })
             .collect();
+        let autonomous_ids = Self::load_autonomous_follows_from(&ctx.runtime.config.bot.memory_dir);
 
         let to_unfollow: Vec<&serde_json::Value> = following
             .iter()
             .filter(|u| {
                 let id = u.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                !follower_ids.contains(id)
+                !follower_ids.contains(id) && !autonomous_ids.contains(id)
             })
             .collect();
 
@@ -443,5 +504,50 @@ impl Module for FollowModule {
         }
 
         Ok(MentionResult::Pass)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "ai-rs-follow-origin-{}-{label}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn autonomous_follow_origin_roundtrips() {
+        let dir = TempDir::new("origin");
+        let memory_dir = dir.path.to_string_lossy().to_string();
+        let mut ids = FollowModule::load_autonomous_follows_from(&memory_dir);
+        assert_eq!(ids.len(), 0);
+        ids.insert("u2".to_string());
+        ids.insert("u1".to_string());
+        assert!(FollowModule::save_autonomous_follows_to(&memory_dir, &ids));
+        let loaded = FollowModule::load_autonomous_follows_from(&memory_dir);
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains("u1"));
+        assert!(loaded.contains("u2"));
     }
 }

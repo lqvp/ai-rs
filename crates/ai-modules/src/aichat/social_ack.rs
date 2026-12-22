@@ -165,6 +165,7 @@ impl SocialAckStore {
     }
 }
 
+#[derive(Clone)]
 struct SocialActor {
     id: String,
     username: String,
@@ -345,9 +346,25 @@ pub(super) async fn handle_renote_notification(
     }
     let delay_ms = social_ack_delay_ms(rand::rng().random::<f64>());
     let ctx2 = ctx.clone();
-    let actor_id = actor.id;
+    let actor_id = actor.id.clone();
+    let cancel = ctx.cancellation_token();
+    let affinity_for_ack = affinity_store.clone();
+    let actor_for_ack = actor;
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        tokio::select! {
+            () = cancel.cancelled() => {
+                social_ack_store.release_renote_ack(&actor_id, now_ms).await;
+                return;
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+        }
+        // 待機中に opt-out や自動リアクション無効化へ変わっていたら中止する
+        if actor_opted_out(&ctx2, &affinity_for_ack, &actor_for_ack).await
+            || !reaction_enabled_for(&ctx2, &actor_id).await
+        {
+            social_ack_store.release_renote_ack(&actor_id, now_ms).await;
+            return;
+        }
         let reaction = ai_misskey::types::Reaction::parse(RENOTE_ACK_EMOJI);
         match ctx2.runtime.api.create_reaction(&note_id, &reaction).await {
             Ok(()) => {
@@ -449,11 +466,23 @@ pub(super) async fn handle_follow_notification(
     use rand::RngExt;
     let delay_ms = social_ack_delay_ms(rand::rng().random::<f64>());
     let ctx2 = ctx.clone();
-    let actor_id = actor.id;
+    let actor_id = actor.id.clone();
+    let cancel = ctx.cancellation_token();
+    let affinity_for_follow = affinity_store.clone();
+    let actor_for_follow = actor;
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+        }
+        if actor_opted_out(&ctx2, &affinity_for_follow, &actor_for_follow).await {
+            return;
+        }
         match ctx2.runtime.api.follow(&actor_id).await {
-            Ok(()) => tracing::info!(user_id = %actor_id, "social: followed back"),
+            Ok(()) => {
+                crate::follow::FollowModule::record_autonomous_follow(&ctx2, &actor_id);
+                tracing::info!(user_id = %actor_id, "social: followed back");
+            }
             Err(e) => {
                 tracing::warn!(error = %e, user_id = %actor_id, "social: follow-back failed");
             }

@@ -286,7 +286,8 @@ pub(super) async fn run_wander_tick(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             let reply_count = note
-                .get("replyCount")
+                .get("repliesCount")
+                .or_else(|| note.get("replyCount"))
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             let renote_count = note
@@ -1269,6 +1270,10 @@ pub(super) async fn run_wander_tick(
                             }
                             let result = ctx.runtime.api.follow(&candidate.user_id).await;
                             if result.is_ok() {
+                                crate::follow::FollowModule::record_autonomous_follow(
+                                    ctx,
+                                    &candidate.user_id,
+                                );
                                 acted_ids.push(candidate.note_id.clone());
                                 recent_items.push(super::wander_store::WanderRecentItem {
                                     at: now_iso.clone(),

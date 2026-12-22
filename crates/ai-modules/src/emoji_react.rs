@@ -148,7 +148,8 @@ struct PendingReservation {
 #[derive(Default)]
 struct ReactionHistory {
     successful_times_ms: Vec<i64>,
-    recent_emojis: Vec<String>,
+    /// 完了済みの直近絵文字。予約ID順で並べ、未完了の予約と統合して直近3件を判定する。
+    recent_emojis: Vec<(u64, String)>,
     pending: Vec<PendingReservation>,
     next_id: u64,
 }
@@ -175,8 +176,13 @@ impl ReactionHistory {
         }
         // じゃんけん連鎖の即時返しは同じ絵文字を続けるため例外にする
         let mut recent_with_pending = self.recent_emojis.clone();
-        recent_with_pending.extend(self.pending.iter().map(|p| p.emoji.clone()));
-        if !immediate && is_recently_used(reaction, &recent_with_pending) {
+        recent_with_pending.extend(self.pending.iter().map(|p| (p.id, p.emoji.clone())));
+        recent_with_pending.sort_by_key(|(id, _)| *id);
+        let recent: Vec<String> = recent_with_pending
+            .into_iter()
+            .map(|(_, emoji)| emoji)
+            .collect();
+        if !immediate && is_recently_used(reaction, &recent) {
             return None;
         }
         self.next_id = self.next_id.wrapping_add(1);
@@ -192,8 +198,10 @@ impl ReactionHistory {
     fn complete(&mut self, id: u64, now_ms: i64, reaction: &str) {
         self.pending.retain(|p| p.id != id);
         self.successful_times_ms.push(now_ms);
-        self.recent_emojis.push(reaction.to_string());
-        while self.recent_emojis.len() > RECENT_EMOJI_WINDOW {
+        self.recent_emojis.push((id, reaction.to_string()));
+        self.recent_emojis.sort_by_key(|(id, _)| *id);
+        // 古い予約が後から完了しても直近3件の判定に影響しないよう、余裕を持って保持する。
+        while self.recent_emojis.len() > 64 {
             self.recent_emojis.remove(0);
         }
     }
@@ -535,7 +543,7 @@ mod tests {
             .expect("reserve");
         history.cancel(id);
         assert_eq!(history.successful_times_ms, Vec::<i64>::new());
-        assert_eq!(history.recent_emojis, Vec::<String>::new());
+        assert_eq!(history.recent_emojis, Vec::<(u64, String)>::new());
         assert_eq!(history.pending, Vec::<PendingReservation>::new());
     }
 
@@ -553,10 +561,12 @@ mod tests {
             .try_reserve("🍜", false, now, 0.99)
             .expect("reserve");
         history.cancel(failed);
-        assert_eq!(
-            history.recent_emojis,
-            vec!["🍕".to_string(), "🍮".to_string(), "🍣".to_string()]
-        );
+        let recent: Vec<&str> = history
+            .recent_emojis
+            .iter()
+            .map(|(_, emoji)| emoji.as_str())
+            .collect();
+        assert_eq!(recent, vec!["🍕", "🍮", "🍣"]);
         assert_eq!(history.successful_times_ms.len(), 3);
 
         let a = history
@@ -567,8 +577,41 @@ mod tests {
             .expect("immediate b");
         history.complete(b, now, "🖐");
         history.cancel(a);
-        assert_eq!(history.recent_emojis.last().map(String::as_str), Some("🖐"));
+        assert_eq!(
+            history
+                .recent_emojis
+                .last()
+                .map(|(_, emoji)| emoji.as_str()),
+            Some("🖐")
+        );
         assert_eq!(history.successful_times_ms.len(), 4);
+    }
+
+    #[test]
+    fn out_of_order_completion_uses_reservation_order_for_recent_window() {
+        let now = 1_800_000_000_000;
+        let mut history = ReactionHistory::default();
+        let pizza = history
+            .try_reserve("🍕", false, now, 0.99)
+            .expect("reserve pizza");
+        let pudding = history
+            .try_reserve("🍮", false, now, 0.99)
+            .expect("reserve pudding");
+        let sushi = history
+            .try_reserve("🍣", false, now, 0.99)
+            .expect("reserve sushi");
+        let noodle = history
+            .try_reserve("🍜", false, now, 0.99)
+            .expect("reserve noodle");
+        // 後発の 🍜 だけが先に成功しても、未完了の 🍕🍮🍣 を含めた
+        // 予約ID順の直近3件は 🍮🍣🍜 なので、次の 🍜 はブロックされる。
+        history.complete(noodle, now, "🍜");
+        assert!(history.try_reserve("🍜", false, now, 0.99).is_none());
+        history.complete(pizza, now, "🍕");
+        history.complete(pudding, now, "🍮");
+        history.complete(sushi, now, "🍣");
+        // 古い予約が後から完了しても、予約ID順の直近3件は 🍮🍣🍜 のまま。
+        assert!(history.try_reserve("🍜", false, now, 0.99).is_none());
     }
 
     #[test]
