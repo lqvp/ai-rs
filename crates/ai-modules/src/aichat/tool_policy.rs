@@ -13,6 +13,12 @@ pub const MAX_WRITE_CALLS_PER_TURN: usize = 2;
 /// 1回のツール呼び出しで許容する arguments の最大文字数。
 pub const MAX_ARGUMENT_CHARS: usize = 16_000;
 
+/// 同じ引数でも再実行に意味があるツール。プラグインを直した後に
+/// 同じターンで再ロードできるよう、dedupe の対象外にする。
+fn is_dedupe_exempt(name: &str) -> bool {
+    name == "mcp__agent_toolbox__reload_tools"
+}
+
 #[derive(Debug, Default)]
 pub struct ToolPolicy {
     read_calls: usize,
@@ -56,9 +62,10 @@ impl ToolPolicy {
             );
             return Ok(());
         }
-        if self
-            .executed
-            .contains(&(name.to_string(), arguments.to_string()))
+        if !is_dedupe_exempt(name)
+            && self
+                .executed
+                .contains(&(name.to_string(), arguments.to_string()))
         {
             tracing::info!(
                 tool = %name,
@@ -111,6 +118,9 @@ impl ToolPolicy {
     /// 実行後の記録。成功した呼び出しだけ予算と dedupe に反映する。
     pub fn record(&mut self, name: &str, arguments: &str, result: &str, is_capability: bool) {
         if is_capability {
+            return;
+        }
+        if is_dedupe_exempt(name) {
             return;
         }
         let args_chars = arguments.chars().count();
@@ -230,5 +240,19 @@ mod tests {
         assert!(policy.check("kagi_search", &exact, false).is_ok());
         // capability もサイズ上限の対象
         assert!(policy.check("my_capability", &too_long, true).is_err());
+    }
+
+    #[test]
+    fn reload_tools_can_repeat_in_same_turn() {
+        let mut policy = ToolPolicy::new();
+        let args = "{}";
+        assert!(policy
+            .check("mcp__agent_toolbox__reload_tools", args, false)
+            .is_ok());
+        policy.record("mcp__agent_toolbox__reload_tools", args, "ok", false);
+        assert!(policy
+            .check("mcp__agent_toolbox__reload_tools", args, false)
+            .is_ok());
+        policy.record("mcp__agent_toolbox__reload_tools", args, "ok", false);
     }
 }

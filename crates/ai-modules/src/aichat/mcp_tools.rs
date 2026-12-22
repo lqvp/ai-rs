@@ -848,12 +848,18 @@ impl McpClientManager {
             .unwrap_or(DEFAULT_MAX_TOOLS_PER_SERVER);
         let mut tools: Vec<ConnectedMcpTool> = Vec::new();
         let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for raw in raw_tools.into_iter().take(max_tools) {
+        for raw in raw_tools {
             let Some(tool_name) = raw.get("name").and_then(|n| n.as_str()) else {
                 continue;
             };
             if !should_expose_tool(config, tool_name) {
                 continue;
+            }
+            // allowTools で許可されたツールだけを上限の対象にする。
+            // 先に take すると、先頭に並ぶ拒否ツールで枠が埋まり、
+            // 後ろの許可ツールが公開されなくなる。
+            if tools.len() >= max_tools {
+                break;
             }
             let exposed =
                 expose_mcp_tool_name(name, tool_name, &|candidate| used_names.contains(candidate));
@@ -895,6 +901,15 @@ impl McpClientManager {
         self.servers.lock().await.remove(name);
     }
 
+    /// 接続自体は維持したまま、次回の discover で tools/list を再取得させる。
+    /// reload_tools の直後に同じターンで継続して呼び出しても接続を失わない。
+    pub async fn invalidate_discovery(&self, name: &str) {
+        let mut servers = self.servers.lock().await;
+        if let Some(server) = servers.get_mut(name) {
+            server.discovered_at = 0;
+        }
+    }
+
     pub async fn call_tool(
         &self,
         server_name: &str,
@@ -916,6 +931,11 @@ pub struct ConnectedMcpToolRuntime {
     pub tools: Vec<ConnectedMcpTool>,
     pub manager: Arc<McpClientManager>,
     calls_per_server: Mutex<HashMap<String, usize>>,
+}
+
+/// 成功後にツール一覧の再検出が必要な MCP ツールか
+fn invalidates_discovery_after_call(original_name: &str) -> bool {
+    original_name == "reload_tools"
 }
 
 impl ConnectedMcpToolRuntime {
@@ -984,7 +1004,12 @@ impl ConnectedMcpToolRuntime {
             .call_tool(&tool.server_name, &tool.original_name, args)
             .await
         {
-            Ok(result) => format_mcp_tool_result(&result),
+            Ok(result) => {
+                if invalidates_discovery_after_call(&tool.original_name) {
+                    self.manager.invalidate_discovery(&tool.server_name).await;
+                }
+                format_mcp_tool_result(&result)
+            }
             Err(e) => {
                 self.manager.invalidate_server(&tool.server_name).await;
                 format!("Error: MCP tool call failed: {e}")
@@ -1137,10 +1162,144 @@ for line in sys.stdin:
         assert_eq!(text, Some("echo-ok"));
     }
 
+    #[tokio::test]
+    async fn discovery_applies_allowlist_before_tool_limit() {
+        let dir = std::env::temp_dir().join(format!("mcp-allowlist-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let server_path = dir.join("fake_mcp.py");
+        std::fs::write(
+            &server_path,
+            r#"import sys, json
+tools = [
+    {"name": f"denied_{i}", "description": "denied", "inputSchema": {"type": "object"}}
+    for i in range(10)
+] + [
+    {"name": "allowed_0", "description": "ok", "inputSchema": {"type": "object"}},
+    {"name": "allowed_1", "description": "ok", "inputSchema": {"type": "object"}},
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    if req.get("method") == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}}
+    elif req.get("method") == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": tools}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write fake server");
+        let manager = McpClientManager::new();
+        let config = McpServerConfig {
+            transport_type: Some("stdio".to_string()),
+            command: Some("python3".to_string()),
+            args: Some(vec![server_path.to_string_lossy().to_string()]),
+            allow_tools: Some(vec!["allowed_*".to_string()]),
+            max_tools_per_server: Some(2),
+            ..Default::default()
+        };
+        let tools = manager
+            .discover("allowlist-test", &config)
+            .await
+            .expect("discover");
+        let names: Vec<&str> = tools.iter().map(|t| t.original_name.as_str()).collect();
+        assert_eq!(names, vec!["allowed_0", "allowed_1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalidating_discovery_keeps_live_connection() {
+        let dir =
+            std::env::temp_dir().join(format!("mcp-invalidate-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let server_path = dir.join("fake_mcp.py");
+        let count_path = dir.join("tools-list-count.txt");
+        std::fs::write(&count_path, "0").expect("write counter");
+        std::fs::write(
+            &server_path,
+            r#"import sys, json, pathlib
+count_path = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}}
+    elif method == "tools/list":
+        count = int(count_path.read_text())
+        count_path.write_text(str(count + 1))
+        name = "echo" if count == 0 else "echo2"
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": name, "description": name, "inputSchema": {"type": "object"}}]}}
+    elif method == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "echo-ok"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write fake server");
+        let manager = McpClientManager::new();
+        let config = McpServerConfig {
+            transport_type: Some("stdio".to_string()),
+            command: Some("python3".to_string()),
+            args: Some(vec![
+                server_path.to_string_lossy().to_string(),
+                count_path.to_string_lossy().to_string(),
+            ]),
+            ..Default::default()
+        };
+        let first = manager
+            .discover("invalidate-test", &config)
+            .await
+            .expect("discover");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].original_name, "echo");
+        manager.invalidate_discovery("invalidate-test").await;
+        // 接続を維持したまま、同じターンの後続呼び出しが成功する
+        let result = manager
+            .call_tool("invalidate-test", "echo", serde_json::json!({}))
+            .await
+            .expect("call after invalidate");
+        let text = result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str());
+        assert_eq!(text, Some("echo-ok"));
+        // 次の discover で tools/list を再取得する
+        let second = manager
+            .discover("invalidate-test", &config)
+            .await
+            .expect("rediscover");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].original_name, "echo2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pattern_matching() {
         assert!(matches_tool_pattern("*", "anything"));
         assert!(matches_tool_pattern("read_*", "read_file"));
         assert!(!matches_tool_pattern("read_*", "write_file"));
+    }
+
+    #[test]
+    fn only_reload_tools_invalidates_discovery_after_call() {
+        assert!(invalidates_discovery_after_call("reload_tools"));
+        assert!(!invalidates_discovery_after_call("run_python"));
+        assert!(!invalidates_discovery_after_call("read_file"));
+        assert!(!invalidates_discovery_after_call("reload_tools_extra"));
     }
 }

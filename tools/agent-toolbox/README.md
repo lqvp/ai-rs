@@ -92,14 +92,14 @@ compose で使う場合も、ホスト側の `./agent-workspace` をコンテナ
 url = "http://agent-toolbox:8791/mcp"
 type = "streamable-http"
 timeoutMs = 25000
-allowTools = ["run_python", "read_file", "write_file", "list_files"]
+allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_tools", "plugin_*"]
 allowNonMaster = false
 allowInThirdPartyContext = false
 maxCallsPerTurn = 8
 maxToolsPerServer = 10
 ```
 
-`type` は ai-rs の `McpServerConfig` が読むキーです。`allowNonMaster = false` と `allowInThirdPartyContext = false` により、master 以外の利用者と第三者コンテキストを含むターンでは MCP サーバーが公開されません。
+`type` は ai-rs の `McpServerConfig` が読むキーです。`allowNonMaster = false` と `allowInThirdPartyContext = false` により、master 以外の利用者と第三者コンテキストを含むターンでは MCP サーバーが公開されません。プラグインを呼ぶには、`allowTools` に `reload_tools` と `plugin_*`（または個別のプラグイン名）を入れてください。`maxToolsPerServer` は公開するツール数の上限なので、プラグインを増やす場合は必要に応じて見直します。
 
 ## HTTP と JSON-RPC
 
@@ -162,6 +162,72 @@ stdout と stderr をまとめて終了コードとともに返します。出�
 引数は `path`（任意、string、既定 `.`）です。
 
 指定したディレクトリ配下のファイルを、ワークスペースからの相対パスで再帰的に列挙します。深さは 4、件数は 200 ファイルまでで、シンボリックリンクは一覧から除外します。深さ上限または件数上限で打ち切った場合は、それぞれ区別してその旨が出力されます。
+
+### `reload_tools`
+
+引数はありません（`{}` を渡します）。
+
+ワークスペースの `plugins/` ディレクトリを再走査し、プラグインツールのレジストリを更新します。読み込んだツール名と、スキップしたファイルの理由を返します。プラグインファイルを追加・変更したあとに呼んでください。サーバー起動時にも一度同じ走査を行います。
+
+## プラグイン
+
+bot が自分でツールを追加・改善するための仕組みです。コアの `server.py` は人間が管理し、bot はワークスペース内の `plugins/` に Python ファイルを書いて `reload_tools` で有効化します。`server.py` を変更する必要はありません。
+
+### 置き場所とファイル契約
+
+- プラグインは `<workspace>/plugins/` に置きます（例: `/workspace/plugins/plugin_weather.py`）。ディレクトリがなければプラグインはありません。
+- 1 プラグイン = 1 Python ファイルです。ファイル名の stem と `TOOL_NAME` を一致させます。
+- 通常ファイルのみを読み込みます。プラグインディレクトリやファイルのシンボリックリンクはスキップし、1 ファイル 256 KiB 以下、最大 20 プラグインまでです。
+- `reload_tools` は読み込んだ時点のプラグインソースをスナップショットとして保持し、実行時はそのソースを使います。ファイルを変更・削除しても、次に `reload_tools` を呼ぶまで実行結果には反映されません。
+- ファイル先頭付近に次のトップレベル代入と関数を置きます。メタデータは AST と `ast.literal_eval` で読み取り、**ロード時や一覧取得時にプラグインのコードは実行しません**。
+
+| 項目 | 必須 | 内容 |
+| --- | --- | --- |
+| `TOOL_NAME` | 必須 | 文字列。`^plugin_[a-z][a-z0-9_]{0,32}$` に一致し、ファイル名の stem と一致する。組み込みツール名（`run_python`、`read_file`、`write_file`、`list_files`、`reload_tools`）は禁止。MCP の公開名が 64 字を超えないよう、この長さに制限する |
+| `DESCRIPTION` | 必須 | 空でない文字列。1000 文字以内 |
+| `INPUT_SCHEMA` | 必須 | JSON シリアライズ可能な dict。`type` は省略または `"object"`。`properties` があれば dict、`required` があれば文字列の list |
+| `TIMEOUT_SECONDS` | 任意 | 1〜20 の整数（bool 不可）。既定は 15 |
+| `def run(arguments, workspace):` | 必須 | トップレベルの通常の関数定義（`async def` と lambda は非対応）。`arguments` は dict、`workspace` は `pathlib.Path`。2 引数で呼べること（`def run(*args)` や `def run(arguments, *args)` は許容、3 引数が必須の定義は不可） |
+
+`TOOL_NAME` の重複や組み込み名との衝突、構文エラー、メタデータの欠落・不正、サイズ超過などがあるファイルはサーバーを落とさずスキップし、`reload_tools` の結果に理由を表示します。
+
+例です。
+
+```python
+TOOL_NAME = "plugin_weather"
+DESCRIPTION = "Fetch a short weather summary for a city."
+INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "description": "City name."},
+    },
+    "required": ["city"],
+}
+TIMEOUT_SECONDS = 15
+
+def run(arguments, workspace):
+    city = arguments["city"]
+    return f"weather for {city}"
+```
+
+### 実行フロー
+
+1. `write_file` で `plugins/plugin_xxx.py` を書く（workspace 内なので既存のパス制限を通過します）。
+2. `run_python` で同じロジックを試すか、プラグインファイルを直接 import して動作を確認する。
+3. `reload_tools` を呼び、読み込み結果とスキップ理由を確認する。
+4. 次のターンで `tools/list` に現れたプラグインツールを呼ぶ。
+
+ai-rs の `ToolPolicy` では、プラグインの呼び出しは write 扱い（1 ターン 2 回まで）です。`reload_tools` は read-only 扱いですが並列実行はされません。`write_file` と `run_python` も write 扱いなので、作成フローの `write_file`（1 回）→ `run_python`（1 回）→ `reload_tools`（read）は同じターンに収まり、プラグインの呼び出しは次のターンになります。
+
+プラグインは `run_python` と同じ隔離プロセス方式で実行します。シェルは使わず、一時ディレクトリを cwd と `HOME` にし、最小限の環境変数、RLIMIT、timeout、出力の 8000 文字切り捨てを適用します。子プロセスには `arguments`（dict）と `workspace`（`pathlib.Path`）を渡します。戻り値が文字列ならそのまま返し、それ以外は JSON 文字列にして返します。子プロセスは戻り値だけを一時ファイルに書き、親は終了コード 0 のときだけそのファイルを読みます。`run` 内の `print` などの標準出力は結果に混ぜず、stderr に流します。長い結果は約 8000 文字で切り捨て、`... (result truncated: N chars omitted)` のようなマーカーを付けます。例外や timeout などのエラーは `isError: true` で詳細（traceback など）を返します。プラグインのトップレベルコードは、実行時に子プロセス内で走ります。`sys.path` にはワークスペースが追加されるため、ワークスペース内のヘルパーモジュールを import できます。
+
+### 注意
+
+- プラグインは toolbox と同じ権限（コンテナ内の同じ uid、同じネットワーク、同じファイルアクセス）で動きます。完全なサンドボックスではありません。
+- プラグインやワークスペースに秘密情報を置かず、秘密情報を外部へ送るプラグインを書かないでください。
+- toolbox は master 限定で公開します。`allowNonMaster = false` と `allowInThirdPartyContext = false` を維持し、ポートをホストや tailnet、インターネットへ公開しません。
+- プラグインは bot が書くコードとして扱い、追加・変更時は `reload_tools` の結果とコードを確認してください。`server.py` は bot に編集させず、人間がレビューして管理します。
+- `maxToolsPerServer` の既定値は 10 です。組み込みツール 5 個（`run_python`、`read_file`、`write_file`、`list_files`、`reload_tools`）を含むため、既定ではプラグインは 5 個まで公開されます。それ以上を同時に使う場合は、`maxToolsPerServer` を増やしてください。
 
 ## セキュリティ上の注意
 

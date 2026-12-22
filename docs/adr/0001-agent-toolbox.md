@@ -15,7 +15,7 @@ mugi（Devin 上の Bot）は、自然言語の依頼を読んで自分で段取
 
 1. **agent-toolbox を MCP サーバー（streamable-http）として sidecar で動かす**
    - 実装は `tools/agent-toolbox/`（Python 3 標準ライブラリのみ）。
-   - ツール: `run_python`、`read_file`、`write_file`、`list_files`。
+   - ツール: `run_python`、`read_file`、`write_file`、`list_files`、`reload_tools`。`reload_tools` はワークスペースの `plugins/` に置かれたプラグインを再読み込みする。プラグイン機構の詳細は ADR 0005 を参照する。
    - stick では docker-compose の `agent-toolbox` サービスとして起動し、ai-app と同じ compose ネットワーク内でのみ到達可能にする（ホストや tailnet へポートを公開しない）。
    - ai-rs 側は既存の MCP クライアント設定だけで接続する（Rust 側の新規ツール実装は不要）。
    - 設定は master 限定（`allowNonMaster = false`）かつ第三者コンテキスト無効（`allowInThirdPartyContext = false`）。
@@ -51,13 +51,14 @@ playbookMaxChars = 12000
 url = "http://agent-toolbox:8791/mcp"
 type = "streamable-http"
 timeoutMs = 25000
-allowTools = ["run_python", "read_file", "write_file", "list_files"]
+allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_tools", "plugin_*"]
 allowNonMaster = false
 allowInThirdPartyContext = false
 maxCallsPerTurn = 8
 maxToolsPerServer = 10
 ```
 
+- `timeoutMs` は現状 ai-rs 側で MCP ツールの実行タイムアウトには使われていない（設定値は読み込まれるが、実行時のタイムアウトには反映されない）。実装は変えず、実際の上限は toolbox 側の `run_python` の `timeout_seconds` などに依存する。
 - compose 例と sidecar の起動方法は `tools/agent-toolbox/README.md` を参照する。
 - `agent-workspace/` はホスト側でバックアップ対象にする。秘密情報は置かない。
 
