@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-const DEFAULT_MAX_CHARS: usize = 2000;
+/// PLAYBOOK のデフォルト文字数上限。TS 版は 2000 字だが、長い人格設定
+/// (mugi 風で約7000字) を書けるよう意図的に引き上げた値。
+pub const DEFAULT_MAX_CHARS: usize = 12000;
 
 /// デフォルト PLAYBOOK テンプレート (TS DEFAULT_PLAYBOOK_TEMPLATE parity — キャラクター設定の中核)
 pub const DEFAULT_PLAYBOOK_TEMPLATE: &str = r"# Misskey 交流ルール（{{aiName}}）
@@ -74,6 +76,17 @@ impl PlaybookLoader {
         }
     }
 
+    /// 文字数上限を上書きする。0 は未設定扱いとしてデフォルトに戻す。
+    #[must_use]
+    pub fn with_max_chars(mut self, max_chars: usize) -> Self {
+        self.max_chars = if max_chars == 0 {
+            DEFAULT_MAX_CHARS
+        } else {
+            max_chars
+        };
+        self
+    }
+
     /// なければデフォルトをシード (TS ensureSeeded parity)
     pub fn ensure_seeded(&self) {
         if self.file_path.exists() {
@@ -91,5 +104,94 @@ impl PlaybookLoader {
         let raw = std::fs::read_to_string(&self.file_path)
             .unwrap_or_else(|_| DEFAULT_PLAYBOOK_TEMPLATE.to_string());
         render_template(&raw, &self.ai_name, &self.master, self.max_chars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_playbook_path() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("playbook-test-{}-{n}.md", std::process::id()))
+    }
+
+    fn write_playbook(content: &str) -> PathBuf {
+        let path = temp_playbook_path();
+        std::fs::write(&path, content).expect("write temp playbook");
+        path
+    }
+
+    #[test]
+    fn default_limit_keeps_long_playbook() {
+        let content = "あ".repeat(7000);
+        let path = write_playbook(&content);
+        let loaded = PlaybookLoader::new(path.clone(), None, None).load();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(DEFAULT_MAX_CHARS, 12000);
+        assert_eq!(loaded.chars().count(), 7000);
+        assert_eq!(loaded, content);
+    }
+
+    #[test]
+    fn content_over_2000_chars_is_preserved() {
+        let content = format!("{}終端", "x".repeat(2500));
+        let path = write_playbook(&content);
+        let loaded = PlaybookLoader::new(path.clone(), None, None).load();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.chars().count(), 2502);
+        assert!(loaded.ends_with("終端"));
+    }
+
+    #[test]
+    fn with_max_chars_overrides_limit() {
+        let content = "y".repeat(300);
+        let path = write_playbook(&content);
+        let truncated = PlaybookLoader::new(path.clone(), None, None)
+            .with_max_chars(100)
+            .load();
+        let kept = PlaybookLoader::new(path.clone(), None, None)
+            .with_max_chars(5000)
+            .load();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(truncated.chars().count(), 100);
+        assert_eq!(kept, content);
+    }
+
+    #[test]
+    fn zero_max_chars_falls_back_to_default() {
+        let content = "z".repeat(7000);
+        let path = write_playbook(&content);
+        let loaded = PlaybookLoader::new(path.clone(), None, None)
+            .with_max_chars(0)
+            .load();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.chars().count(), 7000);
+        assert_eq!(loaded, content);
+    }
+
+    #[test]
+    fn placeholders_are_substituted() {
+        let path = write_playbook("あなたは{{aiName}}、マスターは{{master}}です。");
+        let loaded = PlaybookLoader::new(
+            path.clone(),
+            Some("むぎ".to_string()),
+            Some("owner".to_string()),
+        )
+        .load();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, "あなたはむぎ、マスターはownerです。");
+    }
+
+    #[test]
+    fn long_playbook_with_placeholders_keeps_all_text() {
+        let path = write_playbook(&format!("{{{{aiName}}}}{}", "a".repeat(7000)));
+        let loaded = PlaybookLoader::new(path.clone(), Some("藍".to_string()), None).load();
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.starts_with("藍"));
+        assert_eq!(loaded.chars().count(), 7001);
     }
 }

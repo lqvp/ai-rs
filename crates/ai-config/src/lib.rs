@@ -129,6 +129,12 @@ impl Config {
     pub fn aichat_reaction_follow_up(&self) -> Option<&AichatReactionFollowUp> {
         self.aichat.as_ref()?.reaction_follow_up.as_ref()
     }
+    pub fn aichat_self_improvement(&self) -> Option<&AichatSelfImprovement> {
+        self.aichat.as_ref()?.self_improvement.as_ref()
+    }
+    pub fn aichat_subagent(&self) -> Option<&AichatSubagent> {
+        self.aichat.as_ref()?.subagent.as_ref()
+    }
     pub fn aichat_tools(&self) -> Option<&AichatTools> {
         self.aichat.as_ref()?.tools.as_ref()
     }
@@ -475,6 +481,80 @@ token = "test-token"
             Some(crate::OrchestratorMode::Assist)
         );
     }
+
+    #[test]
+    fn aichat_playbook_max_chars_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat]
+    playbookMaxChars = 12000
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let aichat = config.aichat.as_ref().expect("aichat");
+        assert_eq!(aichat.playbook_max_chars, Some(12000));
+        assert!(!aichat.extra.contains_key("playbookMaxChars"));
+    }
+
+    #[test]
+    fn aichat_playbook_max_chars_defaults_to_none() {
+        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\n");
+        let config = load_str(&with_aichat).unwrap();
+        assert_eq!(
+            config.aichat.as_ref().and_then(|a| a.playbook_max_chars),
+            None
+        );
+    }
+
+    #[test]
+    fn aichat_self_improvement_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.selfImprovement]
+    enabled = true
+    intervalHours = 6
+    outputPath = "/workspace/GROWTH.md"
+    requestsPath = "/workspace/REQUESTS.md"
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let growth = config.aichat_self_improvement().expect("selfImprovement");
+        assert_eq!(growth.enabled, Some(true));
+        assert_eq!(growth.interval_hours, Some(6));
+        assert_eq!(growth.output_path.as_deref(), Some("/workspace/GROWTH.md"));
+        assert_eq!(
+            growth.requests_path.as_deref(),
+            Some("/workspace/REQUESTS.md")
+        );
+    }
+
+    #[test]
+    fn aichat_subagent_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.subagent]
+    enabled = true
+    maxConcurrent = 2
+    timeoutSeconds = 300
+    maxRounds = 6
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let subagent = config.aichat_subagent().expect("subagent");
+        assert_eq!(subagent.enabled, Some(true));
+        assert_eq!(subagent.max_concurrent, Some(2));
+        assert_eq!(subagent.timeout_seconds, Some(300));
+        assert_eq!(subagent.max_rounds, Some(6));
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -539,6 +619,8 @@ pub struct AichatSection {
     pub enabled: Option<bool>,
     pub following_only: Option<bool>,
     pub playbook_path: Option<String>,
+    /// PLAYBOOK の文字数上限 (未設定・0 は ai-modules 側のデフォルト)。
+    pub playbook_max_chars: Option<usize>,
     pub orchestrator: Option<AichatOrchestrator>,
     pub wander: Option<AichatWander>,
     pub memory: Option<AichatMemory>,
@@ -553,12 +635,37 @@ pub struct AichatSection {
     pub chat: Option<AichatChat>,
     pub guardrails: Option<AichatGuardrails>,
     pub reaction_follow_up: Option<AichatReactionFollowUp>,
+    pub self_improvement: Option<AichatSelfImprovement>,
+    pub subagent: Option<AichatSubagent>,
     pub tools: Option<AichatTools>,
     pub conversation: Option<AichatConversation>,
     pub respond_to_all_mentions: Option<bool>,
     pub random_talk: Option<AichatRandomTalk>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+/// 自律的な振り返り (growth journal) の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSelfImprovement {
+    pub enabled: Option<bool>,
+    pub interval_hours: Option<u64>,
+    pub max_recent_sessions: Option<usize>,
+    pub max_recent_memories: Option<usize>,
+    pub output_path: Option<String>,
+    pub requests_path: Option<String>,
+    pub inject_to_prompt: Option<bool>,
+}
+
+/// バックグラウンドのサブエージェント実行の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSubagent {
+    pub enabled: Option<bool>,
+    pub max_concurrent: Option<usize>,
+    pub timeout_seconds: Option<u64>,
+    pub max_rounds: Option<usize>,
 }
 
 /// オーケストレーターモード (TS capabilities/mode.ts parity)。

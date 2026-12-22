@@ -17,6 +17,7 @@ use super::wander_store::WanderStore;
 use ai_core::{ContextResult, InstallOutcome, MentionResult, Message, Module, ModuleContext};
 use async_trait::async_trait;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -80,6 +81,8 @@ pub struct AichatState {
     pub prompt_template_loader: super::prompt_templates::PromptTemplateLoader,
     /// イベントフォロー状態 (TS aichat-event-followup.json parity)
     pub event_followup_store: super::autonomous_bus::EventFollowUpStore,
+    /// 実行中のバックグラウンドサブエージェント数
+    pub subagent_active: Arc<AtomicUsize>,
 }
 
 pub(super) fn build_guardrail_config(
@@ -295,6 +298,14 @@ impl Module for AichatModule {
                 playbook_path,
                 Some(ai_name.clone()),
                 Some(master_name.clone()),
+            )
+            .with_max_chars(
+                ctx.runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.playbook_max_chars)
+                    .unwrap_or(super::playbook::DEFAULT_MAX_CHARS),
             ),
             prompt_template_loader: super::prompt_templates::PromptTemplateLoader::new(
                 PathBuf::from(&memory_dir).join("prompts"),
@@ -304,6 +315,7 @@ impl Module for AichatModule {
             event_followup_store: super::autonomous_bus::EventFollowUpStore::new(
                 PathBuf::from(&memory_dir).join("aichat-event-followup.json"),
             ),
+            subagent_active: Arc::new(AtomicUsize::new(0)),
             emoji_catalog: EmojiCatalog::new(
                 PathBuf::from(&memory_dir).join("aichat-emojis-cache.json"),
                 cache_ttl_hours,
@@ -456,6 +468,33 @@ impl Module for AichatModule {
         }
 
         *self.state.lock().await = Some(state);
+
+        if ctx
+            .runtime
+            .config
+            .aichat_self_improvement()
+            .and_then(|s| s.enabled)
+            .unwrap_or(false)
+        {
+            let interval_hours = ctx
+                .runtime
+                .config
+                .aichat_self_improvement()
+                .and_then(|s| s.interval_hours)
+                .unwrap_or(12)
+                .max(1);
+            let state_ref = self.state.clone();
+            ctx.every(
+                Duration::from_secs(interval_hours * 3600),
+                move |ctx_growth| {
+                    let state_ref = state_ref.clone();
+                    async move {
+                        super::self_improvement::run_self_improvement_tick(&ctx_growth, &state_ref)
+                            .await;
+                    }
+                },
+            );
+        }
 
         // 定期タスク — wander ティックとセッションスイープ (TS parity)
         ctx.every(Duration::from_secs(WANDER_TICK_SECS), {

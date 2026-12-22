@@ -1,3 +1,4 @@
+use ai_modules::aichat::chat_handler::extract_retract_previous_marker;
 use ai_modules::aichat::structured_llm::strip_thinking_tags;
 use ai_modules::aichat::tool_context::WebToolContext;
 use ai_modules::aichat::types::{OpenaiToolCall, OpenaiToolCallFunction};
@@ -22,6 +23,21 @@ fn strip_thinking_tags_handles_unicode_without_panicking() {
     let input = "İ<think>αβγ</think>東京<think>δ</think>終";
     let out = strip_thinking_tags(input);
     assert_eq!(out, "İ東京終");
+}
+
+#[test]
+fn retract_previous_marker_is_removed_from_reply() {
+    let (retract, text) =
+        extract_retract_previous_marker("[[RETRACT_PREVIOUS]]\nすみません、言い直します。");
+    assert!(retract);
+    assert_eq!(text, "すみません、言い直します。");
+}
+
+#[test]
+fn retract_previous_marker_alone_is_not_a_retraction() {
+    let (retract, text) = extract_retract_previous_marker("[[RETRACT_PREVIOUS]]");
+    assert!(!retract);
+    assert_eq!(text, "");
 }
 
 #[test]

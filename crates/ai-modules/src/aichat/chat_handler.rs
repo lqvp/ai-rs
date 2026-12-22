@@ -295,3 +295,19 @@ pub fn sanitize_display_text(display_text: &str, friend_name: Option<&str>) -> S
     re.replace_all(display_text, ai_misskey::mfm::plain(name))
         .to_string()
 }
+
+/// 直前の自分の返信を削除して訂正するためのセンチネルを分離する。
+/// マーカーだけの応答は通常の空応答として扱う。
+pub fn extract_retract_previous_marker(text: &str) -> (bool, String) {
+    let marker = "[[RETRACT_PREVIOUS]]";
+    if !text.contains(marker) {
+        return (false, text.to_string());
+    }
+    let cleaned = text.replace(marker, "");
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        (false, cleaned)
+    } else {
+        (true, cleaned)
+    }
+}

@@ -14,6 +14,29 @@ use super::module::{
     check_is_master, is_verified_master_user_id, AichatModule, ToolExecBox, MODULE_KEY,
 };
 
+async fn delete_previous_own_note(ctx: &ModuleContext, note_id: &str) -> Result<(), String> {
+    let note = ctx
+        .runtime
+        .api
+        .api::<serde_json::Value>("notes/show", &serde_json::json!({"noteId": note_id}), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let owner = note.get("userId").and_then(|v| v.as_str()).or_else(|| {
+        note.get("user")
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+    });
+    match (owner, ctx.runtime.self_user_id.as_deref()) {
+        (Some(owner), Some(self_id)) if owner == self_id => {}
+        _ => return Err("previous note is not owned by this bot".to_string()),
+    }
+    ctx.runtime
+        .api
+        .delete_note(note_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Step2 背景監査を spawn する共通ヘルパー (TS runStep2Audit parity)
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_step2_audit(
@@ -797,13 +820,33 @@ impl AichatModule {
                 -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
             + Send
             + Sync;
+        let subagent_ctx = ctx.clone();
+        let subagent_msg = msg.clone();
+        let subagent_state = self.state.clone();
         let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
             let rt = rt.clone();
+            let subagent_ctx = subagent_ctx.clone();
+            let subagent_msg = subagent_msg.clone();
+            let subagent_state = subagent_state.clone();
             Box::new(move |name: &str, args: &str| {
                 let rt = rt.clone();
                 let name = name.to_string();
                 let args = args.to_string();
-                Box::pin(async move { rt.execute(&name, &args).await })
+                let subagent_ctx = subagent_ctx.clone();
+                let subagent_msg = subagent_msg.clone();
+                let subagent_state = subagent_state.clone();
+                Box::pin(async move {
+                    if name == super::subagent::SUBAGENT_TOOL_START {
+                        return super::subagent::start_subagent(
+                            &subagent_ctx,
+                            &subagent_msg,
+                            &args,
+                            &subagent_state,
+                        )
+                        .await;
+                    }
+                    rt.execute(&name, &args).await
+                })
                     as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
             }) as Box<CapExec>
         });
@@ -1392,8 +1435,21 @@ impl AichatModule {
 
         // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
         // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
-        let (capability_state, capability_specs, capability_names) =
+        let (capability_state, mut capability_specs, mut capability_names) =
             build_capability_state(ctx, msg, is_master, has_third_party_context).await;
+        if capability_state.is_some()
+            && is_master
+            && !has_third_party_context
+            && ctx
+                .runtime
+                .config
+                .aichat_subagent()
+                .and_then(|s| s.enabled)
+                .unwrap_or(false)
+        {
+            capability_specs.push(super::subagent::tool_spec());
+            capability_names.insert(super::subagent::SUBAGENT_TOOL_START.to_string());
+        }
 
         let provider_ctx = super::providers::openai::OpenaiProviderContext {
             capability_specs,
@@ -1461,6 +1517,14 @@ impl AichatModule {
                 // フォールバック URL 情報 (TS collectUrlInfo parity —
                 // web ツール有効時にURLプレビューを参考データとして注入)
                 let mut sections = Vec::new();
+                if is_verified_master_user_id(&ctx.runtime.config, msg) && !has_third_party_context
+                {
+                    if let Some(growth) =
+                        super::self_improvement::growth_digest(&ctx.runtime.config)
+                    {
+                        sections.push(growth);
+                    }
+                }
                 if web_tools_enabled {
                     let preview = super::url_context::collect_url_info(
                         &prep.ai_chat,
@@ -1604,6 +1668,11 @@ impl AichatModule {
         let display_text = deterministic_confirmation
             .clone()
             .unwrap_or_else(|| sanitize_display_text(&result.text, Some(&msg.username)));
+        let (retract_previous, display_text) = if deterministic_confirmation.is_none() {
+            super::chat_handler::extract_retract_previous_marker(&display_text)
+        } else {
+            (false, display_text)
+        };
 
         // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
         // 決定論的確認プロンプトではスキップ — 確認対象の本文に sentinel 文字列が
@@ -1708,6 +1777,18 @@ impl AichatModule {
         let posted = crate::util::reply_note(ctx, msg, outgoing_text.clone(), None).await;
         if posted.is_err() {
             return Ok(MentionResult::handled());
+        }
+        if retract_previous {
+            let previous_id = exist
+                .latest_post_id
+                .clone()
+                .or_else(|| Some(exist.post_id.clone()))
+                .filter(|id| id != &msg.id);
+            if let Some(previous_id) = previous_id {
+                if let Err(error) = delete_previous_own_note(ctx, &previous_id).await {
+                    tracing::warn!(note_id = %previous_id, error = %error, "failed to retract previous reply");
+                }
+            }
         }
 
         // 通常返信 — Step2 が非同期でリアクションする (TS parity)

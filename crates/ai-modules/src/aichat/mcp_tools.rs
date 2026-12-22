@@ -1007,8 +1007,14 @@ pub async fn create_mcp_runtime(
         if !server_allowed_for_policy(config, policy) {
             continue;
         }
-        if let Ok(tools) = manager.discover(name, config).await {
-            all_tools.extend(tools);
+        match manager.discover(name, config).await {
+            Ok(tools) => {
+                tracing::info!(server = %name, tools = tools.len(), "mcp server connected");
+                all_tools.extend(tools);
+            }
+            Err(error) => {
+                tracing::warn!(server = %name, error = %error, "mcp server discovery failed");
+            }
         }
     }
     ConnectedMcpToolRuntime {
@@ -1027,6 +1033,38 @@ mod tests {
         let name = expose_mcp_tool_name("my-server", "do_thing", &|_| false);
         assert_eq!(name, "mcp__my-server__do_thing");
         assert!(name.len() <= 64);
+    }
+
+    #[test]
+    fn agent_toolbox_config_deserializes_and_is_master_only() {
+        let cfg: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "url": "http://agent-toolbox:8791/mcp",
+            "type": "streamable-http",
+            "timeoutMs": 25000,
+            "allowTools": ["run_python", "read_file", "write_file", "list_files"],
+            "allowNonMaster": false,
+            "allowInThirdPartyContext": false,
+            "maxCallsPerTurn": 8,
+            "maxToolsPerServer": 10
+        }))
+        .expect("agent_toolbox config should deserialize");
+        assert_eq!(cfg.transport_type.as_deref(), Some("streamable-http"));
+        assert_eq!(cfg.max_tools_per_server, Some(10));
+        let master = McpToolRuntimePolicy {
+            is_master: true,
+            has_third_party_context: false,
+        };
+        let non_master = McpToolRuntimePolicy {
+            is_master: false,
+            has_third_party_context: false,
+        };
+        let third_party = McpToolRuntimePolicy {
+            is_master: true,
+            has_third_party_context: true,
+        };
+        assert!(server_allowed_for_policy(&cfg, &master));
+        assert!(!server_allowed_for_policy(&cfg, &non_master));
+        assert!(!server_allowed_for_policy(&cfg, &third_party));
     }
 
     #[test]
