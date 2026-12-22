@@ -475,6 +475,33 @@ token = "test-token"
             Some(crate::OrchestratorMode::Assist)
         );
     }
+
+    #[test]
+    fn aichat_playbook_max_chars_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat]
+    playbookMaxChars = 12000
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let aichat = config.aichat.as_ref().expect("aichat");
+        assert_eq!(aichat.playbook_max_chars, Some(12000));
+        assert!(!aichat.extra.contains_key("playbookMaxChars"));
+    }
+
+    #[test]
+    fn aichat_playbook_max_chars_defaults_to_none() {
+        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\n");
+        let config = load_str(&with_aichat).unwrap();
+        assert_eq!(
+            config.aichat.as_ref().and_then(|a| a.playbook_max_chars),
+            None
+        );
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -539,6 +566,8 @@ pub struct AichatSection {
     pub enabled: Option<bool>,
     pub following_only: Option<bool>,
     pub playbook_path: Option<String>,
+    /// PLAYBOOK の文字数上限 (未設定・0 は ai-modules 側のデフォルト)。
+    pub playbook_max_chars: Option<usize>,
     pub orchestrator: Option<AichatOrchestrator>,
     pub wander: Option<AichatWander>,
     pub memory: Option<AichatMemory>,

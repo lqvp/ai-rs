@@ -295,6 +295,14 @@ impl Module for AichatModule {
                 playbook_path,
                 Some(ai_name.clone()),
                 Some(master_name.clone()),
+            )
+            .with_max_chars(
+                ctx.runtime
+                    .config
+                    .aichat
+                    .as_ref()
+                    .and_then(|s| s.playbook_max_chars)
+                    .unwrap_or(super::playbook::DEFAULT_MAX_CHARS),
             ),
             prompt_template_loader: super::prompt_templates::PromptTemplateLoader::new(
                 PathBuf::from(&memory_dir).join("prompts"),
