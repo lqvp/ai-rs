@@ -168,6 +168,7 @@ pub(super) async fn run_wander_tick(
         user_id: String,
         #[allow(dead_code)]
         username: String,
+        host: Option<String>,
         acct: String,
         /// リモートユーザーのノートか — host の有無で判定する。
         /// acct の '@' 含有で判定するとローカルユーザー (@username) も
@@ -400,6 +401,7 @@ pub(super) async fn run_wander_tick(
                 username,
                 acct,
                 is_remote: host.is_some(),
+                host,
                 text,
                 can_react,
                 can_reply,
@@ -422,6 +424,57 @@ pub(super) async fn run_wander_tick(
     // 最大候補数で切る (TS parity — pick は affinity 重み付き)
     prepared.sort_by_key(|c| std::cmp::Reverse(c.affinity_score));
     prepared.truncate(10);
+
+    // タイムラインの note.user には関係性フィールドが含まれないことがあるため、
+    // users/relation でまとめて取得して relationship / canFollow を確定させる。
+    if !prepared.is_empty() {
+        let user_ids: Vec<String> = prepared.iter().map(|c| c.user_id.clone()).collect();
+        let relation = ctx
+            .runtime
+            .api
+            .api::<serde_json::Value>(
+                "users/relation",
+                &serde_json::json!({ "userId": user_ids }),
+                true,
+            )
+            .await;
+        let apply = |candidate: &mut PreparedCandidate, rel: &serde_json::Value| {
+            let is_following = rel
+                .get("isFollowing")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let is_followed = rel
+                .get("isFollowed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            candidate.relationship = match (is_following, is_followed) {
+                (true, true) => "mutual",
+                (true, false) => "following",
+                (false, true) => "follower",
+                (false, false) => "stranger",
+            };
+            candidate.can_follow = enable_follows && !is_following;
+        };
+        for candidate in &mut prepared {
+            candidate.can_follow = false;
+        }
+        match relation {
+            Ok(serde_json::Value::Array(arr)) => {
+                for (candidate, rel) in prepared.iter_mut().zip(arr.iter()) {
+                    apply(candidate, rel);
+                }
+            }
+            Ok(obj @ serde_json::Value::Object(_)) if prepared.len() == 1 => {
+                apply(&mut prepared[0], &obj);
+            }
+            _ => {
+                // 関係が取得できないときは誤フォローを避ける
+                for candidate in &mut prepared {
+                    candidate.can_follow = false;
+                }
+            }
+        }
+    }
 
     // 日ごとの気分 (反応量のムラ) と直近の行動・絵文字候補を集める
     let daily_mood = {
@@ -1116,7 +1169,20 @@ pub(super) async fn run_wander_tick(
     if enable_follows {
         if let Some(index) = decision.follow {
             if let Some(candidate) = prepared.get(index) {
-                if candidate.can_follow && !acted_ids.contains(&candidate.note_id) {
+                let allowed_hosts = &ctx.runtime.config.follow.allowed_hosts;
+                let exclude_instances = &ctx.runtime.config.follow.exclude_instances;
+                let host_followable = candidate.host.as_deref().is_none_or(|host| {
+                    host.is_empty()
+                        || crate::follow::FollowModule::should_follow_user(
+                            host,
+                            allowed_hosts,
+                            exclude_instances,
+                        )
+                });
+                if candidate.can_follow
+                    && host_followable
+                    && !acted_ids.contains(&candidate.note_id)
+                {
                     let follow_feature_enabled = {
                         let guard = state_ref.lock().await;
                         guard.as_ref().is_none_or(|st| {

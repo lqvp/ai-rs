@@ -250,6 +250,6 @@ mod tests {
         let b = sample_daily_mood(0, 0.2);
         assert_eq!(a, b);
         assert!(a.energy >= 0.35 && a.energy <= 1.0);
-        assert!(!a.label.is_empty());
+        assert_ne!(a.label, "");
     }
 }

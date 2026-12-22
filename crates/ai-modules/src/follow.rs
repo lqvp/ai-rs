@@ -267,7 +267,7 @@ impl FollowModule {
     }
 
     /// TS 版 shouldFollowUser
-    fn should_follow_user(host: &str, allowed: &[String], excluded: &[String]) -> bool {
+    pub(crate) fn should_follow_user(host: &str, allowed: &[String], excluded: &[String]) -> bool {
         if !allowed.is_empty() {
             return Self::host_matches(host, allowed);
         }

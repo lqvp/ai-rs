@@ -363,7 +363,7 @@ mod tests {
             "follow": 9
         });
         let d = parse_wander_decision(&out_of_range, 0);
-        assert!(d.reactions.is_empty());
+        assert_eq!(d.reactions, vec![]);
         assert!(d.renote.is_none());
         assert!(d.follow.is_none());
     }

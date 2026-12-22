@@ -223,7 +223,7 @@ impl Module for EmojiReactModule {
             tracing::info!(
                 "[aichat.wander] が有効なため emoji-react の自動リアクションは開始しません"
             );
-            return Ok(InstallOutcome::Active);
+            return Ok(InstallOutcome::Disabled);
         }
 
         let mut conn = ctx
@@ -493,8 +493,8 @@ mod tests {
         let mut history = ReactionHistory::default();
         assert!(history.try_reserve("🍕", false, now, 0.99));
         history.rollback(now, "🍕");
-        assert!(history.times_ms.is_empty());
-        assert!(history.recent_emojis.is_empty());
+        assert_eq!(history.times_ms, Vec::<i64>::new());
+        assert_eq!(history.recent_emojis, Vec::<String>::new());
     }
 
     #[test]
