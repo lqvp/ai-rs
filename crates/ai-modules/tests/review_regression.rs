@@ -37,7 +37,7 @@ fn retract_previous_marker_is_removed_from_reply() {
 fn retract_previous_marker_alone_is_not_a_retraction() {
     let (retract, text) = extract_retract_previous_marker("[[RETRACT_PREVIOUS]]");
     assert!(!retract);
-    assert!(text.is_empty());
+    assert_eq!(text, "");
 }
 
 #[test]
