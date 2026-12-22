@@ -329,6 +329,36 @@ async fn execute_single_tool(
     memory_executor: Option<&ToolExecutor>,
     capability_executor: Option<&ToolExecutor>,
 ) -> String {
+    let tool = call.function.name.as_str();
+    let result = execute_single_tool_inner(
+        call,
+        provider,
+        web_tool_context,
+        misskey_executor,
+        memory_executor,
+        capability_executor,
+    )
+    .await;
+    if result.starts_with("Error") {
+        tracing::warn!(tool, error = %result, "tool call failed");
+    } else {
+        tracing::debug!(
+            tool,
+            result_chars = result.chars().count(),
+            "tool call completed"
+        );
+    }
+    result
+}
+
+async fn execute_single_tool_inner(
+    call: &OpenaiToolCall,
+    provider: &OpenaiProviderContext<'_>,
+    web_tool_context: &WebToolContext,
+    misskey_executor: Option<&ToolExecutor>,
+    memory_executor: Option<&ToolExecutor>,
+    capability_executor: Option<&ToolExecutor>,
+) -> String {
     if web_tool_context.is_web_tool(&call.function.name) {
         execute_web_tool_call(
             &call.function.name,
