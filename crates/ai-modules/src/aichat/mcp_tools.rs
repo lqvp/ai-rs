@@ -901,6 +901,15 @@ impl McpClientManager {
         self.servers.lock().await.remove(name);
     }
 
+    /// 接続自体は維持したまま、次回の discover で tools/list を再取得させる。
+    /// reload_tools の直後に同じターンで継続して呼び出しても接続を失わない。
+    pub async fn invalidate_discovery(&self, name: &str) {
+        let mut servers = self.servers.lock().await;
+        if let Some(server) = servers.get_mut(name) {
+            server.discovered_at = 0;
+        }
+    }
+
     pub async fn call_tool(
         &self,
         server_name: &str,
@@ -997,7 +1006,7 @@ impl ConnectedMcpToolRuntime {
         {
             Ok(result) => {
                 if invalidates_discovery_after_call(&tool.original_name) {
-                    self.manager.invalidate_server(&tool.server_name).await;
+                    self.manager.invalidate_discovery(&tool.server_name).await;
                 }
                 format_mcp_tool_result(&result)
             }
@@ -1201,6 +1210,70 @@ for line in sys.stdin:
             .expect("discover");
         let names: Vec<&str> = tools.iter().map(|t| t.original_name.as_str()).collect();
         assert_eq!(names, vec!["allowed_0", "allowed_1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalidating_discovery_keeps_live_connection() {
+        let dir =
+            std::env::temp_dir().join(format!("mcp-invalidate-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let server_path = dir.join("fake_mcp.py");
+        std::fs::write(
+            &server_path,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fake", "version": "0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "echo", "description": "echo", "inputSchema": {"type": "object"}}]}}
+    elif method == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "echo-ok"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write fake server");
+        let manager = McpClientManager::new();
+        let config = McpServerConfig {
+            transport_type: Some("stdio".to_string()),
+            command: Some("python3".to_string()),
+            args: Some(vec![server_path.to_string_lossy().to_string()]),
+            ..Default::default()
+        };
+        let first = manager
+            .discover("invalidate-test", &config)
+            .await
+            .expect("discover");
+        assert_eq!(first.len(), 1);
+        manager.invalidate_discovery("invalidate-test").await;
+        // 接続を維持したまま、同じターンの後続呼び出しが成功する
+        let result = manager
+            .call_tool("invalidate-test", "echo", serde_json::json!({}))
+            .await
+            .expect("call after invalidate");
+        let text = result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str());
+        assert_eq!(text, Some("echo-ok"));
+        // 次の discover で tools/list を再取得する
+        let second = manager
+            .discover("invalidate-test", &config)
+            .await
+            .expect("rediscover");
+        assert_eq!(second.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
