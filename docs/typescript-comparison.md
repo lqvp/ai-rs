@@ -74,6 +74,16 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 受信側の社会的行動として、リノート/引用通知には `[aichat.social]` の `renoteAck` (既定 true) に従い、35% の確率とユーザーごと12時間のクールダウンで通知のノートへ `❤️` を1つ付ける。自分自身・bot・opt-out ユーザー・restricted visibility は除外し、`reaction-config` による自動リアクション無効化と guardrail (`renoteAck`) の feature flag・予算・dry_run を尊重する。フォロー通知へのフォローバックは `followBack` (既定 false) を有効化したときだけ行い、`follow.allowedHosts` / `follow.excludeInstances` と既フォローを確認して guardrail (`followBack`) の予算を通す。どちらも実行前に2〜10秒の揺らぎを置き、既存のリアクション追いリプの遅延処理とは独立している。
 
+### 自律行動の読み書き分離と安全境界
+
+自律行動の設計判断は `docs/adr/0004-autonomous-actions.md` に記録している。Rust 版では読み取りツールを write 用の capability runtime に混ぜず、共通の `ToolPolicy` で読み取り8回/ターン・書き込み2回/ターン・成功呼び出しの cross-round dedupe・引数長上限・監査ログを適用する。読み取りは public のみを既定とし、`home` / `followers` / `specified` / `localOnly` / `visibility` 欠落は fail-closed で除外する。
+
+`misskey_user_notes` は `acct` (`@user@host` / `user@host` / `@user`) または `username` + `host` を受け取り、`users/show` でリモートユーザーを解決してから `users/notes` を取得する。失敗時のみ `users/search` を host 完全一致でフォールバックし、ローカルの同名ユーザーへは誤って切り替えない。結果は `id` / `url` / `createdAt` / `text` / `cw` / `visibility` などの DTO に射影し、8000字を超えても valid JSON と `truncated` を保つ。読み取り API は 429/5xx をリトライする。
+
+ツール結果や URL プレビューを読んだターンは `external_content_seen` を立て、write capability の `gate_write` が T1 発言にアクションとターゲットが明示された参照系操作だけを確認なしで通す。T3 由来の target/action と、本文を生成する返信・引用・投稿は確認必須にする。確認待ちは `source_message_id` の上書きを禁止し、`source_is_chat` と確認文ノートへの返信を必須にし、3000字を超える本文は digest と文字数で実行内容を特定できるようにする。presence / Step2 / `[[REACT_ONLY]]` のリアクションは `allow_reaction` と同じ条件で止め、presence は元のリアクションを保存して clear 時に復元する。
+
+`AutonomySafetyController` と `PendingConfirmations` は `memoryDir` の JSON へ永続化し、`aichat-autonomy-state.stop` を置くと自律機能を停止できる。write は `ActionLedger` の `Sending` / `Confirmed` / `Unknown` / `Failed` 状態機械を通し、結果不明時は読み取り API で照合できない限り再送しない。`[aichat.llmGuard] maxCallsPerUserPerDay` (既定200) でユーザー別の LLM 日次上限も設ける。`run_auto_note` / `run_keyword_composition` は guardrail と dryRun を通し、`run_python` は parallel-safe から外して直列実行する。
+
 ### 地震画像レンダリング
 
 TS 版の `earthquake_warning` は通知文生成が中心だが、Rust 版では `docs/earthquake-renderer-design.md` に基づく画像生成まで実装されている。
