@@ -229,6 +229,8 @@ pub async fn fetch_initial_timeline_context(
 
 /// 引用元ノートのテキストコンテキスト (TS fetchQuotedNoteContext parity)。
 /// 画像ファイルは chat_turn 側で `media::fetch_note_files` により別途取得する。
+pub const QUOTED_CONTEXT_PREFIX: &str = "ユーザーが与えた前情報である、引用された文章:";
+
 pub async fn fetch_quoted_note_context(
     api: &ai_misskey::ApiClient,
     quote_id: &str,
@@ -253,11 +255,19 @@ pub async fn fetch_quoted_note_context(
         tracing::info!(%quote_id, "限定公開の引用元ノートは情報漏えい防止のためスキップします");
         return None;
     }
-    let text = quoted.get("text").and_then(|v| v.as_str())?;
+    let text = quoted.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let author_user_id = quoted
+        .get("userId")
+        .and_then(|v| v.as_str())
+        .map(std::string::ToString::to_string);
     Some(super::types::ChatHistoryItem {
         role: "user".to_string(),
-        content: format!("ユーザーが与えた前情報である、引用された文章: {text}"),
-        speaker_user_id: None,
+        content: if text.is_empty() {
+            QUOTED_CONTEXT_PREFIX.to_string()
+        } else {
+            format!("{QUOTED_CONTEXT_PREFIX} {text}")
+        },
+        speaker_user_id: author_user_id,
         context_only: Some(true),
         at: None,
         system_note: None,

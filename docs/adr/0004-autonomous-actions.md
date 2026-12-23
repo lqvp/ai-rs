@@ -25,7 +25,7 @@ bot に「`@user@remote.example.com` の直近の投稿を要約して」のよ�
 
 読み取りツールは write 用の `CapabilityRuntime` に統合しない。`orchestrator.enabled` の既定 false で読み取りが消えること、`action_limit` 既定2が `NeedsConfirmation` も消費すること、`format_result` が4000字超で `data` を省略すること、同一ターン dedupe が API レベルのリトライを妨げることを避けるためである。
 
-読み取りには共通の `ToolPolicy` ミドルウェアを被せる。読み取り8回/ターン、書き込み2回/ターンの別カウンタ、成功した呼び出しの cross-round dedupe、引数16000字上限、構造化監査ログを適用する。capability 名は `CapabilityRuntime` 側の `action_limit` / dedupe と二重計上しない。
+読み取りには共通の `ToolPolicy` ミドルウェアを被せる。読み取り/書き込みの回数上限は設けず (無制限)、成功した呼び出しの cross-round dedupe、引数16000字上限、構造化監査ログを適用する。capability 名は `CapabilityRuntime` 側の `action_limit` / dedupe と二重計上しない。
 
 ### 2. 可視性は public を既定にし、格子で扱う
 

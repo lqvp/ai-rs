@@ -37,7 +37,7 @@ bot が自分でツールを増やし、改善できるようにしたい。一�
    - HTTP サーバーは `ThreadingHTTPServer` なので、レジストリの更新と参照はロックする。プラグインの実行はロックの外で行う。
 5. **ai-rs 側の設定で公開を制御する**
    - 既存の `allowTools` に `reload_tools` と `plugin_*`（または個別のプラグイン名）を追加して公開する。`allowNonMaster = false` と `allowInThirdPartyContext = false` は維持する。
-   - ai-rs の `ToolPolicy` では、プラグインの呼び出しは write 扱い（1 ターン 2 回まで）で、`reload_tools` は read-only 扱いだが並列実行はされない。`write_file` と `run_python` も write 扱いなので、作成フローの `write_file`（1 回）→ `run_python`（1 回）→ `reload_tools`（read）は同一ターンに収まる。プラグインの呼び出しは次のターンになる。
+   - ai-rs の `ToolPolicy` は回数上限を設けず、`reload_tools` は read-only 扱いだが並列実行はされない。作成フローの `write_file` → `run_python` → `reload_tools` は同一ターンに実行できる。プラグインの呼び出しは、`tools/list` の反映が次のターンになるため次のターンから使える。
    - `maxToolsPerServer` の既定値は 10 で、組み込みツール 5 個（`run_python`、`read_file`、`write_file`、`list_files`、`reload_tools`）を含むため、既定ではプラグインは 5 個まで公開される。それ以上を同時に使う場合は設定を増やす。
 
 ## 代替案
@@ -59,7 +59,7 @@ bot が自分でツールを増やし、改善できるようにしたい。一�
 ## 運用
 
 - プラグインの追加手順は `tools/agent-toolbox/README.md` の「プラグイン」節を参照する。
-- bot は `write_file` で `plugins/plugin_xxx.py` を書き、`run_python` で動作を確認してから `reload_tools` を呼ぶ。次のターンで `tools/list` に現れたツールを使う。作成フローの `write_file` と `run_python` で write 枠を 2 回使うため、同じターンにプラグインを呼ぶことはできない。
+- bot は `write_file` で `plugins/plugin_xxx.py` を書き、`run_python` で動作を確認してから `reload_tools` を呼ぶ。次のターンで `tools/list` に現れたツールを使う。
 - 起動時にも `plugins/` を走査する。`reload_tools` はソースをスナップショットとして保持するため、プラグインの変更後に `reload_tools` を呼ばない場合、その変更は実行結果に反映されない。
 - `reload_tools` の結果にスキップ理由が出た場合は、ファイル名・`TOOL_NAME`・`DESCRIPTION`・`INPUT_SCHEMA`・`run` の定義・サイズを確認して修正する。
 

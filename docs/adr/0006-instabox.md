@@ -20,7 +20,7 @@ InstaBox はクラウドの Linux VM を API と hosted MCP サーバーで提�
 2. **公開するツールを明示的に絞る**
    - `list_machines`、`get_machine`、`create_machine`、`exec`、`read_file`、`write_file`、`suspend_machine`、`resume_machine`、`delete_machine`、`save_snapshot`、`list_snapshots`、`get_usage`。
    - `allowNonMaster = false` と `allowInThirdPartyContext = false` を設定し、master 以外と第三者コンテキストでは MCP サーバー自体を公開しない。
-   - `list_machines`、`get_machine`、`get_usage`、`list_snapshots`、`read_file` は ToolPolicy 上も read-only 扱いにし、1ターン2回の書き込み枠を消費しないようにする。`create_machine`、`exec`、`write_file`、`delete_machine`、`save_snapshot` などは write 扱いのままにする。
+   - `list_machines`、`get_machine`、`get_usage`、`list_snapshots`、`read_file` は read-only 扱いにする。`create_machine`、`exec`、`write_file`、`delete_machine`、`save_snapshot` などは write 扱いのままにする (ToolPolicy の回数上限は撤廃済み)。
 3. **MCP の `timeoutMs` を実際のリクエストタイムアウトに使う**
    - これまで ai-rs の MCP クライアントは HTTP 30 秒固定で、`timeoutMs` を保存するだけで使っていなかった。
    - InstaBox の `create_machine` は最大 600 秒、`exec` は `timeout_seconds` で最大 600 秒待てるため、`McpServerConfig.timeout_ms` を HTTP と stdio の両クライアントへ渡す。`initialize` / `tools/list` の discovery は固定30秒にし、`timeoutMs` は主に `tools/call` に掛ける。これでサーバー到達不能時にターンが長時間止まるのを防ぐ。

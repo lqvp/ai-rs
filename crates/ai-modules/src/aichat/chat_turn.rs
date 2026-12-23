@@ -279,7 +279,7 @@ async fn build_capability_state(
                     .config
                     .aichat_orchestrator()
                     .and_then(|s| s.max_actions_per_turn)
-                    .unwrap_or(2) as usize;
+                    .map_or(2, |n| n.max(0) as usize);
                 // 第三者文脈+非検証master では read-only capability のみ公開
                 // (TS openai.ts:403-406 parity — write系は確認フロー経由のみ)
                 let verified_master = is_verified_master_user_id(&ctx.runtime.config, msg);
@@ -344,13 +344,18 @@ async fn build_capability_state(
 /// 引用/返信チェーン/履歴に他人の発言が混ざる場合は攻撃面になるため、
 /// memory ツールやリアクションツールを開放しない判定材料を返す。
 /// 戻り値: (has_explicit_memory_reference, has_third_party_context)
+struct QuoteContext<'a> {
+    present: bool,
+    author: Option<&'a str>,
+}
+
 fn detect_memory_reference_and_third_party_context(
     history_items: &[super::types::ChatHistoryItem],
     question: &str,
     timeline_context: Option<&super::types::TimelineContext>,
     user_id: &str,
     is_chat: bool,
-    quote_present: bool,
+    quote: QuoteContext<'_>,
     bot_user_id: &str,
 ) -> (bool, bool) {
     let memory_ref_re =
@@ -375,12 +380,30 @@ fn detect_memory_reference_and_third_party_context(
                 Some(_) => true,
             })
         });
-    let has_quoted_context = history_items.iter().any(|item| {
-        item.role == "user"
-            && item
-                .content
-                .starts_with("ユーザーが与えた前情報である、引用された文章:")
-    });
+    let is_own_or_user = |speaker: Option<&str>| match speaker {
+        Some(id) if id == user_id => true,
+        Some(id) if !bot_user_id.is_empty() && id == bot_user_id => true,
+        _ => false,
+    };
+    let quoted_items: Vec<&super::types::ChatHistoryItem> = history_items
+        .iter()
+        .filter(|item| {
+            item.role == "user"
+                && item
+                    .content
+                    .starts_with(super::note_context::QUOTED_CONTEXT_PREFIX)
+        })
+        .collect();
+    let has_third_party_quoted_context = quoted_items
+        .iter()
+        .any(|item| !is_own_or_user(item.speaker_user_id.as_deref()));
+    let current_quote_is_own = quote
+        .author
+        .is_some_and(|author| is_own_or_user(Some(author)));
+    // 今回の引用元の著者が取れなかった場合も第三者扱いのままにする (fail-closed)。
+    // 履歴内の own 引用の有無で今回の引用の判定を打ち消さない。
+    let has_quoted_context =
+        has_third_party_quoted_context || (quote.present && !current_quote_is_own);
     let has_third_party_history = history_items.iter().any(|item| {
         if item.role != "user" || item.context_only == Some(true) {
             return false;
@@ -393,10 +416,8 @@ fn detect_memory_reference_and_third_party_context(
             Some(_) => true,
         }
     });
-    let has_third_party_context = has_third_party_reply_chain
-        || has_quoted_context
-        || has_third_party_history
-        || quote_present;
+    let has_third_party_context =
+        has_third_party_reply_chain || has_quoted_context || has_third_party_history;
     (has_explicit_memory_reference, has_third_party_context)
 }
 
@@ -960,13 +981,14 @@ impl AichatModule {
                             external_content_seen: Arc::new(AtomicBool::new(false)),
                             t1_user_text: String::new(),
                         };
-                        // TS parity: max(items数, config maxActionsPerTurn ?? 2)
+                        // config maxActionsPerTurn は 0 で無制限 (未設定は既定 2)。
+                        // 確認済みの保留操作は必ず全件実行できるようにする。
                         let configured_max = ctx
                             .runtime
                             .config
                             .aichat_orchestrator()
                             .and_then(|s| s.max_actions_per_turn)
-                            .unwrap_or(2) as usize;
+                            .map_or(2, |n| n.max(0) as usize);
                         let max_actions = pending.items.len().max(configured_max);
                         let runtime = ai_core::capability::CapabilityRuntime::new(
                             ctx.runtime.capabilities.clone(),
@@ -1259,14 +1281,30 @@ impl AichatModule {
             )
             .await;
         }
-        if msg.quote_id.is_some() && exist.history.as_ref().is_none_or(std::vec::Vec::is_empty) {
-            if let Some(quoted_item) = super::note_context::fetch_quoted_note_context(
-                &ctx.runtime.api,
-                msg.quote_id.as_deref().unwrap_or(""),
-            )
-            .await
+        let mut current_quote_author: Option<String> = None;
+        if let Some(quote_id) = msg.quote_id.as_deref() {
+            if let Some(quoted_item) =
+                super::note_context::fetch_quoted_note_context(&ctx.runtime.api, quote_id).await
             {
-                exist.history = Some(vec![quoted_item]);
+                current_quote_author = quoted_item.speaker_user_id.clone();
+                let history_empty = exist.history.as_ref().is_none_or(std::vec::Vec::is_empty);
+                if history_empty {
+                    exist.history = Some(vec![quoted_item]);
+                } else if let Some(items) = exist.history.as_mut() {
+                    // 旧履歴の著者不明項目は引用元を証明できないため補完しない。
+                    // 今回の引用が未登録なら追加する。
+                    let already = items.iter().any(|item| {
+                        item.role == "user"
+                            && item
+                                .content
+                                .starts_with(super::note_context::QUOTED_CONTEXT_PREFIX)
+                            && item.content == quoted_item.content
+                            && item.speaker_user_id == quoted_item.speaker_user_id
+                    });
+                    if !already {
+                        items.push(quoted_item);
+                    }
+                }
             }
         }
 
@@ -1425,7 +1463,10 @@ impl AichatModule {
                 exist.timeline_context.as_ref(),
                 &msg.user_id,
                 msg.is_chat,
-                msg.quote_id.is_some(),
+                QuoteContext {
+                    present: msg.quote_id.is_some(),
+                    author: current_quote_author.as_deref(),
+                },
                 ctx.runtime.self_user_id.as_deref().unwrap_or(""),
             );
 
@@ -1514,7 +1555,7 @@ impl AichatModule {
             reply_id: msg.reply_id.clone(),
             quote_id: msg.quote_id.clone(),
             allow_web_tools: web_tools_enabled,
-            max_rounds: None,
+            max_rounds: ctx.runtime.config.aichat_tools().and_then(|s| s.max_rounds),
             integrations_allow_misskey_tools: misskey_tools_enabled,
             // TS parity — リアクションは master の直接依頼かつ
             // 第三者コンテキストがない場合のみ許可 (注入経由のbot操作防止)
@@ -1949,5 +1990,73 @@ impl AichatModule {
         }
 
         Ok(MentionResult::handled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_memory_reference_and_third_party_context, QuoteContext};
+    use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
+    use crate::aichat::types::ChatHistoryItem;
+
+    fn quoted_item(author: Option<&str>) -> ChatHistoryItem {
+        ChatHistoryItem {
+            role: "user".to_string(),
+            content: format!("{QUOTED_CONTEXT_PREFIX} 引用された本文"),
+            speaker_user_id: author.map(str::to_string),
+            context_only: Some(true),
+            at: None,
+            system_note: None,
+        }
+    }
+
+    fn detect(items: &[ChatHistoryItem], quote_present: bool, quote_author: Option<&str>) -> bool {
+        detect_memory_reference_and_third_party_context(
+            items,
+            "これできた？",
+            None,
+            "user-1",
+            false,
+            QuoteContext {
+                present: quote_present,
+                author: quote_author,
+            },
+            "bot-1",
+        )
+        .1
+    }
+
+    #[test]
+    fn own_quoted_context_is_not_third_party() {
+        assert!(!detect(&[quoted_item(Some("bot-1"))], true, Some("bot-1")));
+        assert!(!detect(
+            &[quoted_item(Some("user-1"))],
+            true,
+            Some("user-1")
+        ));
+    }
+
+    #[test]
+    fn third_party_quoted_context_is_detected() {
+        assert!(detect(
+            &[quoted_item(Some("other-user"))],
+            true,
+            Some("other-user")
+        ));
+    }
+
+    #[test]
+    fn missing_or_unfetched_quote_author_stays_third_party() {
+        assert!(detect(&[quoted_item(None)], true, None));
+        assert!(detect(&[], true, None));
+    }
+
+    #[test]
+    fn new_third_party_quote_is_detected_even_with_own_quote_in_history() {
+        assert!(detect(
+            &[quoted_item(Some("bot-1"))],
+            true,
+            Some("other-user")
+        ));
     }
 }

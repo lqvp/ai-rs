@@ -163,7 +163,8 @@ pub trait Capability: Send + Sync {
 pub struct CapabilityRuntime {
     registry: std::sync::Arc<CapabilityRegistry>,
     base_ctx: CapabilityExecutionContext,
-    action_limit: usize,
+    /// 1ターンあたりのアクション上限。`None` は無制限。
+    action_limit: Option<usize>,
     allowed_risks: Option<Vec<CapabilityRisk>>,
     action_count: std::sync::atomic::AtomicUsize,
     executed_keys: tokio::sync::Mutex<std::collections::HashSet<String>>,
@@ -375,7 +376,12 @@ impl CapabilityRuntime {
         Self {
             registry,
             base_ctx,
-            action_limit: max_actions_per_turn.unwrap_or(2).max(1),
+            // 0 は無制限。未設定は従来の既定 2 アクション/ターン
+            action_limit: match max_actions_per_turn {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => Some(2),
+            },
             allowed_risks,
             action_count: std::sync::atomic::AtomicUsize::new(0),
             executed_keys: tokio::sync::Mutex::new(std::collections::HashSet::new()),
@@ -446,11 +452,12 @@ impl CapabilityRuntime {
         if !self.is_available(&capability) {
             return format!("Error: module capability \"{name}\" is not available.");
         }
-        if self.action_count.load(std::sync::atomic::Ordering::SeqCst) >= self.action_limit {
-            return format!(
-                "Error: module capability action limit ({}) reached for this turn.",
-                self.action_limit
-            );
+        if let Some(limit) = self.action_limit {
+            if self.action_count.load(std::sync::atomic::Ordering::SeqCst) >= limit {
+                return format!(
+                    "Error: module capability action limit ({limit}) reached for this turn."
+                );
+            }
         }
 
         let args: Value = match serde_json::from_str(if arguments.is_empty() {

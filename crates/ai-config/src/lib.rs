@@ -638,6 +638,15 @@ invitedOnly = false
         assert_eq!(guard.max_calls_per_user_per_day, None);
         assert_eq!(guard.max_calls_per_user_per_day(), 200);
     }
+
+    #[test]
+    fn aichat_tools_max_rounds_deserializes_camel_case() {
+        let toml_src = format!("{MINIMAL}\n[aichat.tools]\nmaxRounds = 0\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let tools = config.aichat_tools().expect("tools");
+        assert_eq!(tools.max_rounds, Some(0));
+        assert!(!tools.extra.contains_key("maxRounds"));
+    }
 }
 
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
@@ -1105,6 +1114,8 @@ pub struct AichatTools {
     pub misskey: Option<AichatToolsMisskey>,
     /// MCP サーバー設定は構造が動的なので生のまま保持
     pub mcp_servers: Option<toml::Value>,
+    /// 1ターン内のツール実行ラウンド上限。0 は無制限、未設定は既定 5。
+    pub max_rounds: Option<usize>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }
