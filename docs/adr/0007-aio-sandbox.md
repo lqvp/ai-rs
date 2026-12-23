@@ -1,0 +1,69 @@
+# ADR 0007: エージェントサンドボックスを AIO Sandbox に移行する
+
+- 日付: 2026-12-23
+- 状態: 採用
+
+## 背景
+
+agent-toolbox は Python 標準ライブラリだけで書いた自作 MCP サーバーで、bot は `run_python`、`read_file`、`write_file`、`list_files`、`reload_tools` と `plugins/` のプラグインで作業してきた。一方で、次の要望が出てきた。
+
+- シェル、Python、Node、curl、wget、jq、git、sqlite3、dig、ping、ss、ip、ffmpeg などの一般的な開発ツールを使いたい。
+- 追加のパッケージやツールを bot 自身が導入したい。
+- 一定間隔で動く処理（ping 計測）を安定して回したい。
+
+agent-toolbox のコンテナは nonroot、`read_only`、`cap_drop: ALL`、`no-new-privileges` で、cron も systemd も入っていない。そのため bot は `scripts/ping_scheduler.py` を `server.py` の子プロセスとして常駐させる回避策を取った。このランナーはコンテナ再起動で止まり、`run_python` の timeout と RLIMIT の外で動く、プラグインの更新も反映されない。
+
+OSS のエージェント向けサンドボックスを比較した。
+
+- **AIO Sandbox** (`agent-infra/sandbox`): 単一 Docker コンテナで Browser、Shell、File、Jupyter、VSCode、MCP を提供する。`POST /mcp` の Streamable-HTTP MCP に `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations` などを公開する。WORKSPACE のマウントと起動時フックに対応する。Apache-2.0。
+- **OpenSandbox** (`opensandbox-group/OpenSandbox`): server と sandbox コンテナのプラットフォーム。egress ポリシー、非 root 強化、K8s 対応がある。MCP は stdio サーバーで、ai-rs から使うには HTTP ブリッジと Docker socket の受け渡しが要る。
+- **microsandbox** (`superradcompany/microsandbox`): microVM で 1 サンドボックス 1 カーネル。隔離は強いが beta で、MCP は stdio、ホスト側に KVM とランタイムが必要になる。
+
+## 決定
+
+1. **本番の sidecar を AIO Sandbox に切り替える**
+   - イメージは `ghcr.io/agent-infra/sandbox:1.11.0` に固定する。
+   - compose の `aio-sandbox` サービスとして起動し、ポートは公開せず、`ai_default` ネットワーク内からのみ到達可能にする。
+   - `WORKSPACE=/workspace` で `./agent-workspace:/workspace` をマウントする。
+   - `DISABLE_JUPYTER=true`、`DISABLE_CODE_SERVER=true` で Jupyter と code-server を無効にする。ブラウザと VNC は残る。
+   - ブラウザを動かすため `security_opt: seccomp:unconfined` と `shm_size: "2gb"` を設定する。`mem_limit: 6g`、`cpus: 4` とする。
+   - 認証キーは `.env` の `AIO_SANDBOX_API_KEY` に置き、`SANDBOX_API_KEY` と `AIO_API_KEY` の両方へ渡す。ai-rs 側は `headers = { "Authorization" = "Bearer ${env:AIO_SANDBOX_API_KEY}" }` で接続する。
+   - ai-rs の `[aichat.tools.mcpServers.aio_sandbox]` は `http://aio-sandbox:8080/mcp` を指し、`allowTools` で次のツールだけを公開する。
+     - `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations`、`sandbox_str_replace_editor`
+     - `sandbox_get_context`、`sandbox_get_packages`、`sandbox_convert_to_markdown`
+     - `browser_navigate`、`browser_get_markdown`、`browser_get_text`、`browser_read_links`、`browser_screenshot`
+   - `allowNonMaster = false`、`allowInThirdPartyContext = false`、`maxToolsPerServer = 32` を維持する。
+2. **定期実行はホスト cron に移す**
+   - ホスト stick の `m` の crontab に `*/15 * * * * docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py >> /home/m/ai/agent-workspace/run/ping_cron.log 2>&1` を登録する。
+   - bot は `scripts/` に単発スクリプトを置き、定期実行は `/workspace/REQUESTS.md` でホスト側に依頼する。
+3. **ワークスペースの共有権限を調整する**
+   - ai-rs は uid 65532、AIO Sandbox の実行ユーザーは `gem` (uid 1000) なので、`agent-workspace` を `chmod -R a+rwX` で両者から読み書きできるようにする。秘密情報は置かない。
+4. **旧 agent-toolbox は本番 compose から外す**
+   - `tools/agent-toolbox/` のコードは比較とロールバックのために残す。README に移行済みの注記を入れる。
+5. **ai-rs の ToolPolicy を AIO の読み取りツールに対応させる**
+   - `sandbox_get_context`、`sandbox_get_packages`、`sandbox_convert_to_markdown` を read-only かつ parallel-safe として扱う。
+   - `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations`、`sandbox_str_replace_editor` は write 扱いのままにする。
+
+## 代替案
+
+- **OpenSandbox に切り替える**: egress 制御と非 root 強化は魅力だが、server、Docker socket、stdio MCP を HTTP に変換するブリッジが必要になり、単一ボットの運用には重い。
+- **microsandbox に切り替える**: microVM の隔離は強いが beta で、MCP が stdio のためブリッジとホスト側のランタイム管理が必要になる。必要になったら再検討する。
+- **agent-toolbox を拡張する**: 最小差分で、現在の厳しいコンテナ設定を保てる。シェル、ブラウザ、追加パッケージ、常駐の自由度は限られ、今回の要望に合わない。
+- **cron や tini をコンテナ内に入れる**: `read_only`、nonroot、`cap_drop: ALL` と相性が悪く、権限を緩める必要があるため採用しない。
+
+## セキュリティ境界と制約
+
+- AIO Sandbox は `seccomp=unconfined`、rootfs 書き込み可、コンテナ内に supervisord (root) と `gem` ユーザーがある。`gem` は `sudo` で root になれる。旧 agent-toolbox の `read_only`、`cap_drop: ALL`、`no-new-privileges`、uid 65532 より境界は緩い。
+- ポートは公開せず、compose ネットワーク内からのみ到達可能にする。MCP は API キー認証あり。ai-rs 側は master 限定と第三者コンテキスト無効を維持する。
+- ブラウザと VNC は残る。Jupyter と code-server は無効にする。さらに減らしたい場合はカスタムイメージでサービスを削る。
+- イメージは約 3.6GB (77 レイヤ) で、旧 agent-toolbox (178MB) より大きい。stick は 61GB RAM、151GB 空きなので許容する。
+- bot は `sudo apt-get` で追加パッケージを入れられるが、コンテナ再作成で消える。恒久的に必要なものはカスタムイメージに追加する。
+- ワークスペースは 2 つの uid から読み書きできるよう `a+rwX` にする。秘密情報を置かない前提を維持する。
+- ai-rs の ToolPolicy 変更は次回のイメージデプロイで反映される。それまでは AIO のツールが write 扱い (1回の応答で2回まで) になる。
+
+## 運用
+
+- 切り替え手順: バックアップを取る、compose のサービスを置換する、`.env` に `AIO_SANDBOX_API_KEY` を追加する、`config.toml` の MCP サーバーを置換する、ワークスペースを `chmod -R a+rwX` する、`docker compose up -d --remove-orphans` を実行する、`docker logs ai-app-1` と `aio-sandbox` の health を確認する。
+- ロールバック: `docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻し、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。
+- 検証: `POST /mcp` で `initialize`、`tools/list`、`sandbox_execute_bash` を確認する。`docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py` で `ping_log.jsonl` への追記を確認する。
+- 今後の課題: ブラウザツールの read-only 分類、egress 制限 (`PROXY_SERVER` やネットワーク分離)、AIO Sandbox のバージョン更新時のタグ pin と allowTools の確認。

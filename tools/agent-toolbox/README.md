@@ -1,5 +1,7 @@
 # agent-toolbox
 
+> 2026-12-23: 本番のエージェントサンドボックスは AIO Sandbox に移行しました（[docs/adr/0007-aio-sandbox.md](../../docs/adr/0007-aio-sandbox.md)）。このディレクトリは旧 agent-toolbox の実装で、比較とロールバックのために残しています。
+
 ai-rs の master 向け会話から、Python 実行とワークスペース内のファイル操作を行うための小さな MCP サーバーです。Python 3 の標準ライブラリだけで動き、外部依存はありません。
 
 ## 構成

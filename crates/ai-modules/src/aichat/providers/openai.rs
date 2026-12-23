@@ -319,6 +319,9 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
                 | "mcp__instabox__get_usage"
                 | "mcp__instabox__list_snapshots"
                 | "mcp__instabox__read_file"
+                | "mcp__aio_sandbox__sandbox_get_context"
+                | "mcp__aio_sandbox__sandbox_get_packages"
+                | "mcp__aio_sandbox__sandbox_convert_to_markdown"
         )
 }
 
@@ -1037,6 +1040,27 @@ mod tests {
             "mcp__instabox__write_file",
             "mcp__instabox__delete_machine",
             "mcp__instabox__save_snapshot",
+        ] {
+            assert!(!is_read_only_tool(name), "{name}");
+            assert!(!is_parallel_safe_tool(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn aio_sandbox_read_tools_are_read_only_and_writes_are_not() {
+        for name in [
+            "mcp__aio_sandbox__sandbox_get_context",
+            "mcp__aio_sandbox__sandbox_get_packages",
+            "mcp__aio_sandbox__sandbox_convert_to_markdown",
+        ] {
+            assert!(is_read_only_tool(name), "{name}");
+            assert!(is_parallel_safe_tool(name), "{name}");
+        }
+        for name in [
+            "mcp__aio_sandbox__sandbox_execute_bash",
+            "mcp__aio_sandbox__sandbox_execute_code",
+            "mcp__aio_sandbox__sandbox_file_operations",
+            "mcp__aio_sandbox__sandbox_str_replace_editor",
         ] {
             assert!(!is_read_only_tool(name), "{name}");
             assert!(!is_parallel_safe_tool(name), "{name}");
