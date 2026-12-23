@@ -46,7 +46,8 @@ OSS のエージェント向けサンドボックスを比較した。
    - これらはサンドボックスの状態に依存し、同じ応答内の書き込みで結果が変わるため parallel-safe にはせず、呼び出し順を保って直列実行する。
    - `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations`、`sandbox_str_replace_editor` は write 扱いのままにする。
 6. **AIO のツールを同一引数の重複排除から外す**
-   - AIO Sandbox は状態を持つため、書き込みやページ遷移の後に同じ引数で再実行できるよう、`mcp__aio_sandbox__` を `is_dedupe_exempt` の対象にする。
+   - AIO Sandbox は状態を持つため、書き込みやページ遷移の後に同じ引数で再実行できるよう、`mcp__aio_sandbox__` をターン内の cross-round 重複排除 (`is_dedupe_exempt`) の対象にする。
+   - 同じ応答のバッチ内に同一の呼び出しが2件ある場合は、書き込みの二重実行を防ぐため、Web ツール以外も含めてバッチ重複検出で2件目以降を拒否する。
 
 ## 代替案
 

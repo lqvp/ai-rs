@@ -343,6 +343,19 @@ fn is_parallel_safe_tool(name: &str) -> bool {
     is_read_only_tool(name) || name == "misskey_search_users" || name.starts_with("mcp__kagi__")
 }
 
+/// 同一応答内で同じツールを同じ引数で2回以上呼び出したものを検出する。
+/// 書き込みの二重実行を防ぐため、Web ツール以外も対象にする。
+fn duplicate_tool_call_ids(calls: &[OpenaiToolCall]) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicates = std::collections::HashSet::new();
+    for call in calls {
+        if !seen.insert(canonical_tool_call_key(call)) {
+            duplicates.insert(call.id.clone());
+        }
+    }
+    duplicates
+}
+
 /// ツール実行クロージャの型エイリアス
 type ToolExecutor = dyn Fn(&str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
     + Send
@@ -847,19 +860,8 @@ pub async fn gen_text_by_openai_detailed(
             return error_response(Some(429), "LLM budget exhausted".to_string());
         };
 
-        // バッチ内重複検出 (TS parity)
-        let mut batch_keys = std::collections::HashSet::new();
-        let mut duplicate_in_batch = std::collections::HashSet::new();
-        for call in &effective_tool_calls {
-            if !web_tool_context.is_web_tool(&call.function.name) {
-                continue;
-            }
-            let key = canonical_tool_call_key(call);
-            if batch_keys.contains(&key) {
-                duplicate_in_batch.insert(call.id.clone());
-            }
-            batch_keys.insert(key);
-        }
+        // バッチ内重複検出
+        let duplicate_in_batch = duplicate_tool_call_ids(&effective_tool_calls);
 
         let has_potential_write_tool = effective_tool_calls
             .iter()
@@ -1033,7 +1035,44 @@ pub async fn gen_text_by_openai_detailed(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_parallel_safe_tool, is_read_only_tool};
+    use super::{duplicate_tool_call_ids, is_parallel_safe_tool, is_read_only_tool};
+    use crate::aichat::types::{OpenaiToolCall, OpenaiToolCallFunction};
+
+    fn tool_call(id: &str, name: &str, arguments: &str) -> OpenaiToolCall {
+        OpenaiToolCall {
+            id: id.to_string(),
+            r#type: "function".to_string(),
+            function: OpenaiToolCallFunction {
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn duplicate_tool_calls_are_detected_for_all_tools() {
+        let calls = vec![
+            tool_call(
+                "1",
+                "mcp__aio_sandbox__sandbox_execute_bash",
+                "{\"cmd\":\"ls\"}",
+            ),
+            tool_call(
+                "2",
+                "mcp__aio_sandbox__sandbox_execute_bash",
+                "{ \"cmd\": \"ls\" }",
+            ),
+            tool_call(
+                "3",
+                "mcp__aio_sandbox__sandbox_execute_bash",
+                "{\"cmd\":\"pwd\"}",
+            ),
+        ];
+        let duplicates = duplicate_tool_call_ids(&calls);
+        assert!(duplicates.contains("2"));
+        assert!(!duplicates.contains("1"));
+        assert!(!duplicates.contains("3"));
+    }
 
     #[test]
     fn parallel_safe_tools_include_reads_and_exclude_writes() {
