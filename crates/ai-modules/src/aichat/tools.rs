@@ -128,7 +128,8 @@ impl IntegrationConfig {
 pub struct OpenaiToolRuntime {
     pub tools: Vec<OpenaiFunctionTool>,
     pub has_any_tool: bool,
-    pub max_rounds: usize,
+    /// ツール実行ラウンドの上限。`None` は無制限。
+    pub max_rounds: Option<usize>,
 }
 
 pub struct BuildToolsOptions {
@@ -269,7 +270,12 @@ pub fn build_openai_tools(
     OpenaiToolRuntime {
         tools,
         has_any_tool,
-        max_rounds: options.max_rounds.unwrap_or(5),
+        // 0 は「無制限」の意味。未設定は従来の既定 5 ラウンド
+        max_rounds: match options.max_rounds {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some(5),
+        },
     }
 }
 

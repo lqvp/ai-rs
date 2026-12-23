@@ -106,7 +106,7 @@ intervalHours = 12
 enabled = true
 maxConcurrent = 2
 timeoutSeconds = 300
-# maxRounds = 6
+# maxRounds = 0              # 0 で無制限（未設定は既定 6）
 ```
 
 設定は起動時に検証される。不明なトップレベルセクションや既知キーの型違いはエラーになる。`aichat` / `llm` 内の未知キーは拡張用に保持される。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。

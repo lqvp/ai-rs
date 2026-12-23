@@ -213,7 +213,8 @@ pub struct ConnectedMcpTool {
     pub exposed_name: String,
     pub description: Option<String>,
     pub input_schema: serde_json::Value,
-    pub max_calls_per_turn: usize,
+    /// 1ターンあたりの呼び出し上限。`None` は無制限。
+    pub max_calls_per_turn: Option<usize>,
 }
 
 fn build_tool_description(
@@ -923,9 +924,12 @@ impl McpClientManager {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({})),
-                max_calls_per_turn: config
-                    .max_calls_per_turn
-                    .unwrap_or(DEFAULT_MAX_CALLS_PER_TURN),
+                // 0 は無制限。未設定は従来の既定 4 回/ターン
+                max_calls_per_turn: match config.max_calls_per_turn {
+                    Some(0) => None,
+                    Some(n) => Some(n),
+                    None => Some(DEFAULT_MAX_CALLS_PER_TURN),
+                },
             });
         }
 
@@ -1036,11 +1040,13 @@ impl ConnectedMcpToolRuntime {
             *count += 1;
             *count
         };
-        if call_count > tool.max_calls_per_turn {
-            return format!(
-                "Error: MCP server \"{}\" の呼び出し上限 ({}回/ターン) に達しました。別方針に切り替えるか最終回答してください。",
-                tool.server_name, tool.max_calls_per_turn
-            );
+        if let Some(limit) = tool.max_calls_per_turn {
+            if call_count > limit {
+                return format!(
+                    "Error: MCP server \"{}\" の呼び出し上限 ({}回/ターン) に達しました。別方針に切り替えるか最終回答してください。",
+                    tool.server_name, limit
+                );
+            }
         }
 
         match self

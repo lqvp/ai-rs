@@ -87,6 +87,9 @@ poll = true
 # 自律機能の kill switch: memoryDir に aichat-autonomy-state.stop ファイルを置くと
 # wander・自動投稿・追いリプ等の自律アクションを停止する。ファイルを削除すると再開する。
 
+# [aichat.tools]
+# maxRounds = 0                # ツール実行ラウンドの通常上限。0 で無制限（未設定は既定 5）。Webツール有効時は進捗に応じ最大 10 まで延長される
+
 # [aichat.tools.mcpServers.agent_toolbox]
 # url = "http://agent-toolbox:8791/mcp"
 # type = "streamable-http"
@@ -94,7 +97,7 @@ poll = true
 # allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_tools", "plugin_*"]
 # allowNonMaster = false
 # allowInThirdPartyContext = false
-# maxCallsPerTurn = 8
+# maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）
 # maxToolsPerServer = 32  # 組み込み5 + プラグイン多数を公開する場合
 
 # [aichat.tools.mcpServers.instabox]
@@ -105,7 +108,7 @@ poll = true
 # allowTools = ["list_machines", "get_machine", "create_machine", "exec", "read_file", "write_file", "suspend_machine", "resume_machine", "delete_machine", "save_snapshot", "list_snapshots", "get_usage"]
 # allowNonMaster = false
 # allowInThirdPartyContext = false
-# maxCallsPerTurn = 8
+# maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）
 # maxToolsPerServer = 16
 
 [aichat.selfImprovement]
@@ -119,12 +122,12 @@ poll = true
 # enabled = false              # 長い作業をバックグラウンドのサブエージェントに任せるようにする
 # maxConcurrent = 2
 # timeoutSeconds = 300
-# maxRounds = 6
+# maxRounds = 0                # 0 で無制限（未設定は既定 6）
 
 [aichat.orchestrator]
 # enabled = false              # capability オーケストレーター (dice/weather/timer/misskey操作等をLLMツール化)
 # mode = "hybrid"              # exact keyword優先 ("assist" も同義) / "full" にすると対象モジュールのmention応答を完全にLLMへ集約
-# maxActionsPerTurn = 2
+# maxActionsPerTurn = 0        # 0 で無制限（未設定は既定 2）
 
 [aichat.wander]
 # enabled = false              # タイムライン自律反応

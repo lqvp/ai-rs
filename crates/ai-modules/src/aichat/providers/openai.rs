@@ -311,7 +311,12 @@ pub struct OpenaiProviderContext<'a> {
 pub(crate) fn is_read_only_tool(name: &str) -> bool {
     KNOWN_READ_ONLY_TOOLS.contains(&name)
         || name.starts_with("misskey_search_")
-        || name == "mcp__agent_toolbox__reload_tools"
+        || matches!(
+            name,
+            "mcp__agent_toolbox__read_file"
+                | "mcp__agent_toolbox__list_files"
+                | "mcp__agent_toolbox__reload_tools"
+        )
         || matches!(
             name,
             "mcp__instabox__list_machines"
@@ -327,11 +332,7 @@ fn is_parallel_safe_tool(name: &str) -> bool {
     if name == "mcp__agent_toolbox__reload_tools" {
         return false;
     }
-    is_read_only_tool(name)
-        || name == "misskey_search_users"
-        || name == "mcp__agent_toolbox__read_file"
-        || name == "mcp__agent_toolbox__list_files"
-        || name.starts_with("mcp__kagi__")
+    is_read_only_tool(name) || name == "misskey_search_users" || name.starts_with("mcp__kagi__")
 }
 
 /// ツール実行クロージャの型エイリアス
@@ -528,12 +529,16 @@ pub async fn gen_text_by_openai_detailed(
         .tools
         .iter()
         .any(|t| web_tool_context.is_web_tool(&t.function.name));
-    let soft_max_rounds = tool_runtime.max_rounds;
-    let hard_max_rounds = if has_web_tool_runtime {
-        soft_max_rounds.max((soft_max_rounds + 4).min(10))
-    } else {
-        soft_max_rounds
-    };
+    // 上限未設定 (None) は無制限。設定時も web ツールがある場合だけ
+    // 追加調査ラウンドを最大 10 ラウンドまで許す。
+    let soft_max_rounds: Option<usize> = tool_runtime.max_rounds;
+    let hard_max_rounds: Option<usize> = soft_max_rounds.map(|soft| {
+        if has_web_tool_runtime {
+            soft.max(soft.saturating_add(4).min(10))
+        } else {
+            soft
+        }
+    });
 
     let private_memory_contents = std::sync::Arc::clone(private_memory_sink);
 
@@ -564,6 +569,7 @@ pub async fn gen_text_by_openai_detailed(
         base_options: &serde_json::Value,
         guard: &Arc<LlmUsageGuard>,
         tool_limit_reached: bool,
+        reserved_outcome: Option<LlmOutcomeRecorder>,
         extra_user_message: Option<&str>,
         user_id: Option<&str>,
     ) -> Result<String, String> {
@@ -586,8 +592,16 @@ pub async fn gen_text_by_openai_detailed(
             body["tools"] = serde_json::to_value(tools).unwrap_or_default();
             body["tool_choice"] = serde_json::json!("none");
         }
-        let res =
-            post_chat_completion(api_url, api_key, timeout_ms, &body, None, guard, user_id).await?;
+        let res = post_chat_completion(
+            api_url,
+            api_key,
+            timeout_ms,
+            &body,
+            reserved_outcome,
+            guard,
+            user_id,
+        )
+        .await?;
         let content = res
             .get("choices")
             .and_then(|c| c.as_array())
@@ -609,6 +623,7 @@ pub async fn gen_text_by_openai_detailed(
         base_options: &serde_json::Value,
         guard: &Arc<LlmUsageGuard>,
         tool_limit_reached: bool,
+        reserved_outcome: Option<LlmOutcomeRecorder>,
         user_id: Option<&str>,
     ) -> Result<String, String> {
         let mut text = fetch_final_text(
@@ -620,16 +635,26 @@ pub async fn gen_text_by_openai_detailed(
             base_options,
             guard,
             tool_limit_reached,
+            reserved_outcome,
             None,
             user_id,
         )
         .await?;
         if text.is_empty() {
             text = fetch_final_text(
-                api_url, api_key, timeout_ms, messages, tools, base_options, guard, tool_limit_reached,
+                api_url,
+                api_key,
+                timeout_ms,
+                messages,
+                tools,
+                base_options,
+                guard,
+                tool_limit_reached,
+                None,
                 Some("（システム通知: このリクエストではツール呼び出しを使用できません。必ず通常の文章で応答してください。）"),
                 user_id,
-            ).await?;
+            )
+            .await?;
         }
         Ok(text)
     }
@@ -640,12 +665,13 @@ pub async fn gen_text_by_openai_detailed(
         "max_tokens": settings.max_tokens,
     });
 
-    let mut response_text = String::new();
+    let response_text;
     let mut reserved_next_request: Option<LlmOutcomeRecorder> = None;
     let mut tool_policy = ToolPolicy::new();
 
-    for round in 0..hard_max_rounds {
-        let is_hard_limit_round = round == hard_max_rounds - 1;
+    let mut round = 0usize;
+    loop {
+        let is_hard_limit_round = hard_max_rounds.is_some_and(|max| round + 1 >= max);
         let compacted_count = compact_old_tool_messages(&mut messages, 2);
         if compacted_count > 0 {
             web_tool_context.clear_source_read_exact_results();
@@ -781,6 +807,7 @@ pub async fn gen_text_by_openai_detailed(
                 &base_options,
                 &provider.guard,
                 false,
+                reserved_next_request.take(),
                 provider.user_id.as_deref(),
             )
             .await
@@ -959,9 +986,10 @@ pub async fn gen_text_by_openai_detailed(
             });
         }
 
-        let past_soft_limit = round + 1 >= soft_max_rounds;
-        let should_stop_for_stagnation =
-            past_soft_limit && (!used_web_tool || no_progress_rounds > 0);
+        let past_soft_limit = soft_max_rounds.is_some_and(|soft| round + 1 >= soft);
+        // 上限未設定でも、web ツールが進捗を出さないまま連続したら打ち切る
+        let should_stop_for_stagnation = no_progress_rounds >= 3
+            || (past_soft_limit && (!used_web_tool || no_progress_rounds > 0));
         if is_hard_limit_round || should_stop_for_stagnation {
             response_text = match request_final_text(
                 &settings.api_url,
@@ -972,6 +1000,7 @@ pub async fn gen_text_by_openai_detailed(
                 &base_options,
                 &provider.guard,
                 true,
+                reserved_next_request.take(),
                 provider.user_id.as_deref(),
             )
             .await
@@ -979,16 +1008,16 @@ pub async fn gen_text_by_openai_detailed(
                 Ok(t) => t,
                 Err(e) => return error_response(None, e),
             };
-            let _ = reserved_next_request.take();
             break;
         }
-        if round + 1 == soft_max_rounds {
+        if soft_max_rounds == Some(round + 1) {
             messages.push(OpenaiMessage::User {
                 content: crate::aichat::types::OpenaiContent::Text(
                     "（システム通知: 通常の調査ラウンド上限に達しました。追加のツール呼び出しは新しい情報源や未読本文が明確に必要な場合だけにして、十分なら次は最終回答してください。）".to_string(),
                 ),
             });
         }
+        round += 1;
     }
 
     build_success_response(response_text)
@@ -1013,6 +1042,8 @@ mod tests {
     #[test]
     fn reload_tools_is_read_only_but_not_parallel_safe() {
         assert!(is_read_only_tool("mcp__agent_toolbox__reload_tools"));
+        assert!(is_read_only_tool("mcp__agent_toolbox__read_file"));
+        assert!(is_read_only_tool("mcp__agent_toolbox__list_files"));
         assert!(!is_parallel_safe_tool("mcp__agent_toolbox__reload_tools"));
         assert!(is_parallel_safe_tool("mcp__agent_toolbox__read_file"));
         assert!(is_parallel_safe_tool("mcp__agent_toolbox__list_files"));
