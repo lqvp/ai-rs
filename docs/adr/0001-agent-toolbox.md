@@ -55,10 +55,10 @@ allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_too
 allowNonMaster = false
 allowInThirdPartyContext = false
 maxCallsPerTurn = 8
-maxToolsPerServer = 10
+maxToolsPerServer = 32
 ```
 
-- `timeoutMs` は現状 ai-rs 側で MCP ツールの実行タイムアウトには使われていない（設定値は読み込まれるが、実行時のタイムアウトには反映されない）。実装は変えず、実際の上限は toolbox 側の `run_python` の `timeout_seconds` などに依存する。
+- `timeoutMs` は ai-rs 側で HTTP/stdio の実リクエストタイムアウトに使われる（未設定時の既定は30秒）。`initialize` / `tools/list` の discovery は固定30秒で、`timeoutMs` は主に `tools/call` に掛かる。toolbox 側の `run_python` の上限は `timeout_seconds` で別に決まる。
 - compose 例と sidecar の起動方法は `tools/agent-toolbox/README.md` を参照する。
 - `agent-workspace/` はホスト側でバックアップ対象にする。秘密情報は置かない。
 

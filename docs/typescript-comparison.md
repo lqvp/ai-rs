@@ -88,6 +88,10 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 `agent-toolbox` は bot が `/workspace/plugins/plugin_*.py` に追加した Python プラグインを `reload_tools` で読み込み、MCP ツールとして公開する（設計は `docs/adr/0005-toolbox-plugins.md`）。コアの `server.py` は人間が管理し、bot はプラグインだけを書き換える。プラグインのメタデータは AST から読み取り、ロード時には実行せず、呼び出し時は `run_python` と同じ隔離子プロセスで timeout・出力上限付きで実行する。`reload_tools` の成功後、ai-rs は MCP の discovery キャッシュを無効化し、次のターンから新しいツールを使える。プラグインは master 限定・第三者コンテキスト無効の既存の公開条件と、toolbox コンテナのサンドボックス境界をそのまま引き継ぐ。
 
+### InstaBox クラウド VM
+
+藍は InstaBox の hosted MCP（`https://api.instabox.sh/mcp`）を master 限定で利用できる（設計は `docs/adr/0006-instabox.md`）。`create_machine` / `exec` / `read_file` / `write_file` / `suspend_machine` / `resume_machine` / `delete_machine` / `save_snapshot` / `get_usage` などを allowlist で公開し、root・Docker・apt が必要な Linux 作業を VM に逃がせる。MCP の `timeoutMs` を HTTP/stdio の実リクエストタイムアウトに反映し、長い `create_machine` や `exec` に対応する。無料プランは Linux のみで、macOS VM と Xcode は Pro プランが必要。
+
 ### 地震画像レンダリング
 
 TS 版の `earthquake_warning` は通知文生成が中心だが、Rust 版では `docs/earthquake-renderer-design.md` に基づく画像生成まで実装されている。
@@ -110,7 +114,7 @@ LokiJS では参照共有に依存していた friend/module data を、Rust 版
 
 - **チャット入力は未配線**: `is_chat` 対応の応答経路や chat 送信 API はあるが、main stream の `newChatMessage` / `chatUser` を現状購読していない。DM チャット会話ではなく、メンション・リプライ・ダイレクトノートが入力経路になる。
 - **renote への `love` リアクションは未配線**: TS 版の `handleRenote` にある、bot 投稿の renote へ `love` を付ける動作は Rust 版の入力パイプラインにまだない。
-- **MCP は streamable HTTP のみ**: Rust 版の MCP client は素の JSON-RPC で streamable HTTP を実装している。stdio と legacy SSE は現状接続しない (設定されてもログを出して無効扱い)。distroless イメージにはシェルや子プロセス実行環境がないため、stdio MCP を使う場合は実行イメージ側の設計も必要。
+- **MCP は streamable HTTP と stdio**: Rust 版の MCP client は素の JSON-RPC で streamable HTTP と stdio を実装している。legacy SSE は現状接続しない。distroless イメージにはシェルや子プロセス実行環境がないため、stdio MCP を使う場合は実行イメージ側の設計も必要。
 - **画像入力は JPEG/PNG/WebP/GIF まで**: aichat はメンション本体と引用元ノートの画像を base64 化して渡せるが、AVIF/HEIC や動画などは対象外 (TS 版と同じ対象範囲)。
 - **汎用 MFM パーサではない**: bot 内部で必要な生成・検出はあるが、`mfm-js` 相当の完全な AST API は公開していない。
 - **aichat 設定スキーマは TS 版 HEAD と一部異なる**: 例えば Rust 版の wander は単一 `timeline` とフラットな `activeHoursStart` / `activeHoursEnd` を使う。TS 版の新しい `timelines` 配列やネストした `activeHours` をそのままコピーしても読めない。設定は Rust 版の `example.config.toml` を基準にする。

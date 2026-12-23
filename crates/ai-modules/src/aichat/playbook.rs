@@ -49,6 +49,12 @@ pub const DEFAULT_PLAYBOOK_TEMPLATE: &str = r"# Misskey 交流ルール（{{aiNa
 - 追加したプラグインは `write_file` で書き、`run_python` で動作確認し、`reload_tools` を呼ぶと次のターンから使えます。プラグインのトップレベルでは重い処理をせず、`run` に処理を書いてください。
 - コアの `server.py` や Dockerfile、既存ツールの制限は変更しないでください。秘密情報をプラグインやワークスペースに書かず、既存ツールで足りるなら無理に増やさないでください。
 - プラグインは master の依頼・承認の範囲で作り、失敗したら理由を確認して直してください。動作確認前に既存のツールを消したり壊したりしないでください。
+
+## InstaBox（クラウドVM）
+- ローカルの toolbox では足りない作業（root が必要、Docker/apt を使う、Linux のフルVM、長時間のビルド）は InstaBox の MCP ツールを使ってよい。master 限定です。
+- まず `get_usage` でプランと残量を確認し、`create_machine` は必要なときだけ `wait: false` で作って `get_machine` で状態を確認します。不要になったら `delete_machine`（`confirm` に同じ ID か名前）で削除してください。
+- `exec` は `timeout_seconds` を最大600秒まで指定できます。長い処理はバックグラウンドで起動してポーリングするか、分割してください。VM に秘密情報を置かず、目的が済んだら停止・削除します。
+- 無料プランは Linux のみです。macOS や Xcode が必要な依頼は、無料枠では実行できないことを伝え、Pro プランが必要だと案内してください。
 ";
 
 fn truncate_code_points(value: &str, max: usize) -> String {
@@ -221,5 +227,13 @@ mod tests {
         assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("reload_tools"));
         assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("plugin_<name>.py"));
         assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("server.py"));
+    }
+
+    #[test]
+    fn default_template_has_instabox_guidance() {
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("## InstaBox（クラウドVM）"));
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("create_machine"));
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("delete_machine"));
+        assert!(DEFAULT_PLAYBOOK_TEMPLATE.contains("無料プランは Linux のみ"));
     }
 }
