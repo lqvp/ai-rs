@@ -1,8 +1,8 @@
 //! mcp-tools.ts の移植。MCP ツール統合。
 //! 名前空間 (`mcp__server__tool` 64文字ハッシュ)・スキーマサニタイズ・
 //! パターンマッチ allow/deny・ポリシー (master/第三者コンテキスト) は
-//! TS parity で完全実装。トランスポートは streamable-http を素の JSON-RPC
-//! で実装し、stdio/sse は現状未対応 (ログ出力して無効扱い)。
+//! TS parity で完全実装。トランスポートは streamable-http と stdio を素の
+//! JSON-RPC で実装し、legacy SSE は未対応。
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,6 @@ pub struct ConnectedMcpTool {
     pub exposed_name: String,
     pub description: Option<String>,
     pub input_schema: serde_json::Value,
-    pub timeout_ms: u64,
     pub max_calls_per_turn: usize,
 }
 
@@ -317,6 +316,8 @@ pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
 pub struct StdioMcpClient {
     command: String,
     args: Vec<String>,
+    timeout_ms: u64,
+    discovery_timeout_ms: u64,
     /// プロセスハンドル (終了検知用) と入出力パイプ。rpc はこの Mutex で
     /// リクエスト〜レスポンスを直列化し、BufReader を使い回す
     inner: Mutex<StdioState>,
@@ -335,6 +336,8 @@ impl StdioMcpClient {
         Self {
             command,
             args,
+            timeout_ms: DEFAULT_TIMEOUT_MS * 3,
+            discovery_timeout_ms: DEFAULT_TIMEOUT_MS * 3,
             inner: Mutex::new(StdioState {
                 child: None,
                 stdin: None,
@@ -343,6 +346,12 @@ impl StdioMcpClient {
             }),
             next_id: std::sync::atomic::AtomicI64::new(1),
         }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms.max(1);
+        self
     }
 
     /// 子プロセスが生きていれば再利用、死んでいれば再起動。
@@ -398,6 +407,7 @@ impl StdioMcpClient {
         id: i64,
         method: &str,
         params: serde_json::Value,
+        timeout_ms: u64,
     ) -> Result<serde_json::Value, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let payload = serde_json::json!({
@@ -419,7 +429,7 @@ impl StdioMcpClient {
         let state_ref = &mut *state;
         let reader = state_ref.reader.as_mut().ok_or("MCP stdio stdout closed")?;
         let mut stdin_ref = state_ref.stdin.as_mut();
-        let timeout = std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3);
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(1));
         let read_loop = async {
             loop {
                 let mut buf = String::new();
@@ -518,13 +528,19 @@ impl StdioMcpClient {
                     "capabilities": {},
                     "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
                 }),
+                self.discovery_timeout_ms,
             )
             .await?;
             Self::write_initialized_notification(&mut guard).await;
             guard.initialized = true;
         }
         let id = self.next_request_id();
-        let result = Self::roundtrip(&mut guard, id, method, params).await?;
+        let timeout_ms = if method == "tools/call" {
+            self.timeout_ms
+        } else {
+            self.discovery_timeout_ms
+        };
+        let result = Self::roundtrip(&mut guard, id, method, params, timeout_ms).await?;
         if method == "initialize" {
             Self::write_initialized_notification(&mut guard).await;
             guard.initialized = true;
@@ -604,6 +620,8 @@ impl McpTransportClient {
 pub struct StreamableHttpMcpClient {
     endpoint: String,
     headers: HashMap<String, String>,
+    timeout_ms: u64,
+    discovery_timeout_ms: u64,
     session_id: Mutex<Option<String>>,
 }
 
@@ -612,13 +630,25 @@ impl StreamableHttpMcpClient {
         Self {
             endpoint,
             headers,
+            timeout_ms: DEFAULT_TIMEOUT_MS * 3,
+            discovery_timeout_ms: DEFAULT_TIMEOUT_MS * 3,
             session_id: Mutex::new(None),
         }
     }
 
-    async fn post(&self, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+    #[must_use]
+    pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    async fn post(
+        &self,
+        payload: &serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, String> {
         let client = ai_misskey::bundled_roots_client_builder()
-            .timeout(std::time::Duration::from_millis(DEFAULT_TIMEOUT_MS * 3))
+            .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
             .build()
             .map_err(|e| e.to_string())?;
         let mut request = client
@@ -678,6 +708,7 @@ impl StreamableHttpMcpClient {
         method: &str,
         params: serde_json::Value,
         id: i64,
+        timeout_ms: u64,
     ) -> Result<serde_json::Value, String> {
         let payload = serde_json::json!({
             "jsonrpc": "2.0",
@@ -685,7 +716,7 @@ impl StreamableHttpMcpClient {
             "method": method,
             "params": params,
         });
-        let response = self.post(&payload).await?;
+        let response = self.post(&payload, timeout_ms).await?;
         if let Some(error) = response.get("error") {
             return Err(format!(
                 "MCP error: {}",
@@ -707,20 +738,31 @@ impl StreamableHttpMcpClient {
                 "clientInfo": { "name": "ai-rs", "version": "0.1.0" },
             }),
             1,
+            self.discovery_timeout_ms,
         )
         .await?;
         // initialized notification (TS parity)
         let _ = self
-            .post(&serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized",
-            }))
+            .post(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                }),
+                self.discovery_timeout_ms,
+            )
             .await;
         Ok(())
     }
 
     pub async fn list_tools(&self) -> Result<Vec<serde_json::Value>, String> {
-        let result = self.rpc("tools/list", serde_json::json!({}), 2).await?;
+        let result = self
+            .rpc(
+                "tools/list",
+                serde_json::json!({}),
+                2,
+                self.discovery_timeout_ms,
+            )
+            .await?;
         Ok(result
             .get("tools")
             .and_then(|t| t.as_array())
@@ -740,6 +782,7 @@ impl StreamableHttpMcpClient {
                 "arguments": arguments,
             }),
             3,
+            self.timeout_ms,
         )
         .await
     }
@@ -809,20 +852,22 @@ impl McpClientManager {
         }
 
         // トランスポート別クライアント構築 (TS parity — stdio/streamable-http)
+        let timeout_ms = config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS * 3).max(1);
         let client: Arc<McpTransportClient> = if transport == "stdio" {
             let Some(command) = config.command.clone() else {
                 return Err("MCP stdio server command is not configured".to_string());
             };
-            Arc::new(McpTransportClient::Stdio(Arc::new(StdioMcpClient::new(
-                command,
-                config.args.clone().unwrap_or_default(),
-            ))))
+            Arc::new(McpTransportClient::Stdio(Arc::new(
+                StdioMcpClient::new(command, config.args.clone().unwrap_or_default())
+                    .with_timeout(timeout_ms),
+            )))
         } else {
             let Some(url) = config.url.clone() else {
                 return Err("MCP server url is not configured".to_string());
             };
             Arc::new(McpTransportClient::Http(Arc::new(
-                StreamableHttpMcpClient::new(url, config.headers.clone().unwrap_or_default()),
+                StreamableHttpMcpClient::new(url, config.headers.clone().unwrap_or_default())
+                    .with_timeout(timeout_ms),
             )))
         };
         if let Err(e) = client.initialize().await {
@@ -878,7 +923,6 @@ impl McpClientManager {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({})),
-                timeout_ms: config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
                 max_calls_per_turn: config
                     .max_calls_per_turn
                     .unwrap_or(DEFAULT_MAX_CALLS_PER_TURN),
@@ -1285,6 +1329,57 @@ for line in sys.stdin:
             .expect("rediscover");
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].original_name, "echo2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn call_tool_honors_configured_timeout() {
+        let dir = std::env::temp_dir().join(format!("mcp-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let server_path = dir.join("slow_mcp.py");
+        std::fs::write(
+            &server_path,
+            r#"import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    if req.get("method") == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "slow", "version": "0"}}}
+    elif req.get("method") == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "slow", "description": "slow", "inputSchema": {"type": "object"}}]}}
+    elif req.get("method") == "tools/call":
+        time.sleep(2)
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": []}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write slow server");
+        let manager = McpClientManager::new();
+        let config = McpServerConfig {
+            transport_type: Some("stdio".to_string()),
+            command: Some("python3".to_string()),
+            args: Some(vec![server_path.to_string_lossy().to_string()]),
+            timeout_ms: Some(150),
+            ..Default::default()
+        };
+        manager
+            .discover("timeout-test", &config)
+            .await
+            .expect("discover should succeed with the fixed discovery timeout");
+        let started = std::time::Instant::now();
+        let result = manager
+            .call_tool("timeout-test", "slow", serde_json::json!({}))
+            .await;
+        assert!(result.is_err());
+        assert!(result.err().unwrap_or_default().contains("timed out"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

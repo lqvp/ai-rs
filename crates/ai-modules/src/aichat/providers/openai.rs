@@ -312,6 +312,14 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
     KNOWN_READ_ONLY_TOOLS.contains(&name)
         || name.starts_with("misskey_search_")
         || name == "mcp__agent_toolbox__reload_tools"
+        || matches!(
+            name,
+            "mcp__instabox__list_machines"
+                | "mcp__instabox__get_machine"
+                | "mcp__instabox__get_usage"
+                | "mcp__instabox__list_snapshots"
+                | "mcp__instabox__read_file"
+        )
 }
 
 fn is_parallel_safe_tool(name: &str) -> bool {
@@ -1009,5 +1017,29 @@ mod tests {
         assert!(is_parallel_safe_tool("mcp__agent_toolbox__read_file"));
         assert!(is_parallel_safe_tool("mcp__agent_toolbox__list_files"));
         assert!(!is_read_only_tool("run_python"));
+    }
+
+    #[test]
+    fn instabox_read_tools_are_read_only_and_writes_are_not() {
+        for name in [
+            "mcp__instabox__list_machines",
+            "mcp__instabox__get_machine",
+            "mcp__instabox__get_usage",
+            "mcp__instabox__list_snapshots",
+            "mcp__instabox__read_file",
+        ] {
+            assert!(is_read_only_tool(name), "{name}");
+            assert!(is_parallel_safe_tool(name), "{name}");
+        }
+        for name in [
+            "mcp__instabox__create_machine",
+            "mcp__instabox__exec",
+            "mcp__instabox__write_file",
+            "mcp__instabox__delete_machine",
+            "mcp__instabox__save_snapshot",
+        ] {
+            assert!(!is_read_only_tool(name), "{name}");
+            assert!(!is_parallel_safe_tool(name), "{name}");
+        }
     }
 }

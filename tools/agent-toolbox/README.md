@@ -99,6 +99,8 @@ maxCallsPerTurn = 8
 maxToolsPerServer = 10
 ```
 
+`timeoutMs` は ai-rs 側の HTTP/stdio リクエストタイムアウトとして使われます（未設定時は30秒）。toolbox の `run_python` は `timeout_seconds` で別に制限されます。
+
 `type` は ai-rs の `McpServerConfig` が読むキーです。`allowNonMaster = false` と `allowInThirdPartyContext = false` により、master 以外の利用者と第三者コンテキストを含むターンでは MCP サーバーが公開されません。プラグインを呼ぶには、`allowTools` に `reload_tools` と `plugin_*`（または個別のプラグイン名）を入れてください。`maxToolsPerServer` は公開するツール数の上限なので、プラグインを増やす場合は必要に応じて見直します。
 
 ## HTTP と JSON-RPC
