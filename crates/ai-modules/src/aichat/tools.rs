@@ -270,8 +270,12 @@ pub fn build_openai_tools(
     OpenaiToolRuntime {
         tools,
         has_any_tool,
-        // 0 は「無制限」の意味で、上限なしとして扱う
-        max_rounds: options.max_rounds.filter(|&n| n > 0),
+        // 0 は「無制限」の意味。未設定は従来の既定 5 ラウンド
+        max_rounds: match options.max_rounds {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some(5),
+        },
     }
 }
 

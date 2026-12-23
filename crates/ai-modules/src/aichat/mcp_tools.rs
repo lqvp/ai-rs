@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MAX_CALLS_PER_TURN: usize = 4;
 const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
 const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
 const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
@@ -923,7 +924,12 @@ impl McpClientManager {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({})),
-                max_calls_per_turn: config.max_calls_per_turn.filter(|&n| n > 0),
+                // 0 は無制限。未設定は従来の既定 4 回/ターン
+                max_calls_per_turn: match config.max_calls_per_turn {
+                    Some(0) => None,
+                    Some(n) => Some(n),
+                    None => Some(DEFAULT_MAX_CALLS_PER_TURN),
+                },
             });
         }
 

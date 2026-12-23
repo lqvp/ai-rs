@@ -95,7 +95,7 @@ timeoutMs = 25000
 allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_tools", "plugin_*"]
 allowNonMaster = false
 allowInThirdPartyContext = false
-maxCallsPerTurn = 0  # 0/未設定で無制限
+maxCallsPerTurn = 0  # 0 で無制限（未設定は既定 4）
 maxToolsPerServer = 10
 ```
 
@@ -219,7 +219,7 @@ def run(arguments, workspace):
 3. `reload_tools` を呼び、読み込み結果とスキップ理由を確認する。
 4. 次のターンで `tools/list` に現れたプラグインツールを呼ぶ。
 
-ai-rs の `ToolPolicy` では、プラグインの呼び出しは write 扱い（1 ターン 2 回まで）です。`reload_tools` は read-only 扱いですが並列実行はされません。`write_file` と `run_python` も write 扱いなので、作成フローの `write_file`（1 回）→ `run_python`（1 回）→ `reload_tools`（read）は同じターンに収まり、プラグインの呼び出しは次のターンになります。
+ai-rs の `ToolPolicy` は回数上限を設けていません。`reload_tools` は read-only 扱いですが並列実行はされません。作成フローの `write_file` → `run_python` → `reload_tools` は同じターンに実行でき、プラグインの呼び出しは `tools/list` の反映が次のターンになるため次のターンから使えます。
 
 プラグインは `run_python` と同じ隔離プロセス方式で実行します。シェルは使わず、一時ディレクトリを cwd と `HOME` にし、最小限の環境変数、RLIMIT、timeout、出力の 8000 文字切り捨てを適用します。子プロセスには `arguments`（dict）と `workspace`（`pathlib.Path`）を渡します。戻り値が文字列ならそのまま返し、それ以外は JSON 文字列にして返します。子プロセスは戻り値だけを一時ファイルに書き、親は終了コード 0 のときだけそのファイルを読みます。`run` 内の `print` などの標準出力は結果に混ぜず、stderr に流します。長い結果は約 8000 文字で切り捨て、`... (result truncated: N chars omitted)` のようなマーカーを付けます。例外や timeout などのエラーは `isError: true` で詳細（traceback など）を返します。プラグインのトップレベルコードは、実行時に子プロセス内で走ります。`sys.path` にはワークスペースが追加されるため、ワークスペース内のヘルパーモジュールを import できます。
 

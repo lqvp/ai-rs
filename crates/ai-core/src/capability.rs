@@ -376,7 +376,12 @@ impl CapabilityRuntime {
         Self {
             registry,
             base_ctx,
-            action_limit: max_actions_per_turn.filter(|&n| n > 0),
+            // 0 は無制限。未設定は従来の既定 2 アクション/ターン
+            action_limit: match max_actions_per_turn {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => Some(2),
+            },
             allowed_risks,
             action_count: std::sync::atomic::AtomicUsize::new(0),
             executed_keys: tokio::sync::Mutex::new(std::collections::HashSet::new()),

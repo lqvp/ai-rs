@@ -534,7 +534,7 @@ pub async fn gen_text_by_openai_detailed(
     let soft_max_rounds: Option<usize> = tool_runtime.max_rounds;
     let hard_max_rounds: Option<usize> = soft_max_rounds.map(|soft| {
         if has_web_tool_runtime {
-            soft.max((soft + 4).min(10))
+            soft.max(soft.saturating_add(4).min(10))
         } else {
             soft
         }
@@ -966,8 +966,9 @@ pub async fn gen_text_by_openai_detailed(
         }
 
         let past_soft_limit = soft_max_rounds.is_some_and(|soft| round + 1 >= soft);
-        let should_stop_for_stagnation =
-            past_soft_limit && (!used_web_tool || no_progress_rounds > 0);
+        // 上限未設定でも、web ツールが進捗を出さないまま連続したら打ち切る
+        let should_stop_for_stagnation = no_progress_rounds >= 3
+            || (past_soft_limit && (!used_web_tool || no_progress_rounds > 0));
         if is_hard_limit_round || should_stop_for_stagnation {
             response_text = match request_final_text(
                 &settings.api_url,

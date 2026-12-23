@@ -133,8 +133,12 @@ pub async fn start_subagent(
     };
 
     let timeout_seconds = cfg.timeout_seconds.unwrap_or(300).max(10);
-    // 0 または未設定は無制限
-    let max_rounds = cfg.max_rounds.filter(|&n| n > 0);
+    // 0 は無制限。未設定は従来の既定 6 ラウンド
+    let max_rounds = match cfg.max_rounds {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(6),
+    };
     let ctx_for_task = ctx.clone();
     let msg_for_task = msg.clone();
     let task_for_task = task.to_string();
