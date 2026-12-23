@@ -76,7 +76,7 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 ### 自律行動の読み書き分離と安全境界
 
-自律行動の設計判断は `docs/adr/0004-autonomous-actions.md` に記録している。Rust 版では読み取りツールを write 用の capability runtime に混ぜず、共通の `ToolPolicy` で読み取り8回/ターン・書き込み2回/ターン・成功呼び出しの cross-round dedupe・引数長上限・監査ログを適用する。読み取りは public のみを既定とし、`home` / `followers` / `specified` / `localOnly` / `visibility` 欠落は fail-closed で除外する。
+自律行動の設計判断は `docs/adr/0004-autonomous-actions.md` に記録している。Rust 版では読み取りツールを write 用の capability runtime に混ぜず、共通の `ToolPolicy` で成功呼び出しの cross-round dedupe・引数長上限・監査ログを適用する (読み取り/書き込みの回数上限は無制限)。読み取りは public のみを既定とし、`home` / `followers` / `specified` / `localOnly` / `visibility` 欠落は fail-closed で除外する。
 
 `misskey_user_notes` は `acct` (`@user@host` / `user@host` / `@user`) または `username` + `host` を受け取り、`users/show` でリモートユーザーを解決してから `users/notes` を取得する。失敗時のみ `users/search` を host 完全一致でフォールバックし、ローカルの同名ユーザーへは誤って切り替えない。結果は `id` / `url` / `createdAt` / `text` / `cw` / `visibility` などの DTO に射影し、8000字を超えても valid JSON と `truncated` を保つ。読み取り API は 429/5xx をリトライする。
 

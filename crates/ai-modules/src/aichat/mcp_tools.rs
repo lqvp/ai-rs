@@ -11,7 +11,6 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
-const DEFAULT_MAX_CALLS_PER_TURN: usize = 4;
 const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
 const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
 const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
@@ -213,7 +212,8 @@ pub struct ConnectedMcpTool {
     pub exposed_name: String,
     pub description: Option<String>,
     pub input_schema: serde_json::Value,
-    pub max_calls_per_turn: usize,
+    /// 1ターンあたりの呼び出し上限。`None` は無制限。
+    pub max_calls_per_turn: Option<usize>,
 }
 
 fn build_tool_description(
@@ -923,9 +923,7 @@ impl McpClientManager {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({})),
-                max_calls_per_turn: config
-                    .max_calls_per_turn
-                    .unwrap_or(DEFAULT_MAX_CALLS_PER_TURN),
+                max_calls_per_turn: config.max_calls_per_turn.filter(|&n| n > 0),
             });
         }
 
@@ -1036,11 +1034,13 @@ impl ConnectedMcpToolRuntime {
             *count += 1;
             *count
         };
-        if call_count > tool.max_calls_per_turn {
-            return format!(
-                "Error: MCP server \"{}\" の呼び出し上限 ({}回/ターン) に達しました。別方針に切り替えるか最終回答してください。",
-                tool.server_name, tool.max_calls_per_turn
-            );
+        if let Some(limit) = tool.max_calls_per_turn {
+            if call_count > limit {
+                return format!(
+                    "Error: MCP server \"{}\" の呼び出し上限 ({}回/ターン) に達しました。別方針に切り替えるか最終回答してください。",
+                    tool.server_name, limit
+                );
+            }
         }
 
         match self

@@ -54,7 +54,7 @@ timeoutMs = 25000
 allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_tools", "plugin_*"]
 allowNonMaster = false
 allowInThirdPartyContext = false
-maxCallsPerTurn = 8
+maxCallsPerTurn = 0  # 0/未設定で無制限
 maxToolsPerServer = 32
 ```
 

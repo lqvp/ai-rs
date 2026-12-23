@@ -279,7 +279,7 @@ async fn build_capability_state(
                     .config
                     .aichat_orchestrator()
                     .and_then(|s| s.max_actions_per_turn)
-                    .unwrap_or(2) as usize;
+                    .unwrap_or(0) as usize;
                 // 第三者文脈+非検証master では read-only capability のみ公開
                 // (TS openai.ts:403-406 parity — write系は確認フロー経由のみ)
                 let verified_master = is_verified_master_user_id(&ctx.runtime.config, msg);
@@ -960,13 +960,14 @@ impl AichatModule {
                             external_content_seen: Arc::new(AtomicBool::new(false)),
                             t1_user_text: String::new(),
                         };
-                        // TS parity: max(items数, config maxActionsPerTurn ?? 2)
+                        // config maxActionsPerTurn は 0/未設定で無制限。
+                        // 確認済みの保留操作は必ず全件実行できるようにする。
                         let configured_max = ctx
                             .runtime
                             .config
                             .aichat_orchestrator()
                             .and_then(|s| s.max_actions_per_turn)
-                            .unwrap_or(2) as usize;
+                            .unwrap_or(0) as usize;
                         let max_actions = pending.items.len().max(configured_max);
                         let runtime = ai_core::capability::CapabilityRuntime::new(
                             ctx.runtime.capabilities.clone(),
@@ -1514,7 +1515,7 @@ impl AichatModule {
             reply_id: msg.reply_id.clone(),
             quote_id: msg.quote_id.clone(),
             allow_web_tools: web_tools_enabled,
-            max_rounds: None,
+            max_rounds: ctx.runtime.config.aichat_tools().and_then(|s| s.max_rounds),
             integrations_allow_misskey_tools: misskey_tools_enabled,
             // TS parity — リアクションは master の直接依頼かつ
             // 第三者コンテキストがない場合のみ許可 (注入経由のbot操作防止)
