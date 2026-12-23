@@ -152,6 +152,10 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
         return;
     }
 
+    if !safety_controller.is_feature_enabled(FEATURE_OPS_DIGEST, &gcfg) {
+        tracing::info!("ops_digest aborted: disabled before write");
+        return;
+    }
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -161,6 +165,10 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
 
     if !cfg.send_to_master.unwrap_or(false) {
         tracing::info!(path = %output_path.display(), "ops_digest written");
+        return;
+    }
+    if !safety_controller.is_feature_enabled(FEATURE_OPS_DIGEST, &gcfg) {
+        tracing::info!("ops_digest aborted: disabled before notify");
         return;
     }
 

@@ -126,53 +126,45 @@ impl InquiryProjectStore {
         let dur_ms = (duration_days.max(1) as i64) * 86_400_000;
         let bucket = hour_bucket_jst(hour_jst).to_string();
         let texts_owned = texts.to_vec();
-        let _ =
-            self.store
-                .update(|st| {
-                    if st.active.as_ref().is_some_and(|a| {
-                        a.phase == InquiryPhase::Observing && now_ms >= a.ends_at_ms
-                    }) {
-                        if let Some(mut finished) = st.active.take() {
-                            finished.phase = InquiryPhase::Concluded;
-                            st.completed_count += 1;
-                        }
+        let _ = self
+            .store
+            .update(|st| {
+                if st.active.is_none() {
+                    let theme = &PRESET_THEMES[st.next_theme_index % PRESET_THEMES.len()];
+                    st.next_theme_index = st.next_theme_index.wrapping_add(1);
+                    st.active = Some(ActiveInquiry {
+                        theme_id: theme.id.to_string(),
+                        title: theme.title.to_string(),
+                        phase: InquiryPhase::Observing,
+                        started_at_ms: now_ms,
+                        ends_at_ms: now_ms + dur_ms,
+                        total_notes_observed: 0,
+                        bucket_hits: HashMap::new(),
+                        bucket_totals: HashMap::new(),
+                    });
+                }
+                let Some(active) = st.active.as_mut() else {
+                    return ((), false);
+                };
+                if active.phase != InquiryPhase::Observing || now_ms >= active.ends_at_ms {
+                    return ((), false);
+                }
+                let keywords = PRESET_THEMES
+                    .iter()
+                    .find(|t| t.id == active.theme_id)
+                    .map_or(&[][..], |t| t.keywords);
+                let mut hits = 0usize;
+                for text in &texts_owned {
+                    if keywords.iter().any(|kw| text.contains(kw)) {
+                        hits += 1;
                     }
-                    if st.active.is_none() {
-                        let theme = &PRESET_THEMES[st.next_theme_index % PRESET_THEMES.len()];
-                        st.next_theme_index = st.next_theme_index.wrapping_add(1);
-                        st.active = Some(ActiveInquiry {
-                            theme_id: theme.id.to_string(),
-                            title: theme.title.to_string(),
-                            phase: InquiryPhase::Observing,
-                            started_at_ms: now_ms,
-                            ends_at_ms: now_ms + dur_ms,
-                            total_notes_observed: 0,
-                            bucket_hits: HashMap::new(),
-                            bucket_totals: HashMap::new(),
-                        });
-                    }
-                    let Some(active) = st.active.as_mut() else {
-                        return ((), false);
-                    };
-                    if active.phase != InquiryPhase::Observing || now_ms >= active.ends_at_ms {
-                        return ((), false);
-                    }
-                    let keywords = PRESET_THEMES
-                        .iter()
-                        .find(|t| t.id == active.theme_id)
-                        .map_or(&[][..], |t| t.keywords);
-                    let mut hits = 0usize;
-                    for text in &texts_owned {
-                        if keywords.iter().any(|kw| text.contains(kw)) {
-                            hits += 1;
-                        }
-                    }
-                    active.total_notes_observed += texts_owned.len();
-                    *active.bucket_totals.entry(bucket.clone()).or_insert(0) += texts_owned.len();
-                    *active.bucket_hits.entry(bucket.clone()).or_insert(0) += hits;
-                    ((), true)
-                })
-                .await;
+                }
+                active.total_notes_observed += texts_owned.len();
+                *active.bucket_totals.entry(bucket.clone()).or_insert(0) += texts_owned.len();
+                *active.bucket_hits.entry(bucket.clone()).or_insert(0) += hits;
+                ((), true)
+            })
+            .await;
     }
 
     pub async fn take_matured_project(&self, now_ms: i64) -> Option<ActiveInquiry> {
@@ -201,22 +193,22 @@ impl InquiryProjectStore {
             .filter(|a| a.phase == InquiryPhase::Observing && now_ms >= a.ends_at_ms)
     }
 
-    pub async fn finish_matured_project(&self, now_ms: i64) {
-        let _ =
-            self.store
-                .update(|st| {
-                    let is_due = st.active.as_ref().is_some_and(|a| {
-                        a.phase == InquiryPhase::Observing && now_ms >= a.ends_at_ms
-                    });
-                    if !is_due {
-                        return ((), false);
-                    }
-                    let mut finished = st.active.take().unwrap();
-                    finished.phase = InquiryPhase::Concluded;
-                    st.completed_count += 1;
-                    ((), true)
-                })
-                .await;
+    pub async fn finish_matured_project(&self, now_ms: i64) -> Result<bool, String> {
+        self.store
+            .update(|st| {
+                let is_due = st
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.phase == InquiryPhase::Observing && now_ms >= a.ends_at_ms);
+                if !is_due {
+                    return (false, false);
+                }
+                let mut finished = st.active.take().unwrap();
+                finished.phase = InquiryPhase::Concluded;
+                st.completed_count += 1;
+                (true, true)
+            })
+            .await
     }
 }
 
@@ -283,16 +275,20 @@ pub async fn run_inquiry_project_tick(
             min_samples,
             "inquiry_project archived without posting: insufficient samples"
         );
-        store.finish_matured_project(now_ms).await;
+        if let Err(e) = store.finish_matured_project(now_ms).await {
+            tracing::warn!(error = %e, "inquiry_project failed to archive insufficient project");
+        }
         return;
     }
 
     if !cfg.post_results.unwrap_or(true) {
-        store.finish_matured_project(now_ms).await;
+        if let Err(e) = store.finish_matured_project(now_ms).await {
+            tracing::warn!(error = %e, "inquiry_project failed to archive project");
+        }
         return;
     }
 
-    match safety_controller.check_autonomous_action(FEATURE_INQUIRY_PROJECT, None, true, &gcfg) {
+    match safety_controller.check_autonomous_action(FEATURE_INQUIRY_PROJECT, None, false, &gcfg) {
         AutonomyActionDecision::Blocked(reason) => {
             tracing::debug!(reason, "inquiry_project blocked");
             return;
@@ -332,19 +328,22 @@ pub async fn run_inquiry_project_tick(
         return;
     };
     let text = text.trim();
+    let now_ms = chrono::Utc::now().timestamp_millis();
     if text.is_empty() || text.contains('@') || text.contains("http") {
+        if let Err(e) = store.finish_matured_project(now_ms).await {
+            tracing::warn!(error = %e, "inquiry_project failed to archive invalid summary");
+        }
         return;
     }
 
     // 生成中に空気・kill switch が変わっていたら投稿せず、次回へ持ち越す。
-    let now_ms = chrono::Utc::now().timestamp_millis();
     if tl_atmosphere.is_suppressed(now_ms).await
         || !safety_controller.is_feature_enabled(FEATURE_INQUIRY_PROJECT, &gcfg)
     {
         return;
     }
     if matches!(
-        safety_controller.check_autonomous_action(FEATURE_INQUIRY_PROJECT, None, false, &gcfg),
+        safety_controller.check_autonomous_action(FEATURE_INQUIRY_PROJECT, None, true, &gcfg),
         AutonomyActionDecision::Blocked(_)
     ) {
         return;
@@ -352,13 +351,14 @@ pub async fn run_inquiry_project_tick(
 
     let note = CreateNote {
         text: Some(text.chars().take(150).collect()),
-        visibility: Some("public".to_string()),
         ..Default::default()
     };
     if let Err(e) = ctx.runtime.api.create_note(note).await {
         tracing::warn!(error = %e, "inquiry_project failed to post summary");
     } else {
-        store.finish_matured_project(now_ms).await;
+        if let Err(e) = store.finish_matured_project(now_ms).await {
+            tracing::warn!(error = %e, "inquiry_project posted but failed to record completion");
+        }
         tracing::info!(theme = %project.theme_id, "inquiry_project posted summary");
     }
 }

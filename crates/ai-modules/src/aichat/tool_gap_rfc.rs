@@ -11,7 +11,9 @@ use ai_core::ModuleContext;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::guardrails::provenance_gate::{AutonomyActionDecision, FEATURE_TOOL_GAP_RFC};
+use super::guardrails::provenance_gate::{
+    AutonomyActionDecision, AutonomySafetyController, FEATURE_TOOL_GAP_RFC,
+};
 use super::json_file_store::JsonFileStore;
 use super::module::{build_guardrail_config, AichatState};
 
@@ -237,6 +239,9 @@ pub async fn run_tool_gap_rfc_tick(
 
     let gcfg = build_guardrail_config(&ctx.runtime.config);
     if !safety_controller.is_feature_enabled(FEATURE_TOOL_GAP_RFC, &gcfg) {
+        return;
+    }
+    if AutonomySafetyController::is_dry_run(&gcfg) {
         return;
     }
 

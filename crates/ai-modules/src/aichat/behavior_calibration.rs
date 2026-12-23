@@ -169,7 +169,7 @@ impl BehaviorCalibrationStore {
     }
 
     /// 前週のパラメータへワンステップでロールバックする。
-    pub async fn rollback(&self) -> bool {
+    pub async fn rollback(&self) -> Result<bool, String> {
         self.store
             .update(|st| {
                 let Some(prev) = st.previous_params.take() else {
@@ -179,7 +179,6 @@ impl BehaviorCalibrationStore {
                 (true, true)
             })
             .await
-            .unwrap_or(false)
     }
 }
 
@@ -206,12 +205,18 @@ pub async fn run_behavior_calibration_tick(
     let rollback_marker = PathBuf::from(&ctx.runtime.config.bot.memory_dir)
         .join("aichat-behavior-calibration.rollback");
     if rollback_marker.exists() {
-        if store.rollback().await {
-            let _ = std::fs::remove_file(&rollback_marker);
-            tracing::info!("behavior_calibration rolled back by marker");
-        } else {
-            let _ = std::fs::remove_file(&rollback_marker);
-            tracing::warn!("behavior_calibration rollback marker found but no previous params");
+        match store.rollback().await {
+            Ok(true) => {
+                let _ = std::fs::remove_file(&rollback_marker);
+                tracing::info!("behavior_calibration rolled back by marker");
+            }
+            Ok(false) => {
+                let _ = std::fs::remove_file(&rollback_marker);
+                tracing::warn!("behavior_calibration rollback marker found but no previous params");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "behavior_calibration failed to persist rollback; keeping marker");
+            }
         }
         return;
     }

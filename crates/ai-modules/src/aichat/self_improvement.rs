@@ -24,6 +24,15 @@ pub(super) static GROWTH_FILE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// 一時ファイルへ書いてから rename する原子的書き込み。
 pub(super) fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    write_text_atomic_with_mode(path, content, 0o644)
+}
+
+/// 新規ファイル時のモードを指定できる原子的書き込み（既存ファイルはそのモードを維持）。
+pub(super) fn write_text_atomic_with_mode(
+    path: &Path,
+    content: &str,
+    default_mode: u32,
+) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let file_name = path
@@ -35,7 +44,7 @@ pub(super) fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
+        let mode = std::fs::metadata(path).map_or(default_mode, |m| m.permissions().mode() & 0o777);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

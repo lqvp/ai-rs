@@ -68,7 +68,9 @@ fn normalize_growth_line(line: &str) -> String {
     if digit_end > 0 {
         let rest = &trimmed[digit_end..];
         if let Some(r) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
-            return r.trim_start().to_string();
+            if r.starts_with(char::is_whitespace) {
+                return r.trim_start().to_string();
+            }
         }
     }
     trimmed.to_string()
@@ -84,13 +86,27 @@ fn resolve_growth_path(config: &ai_config::Config) -> PathBuf {
         )
 }
 
-fn save_snapshot(memory_dir: &str, content: &str) -> Result<PathBuf, String> {
+fn save_snapshot(memory_dir: &str, content: &str, mode: u32) -> Result<PathBuf, String> {
     let dir = Path::new(memory_dir).join("growth_history");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let path = dir.join(format!("aichat-growth-{stamp}.md"));
-    super::self_improvement::write_text_atomic(&path, content).map_err(|e| e.to_string())?;
+    super::self_improvement::write_text_atomic_with_mode(&path, content, mode)
+        .map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+fn growth_file_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0o600
+    }
 }
 
 pub async fn run_memory_consolidation_tick(
@@ -101,6 +117,16 @@ pub async fn run_memory_consolidation_tick(
         return;
     };
     if !cfg.enabled.unwrap_or(false) {
+        return;
+    }
+    // 自己改善で許可された送信範囲を超えないよう、自己改善が有効な場合だけ整理する。
+    if !ctx
+        .runtime
+        .config
+        .aichat_self_improvement()
+        .and_then(|c| c.enabled)
+        .unwrap_or(false)
+    {
         return;
     }
 
@@ -207,7 +233,8 @@ pub async fn run_memory_consolidation_tick(
         return;
     }
 
-    if let Err(e) = save_snapshot(&ctx.runtime.config.bot.memory_dir, &before) {
+    let snapshot_mode = growth_file_mode(&growth_path);
+    if let Err(e) = save_snapshot(&ctx.runtime.config.bot.memory_dir, &before, snapshot_mode) {
         tracing::warn!(error = %e, "memory_consolidation failed to save snapshot; aborting");
         return;
     }

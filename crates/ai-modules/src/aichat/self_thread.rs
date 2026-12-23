@@ -312,7 +312,7 @@ pub async fn run_self_thread_tick(
         return;
     }
 
-    match safety_controller.check_autonomous_action(FEATURE_SELF_THREAD, None, true, &gcfg) {
+    match safety_controller.check_autonomous_action(FEATURE_SELF_THREAD, None, false, &gcfg) {
         AutonomyActionDecision::Blocked(reason) => {
             tracing::debug!(reason, "self_thread blocked by guardrail");
             return;
@@ -404,7 +404,7 @@ pub async fn run_self_thread_tick(
             .await)
         || !safety_controller.is_feature_enabled(FEATURE_SELF_THREAD, &gcfg)
         || matches!(
-            safety_controller.check_autonomous_action(FEATURE_SELF_THREAD, None, false, &gcfg),
+            safety_controller.check_autonomous_action(FEATURE_SELF_THREAD, None, true, &gcfg),
             AutonomyActionDecision::Blocked(_)
         )
     {
