@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 pub const KAGI_EXTRACT_PAGE_SEPARATOR: &str = "\n\n<!-- kagi-extract-page-break -->\n\n";
 
+/// openai.rs がツール結果の画像を添付する user メッセージに付ける注記の先頭。
+pub const TOOL_IMAGE_NOTE_PREFIX: &str = "（システム通知: 直前のツール結果に添付された画像";
+
 const WEB_TOOL_NAMES: [&str; 7] = [
     "exa_search",
     "exa_read",
@@ -589,6 +592,11 @@ fn compact_old_image_messages(messages: &mut [OpenaiMessage], keep_images: usize
                 } if parts
                     .iter()
                     .any(|p| matches!(p, OpenaiContentPart::ImageUrl { .. }))
+                    && parts.iter().any(|p| matches!(
+                        p,
+                        OpenaiContentPart::Text { text, .. }
+                            if text.starts_with(TOOL_IMAGE_NOTE_PREFIX)
+                    ))
             )
         })
         .map(|(i, _)| i)
@@ -624,12 +632,12 @@ mod tests {
     use super::*;
     use crate::aichat::types::OpenaiImageUrl;
 
-    fn image_message(url: &str) -> OpenaiMessage {
+    fn image_message(url: &str, text: &str) -> OpenaiMessage {
         OpenaiMessage::User {
             content: OpenaiContent::Parts(vec![
                 OpenaiContentPart::Text {
                     r#type: "text".to_string(),
-                    text: "image".to_string(),
+                    text: text.to_string(),
                 },
                 OpenaiContentPart::ImageUrl {
                     r#type: "image_url".to_string(),
@@ -655,17 +663,32 @@ mod tests {
     #[test]
     fn old_image_messages_are_compacted() {
         let mut messages = vec![
-            image_message("data:image/png;base64,AAA"),
-            image_message("data:image/png;base64,BBB"),
+            image_message("data:image/png;base64,USER", "user question"),
+            image_message(
+                "data:image/png;base64,AAA",
+                &format!("{TOOL_IMAGE_NOTE_PREFIX} 1 件。"),
+            ),
+            image_message(
+                "data:image/png;base64,BBB",
+                &format!("{TOOL_IMAGE_NOTE_PREFIX} 1 件。"),
+            ),
         ];
         let compacted = compact_old_tool_messages(&mut messages, 2);
         assert_eq!(compacted, 1);
-        assert!(!has_image(&messages[0]));
-        assert!(has_image(&messages[1]));
+        assert!(has_image(&messages[0]));
+        assert!(!has_image(&messages[1]));
+        assert!(has_image(&messages[2]));
 
-        let mut messages = vec![image_message("data:image/png;base64,AAA")];
+        let mut messages = vec![
+            image_message("data:image/png;base64,USER", "user question"),
+            image_message(
+                "data:image/png;base64,AAA",
+                &format!("{TOOL_IMAGE_NOTE_PREFIX} 1 件。"),
+            ),
+        ];
         let compacted = compact_old_tool_messages(&mut messages, 1);
         assert_eq!(compacted, 1);
-        assert!(!has_image(&messages[0]));
+        assert!(has_image(&messages[0]));
+        assert!(!has_image(&messages[1]));
     }
 }

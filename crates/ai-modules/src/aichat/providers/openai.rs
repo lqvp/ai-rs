@@ -13,7 +13,7 @@ use crate::aichat::prompt_builder::{
 use crate::aichat::structured_llm::{extract_openai_content_text, strip_thinking_tags};
 use crate::aichat::tool_call_parser::{ensure_unique_tool_call_ids, parse_tool_calls_from_content};
 use crate::aichat::tool_context::{
-    canonical_tool_call_key, compact_old_tool_messages, WebToolContext,
+    canonical_tool_call_key, compact_old_tool_messages, WebToolContext, TOOL_IMAGE_NOTE_PREFIX,
 };
 use crate::aichat::tool_policy::ToolPolicy;
 use crate::aichat::tools::{
@@ -1037,10 +1037,7 @@ pub async fn gen_text_by_openai_detailed(
             }
         }
         if !round_images.is_empty() || omitted_images > 0 {
-            let mut note = format!(
-                "（システム通知: 直前のツール結果に添付された画像 {} 件。",
-                round_images.len()
-            );
+            let mut note = format!("{TOOL_IMAGE_NOTE_PREFIX} {} 件。", round_images.len());
             if omitted_images > 0 {
                 note.push_str(&format!("上限により {omitted_images} 件を省略。"));
             }

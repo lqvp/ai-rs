@@ -312,6 +312,7 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     let mut text_parts: Vec<String> = Vec::new();
     let mut non_text: Vec<serde_json::Value> = Vec::new();
     let mut images: Vec<McpImage> = Vec::new();
+    let mut omitted_notes: Vec<String> = Vec::new();
     for block in blocks {
         match block.get("type").and_then(|t| t.as_str()) {
             Some("text") => {
@@ -338,7 +339,7 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                     None
                 };
                 if let Some(reason) = omitted_reason {
-                    text_parts.push(format!("[image omitted ({reason}): {mime_type}]"));
+                    omitted_notes.push(format!("[image omitted ({reason}): {mime_type}]"));
                 } else {
                     images.push(McpImage {
                         mime_type: mime_type.clone(),
@@ -363,10 +364,20 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     if out.is_empty() {
         out = "(no content)".to_string();
     }
-    McpToolOutput {
-        text: truncate(&out, MAX_TOOL_RESULT_CHARS),
-        images,
+    if omitted_notes.is_empty() {
+        out = truncate(&out, MAX_TOOL_RESULT_CHARS);
+    } else {
+        let notes = omitted_notes.join("\n");
+        let reserve = notes.chars().count() + 1;
+        let base_limit = MAX_TOOL_RESULT_CHARS.saturating_sub(reserve);
+        let mut combined = truncate(&out, base_limit);
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&notes);
+        out = combined;
     }
+    McpToolOutput { text: out, images }
 }
 
 /// MCP ツール結果のテキスト部分 (TS formatMcpToolResult parity)
@@ -1225,6 +1236,17 @@ mod tests {
         let out = format_mcp_tool_output(&error);
         assert_eq!(out.images.len(), 0);
         assert!(out.text.starts_with("Error:"));
+
+        let long_text = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "a".repeat(MAX_TOOL_RESULT_CHARS)},
+                {"type": "image", "mimeType": "image/jpeg", "data": "A".repeat(MAX_TOOL_IMAGE_BASE64_CHARS + 1)},
+            ]
+        });
+        let out = format_mcp_tool_output(&long_text);
+        assert!(out
+            .text
+            .contains("[image omitted (size limit): image/jpeg]"));
     }
 
     #[test]
