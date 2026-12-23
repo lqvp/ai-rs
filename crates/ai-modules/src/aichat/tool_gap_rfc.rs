@@ -155,11 +155,11 @@ impl ToolGapStore {
             {
                 continue;
             }
-            if st
-                .proposals
-                .iter()
-                .any(|p| p.category == ev.category && !p.approved)
-            {
+            if st.proposals.iter().any(|p| {
+                p.category == ev.category
+                    && !p.approved
+                    && now_ms.saturating_sub(p.created_at_ms) <= 30 * 86_400_000i64
+            }) {
                 continue;
             }
             counts
@@ -265,6 +265,11 @@ pub async fn run_tool_gap_rfc_tick(
         };
 
     let rfc_body = render_draft_rfc(&category, &summaries);
+    if dry_run {
+        tracing::info!(category = %category, rfc = %rfc_body, "tool_gap_rfc dryRun: skipping write and notify");
+        return;
+    }
+
     let rfc_dir = PathBuf::from(&ctx.runtime.config.bot.memory_dir).join("tool-rfcs");
     let _ = std::fs::create_dir_all(&rfc_dir);
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -289,11 +294,6 @@ pub async fn run_tool_gap_rfc_tick(
             ((), true)
         })
         .await;
-
-    if dry_run {
-        tracing::info!(id = %rfc_id, "tool_gap_rfc dryRun: saved draft only");
-        return;
-    }
 
     if let Some(master_id) = ctx
         .runtime
@@ -326,6 +326,42 @@ pub fn resolved_reject_cooldown_days(config: &ai_config::Config) -> u64 {
         .and_then(|c| c.reject_cooldown_days)
         .unwrap_or(DEFAULT_REJECT_COOLDOWN_DAYS)
         .max(1)
+}
+
+/// ツール実行結果がエラーだった場合に、ツール名だけの安全な要約で失敗カテゴリを記録する。
+/// エラー本文やユーザー入力を含めない（RFC へ個人情報を流さないため）。
+pub async fn record_tool_gap(
+    state_ref: &Arc<Mutex<Option<AichatState>>>,
+    config: &ai_config::Config,
+    tool_name: &str,
+    result: &str,
+) {
+    if !result.starts_with("Error") {
+        return;
+    }
+    let Some(cfg) = config.aichat_tool_gap_rfc() else {
+        return;
+    };
+    if !cfg.enabled.unwrap_or(false) {
+        return;
+    }
+    let store = {
+        let guard = state_ref.lock().await;
+        guard.as_ref().map(|st| st.tool_gap_store.clone())
+    };
+    let Some(store) = store else {
+        return;
+    };
+    let window_days = cfg.window_days.unwrap_or(DEFAULT_WINDOW_DAYS);
+    let summary = format!("tool {tool_name} failed");
+    store
+        .record_gap(
+            tool_name,
+            &summary,
+            chrono::Utc::now().timestamp_millis(),
+            window_days,
+        )
+        .await;
 }
 
 #[cfg(test)]

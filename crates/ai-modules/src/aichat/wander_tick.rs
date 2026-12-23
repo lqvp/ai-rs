@@ -175,6 +175,7 @@ pub(super) async fn run_wander_tick(
         /// リモート扱いになり localOnly 絵文字が使えなくなる。
         is_remote: bool,
         text: String,
+        visibility: String,
         can_react: bool,
         can_reply: bool,
         affinity_score: i64,
@@ -279,6 +280,11 @@ pub(super) async fn run_wander_tick(
             let text = note
                 .get("text")
                 .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            let visibility = note
+                .get("visibility")
+                .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
             let reaction_count = note
@@ -417,6 +423,7 @@ pub(super) async fn run_wander_tick(
                 is_remote: host.is_some(),
                 host,
                 text,
+                visibility,
                 can_react,
                 can_reply,
                 affinity_score: entry.score,
@@ -440,11 +447,17 @@ pub(super) async fn run_wander_tick(
 
     // TL の空気感・匿名共通モチーフ・自由研究カウントを観測（個人識別子・原文は保持しない）
     {
+        // 公開投稿だけを観測する（home/followers 限定の本文を集計に混ぜない）。
         let obs_pairs: Vec<(String, String)> = prepared
             .iter()
+            .filter(|c| c.visibility == "public")
             .map(|c| (c.user_id.clone(), c.text.clone()))
             .collect();
-        let obs_texts: Vec<String> = prepared.iter().map(|c| c.text.clone()).collect();
+        let obs_texts: Vec<String> = prepared
+            .iter()
+            .filter(|c| c.visibility == "public")
+            .map(|c| c.text.clone())
+            .collect();
         let stores = {
             let guard = state_ref.lock().await;
             guard.as_ref().map(|st| {
@@ -1173,6 +1186,7 @@ pub(super) async fn run_wander_tick(
                                 &candidate.note_id,
                                 &candidate.user_id,
                                 &candidate.text,
+                                &candidate.visibility,
                                 false,
                                 now_bm,
                                 ttl_days,
@@ -1186,6 +1200,7 @@ pub(super) async fn run_wander_tick(
                                 note_id: &candidate.note_id,
                                 user_id: &candidate.user_id,
                                 text: &candidate.text,
+                                visibility: &candidate.visibility,
                                 has_cw: false,
                                 now_ms: now_bm,
                             },
@@ -1698,10 +1713,25 @@ pub(super) async fn run_wander_tick(
         false
     } else if let Some(post) = &decision.post {
         let wander_cfg = ctx.runtime.config.aichat_wander();
-        let cooldown_min = wander_cfg
+        let calibration = {
+            let store = {
+                let guard = state_ref.lock().await;
+                guard
+                    .as_ref()
+                    .map(|st| st.behavior_calibration_store.clone())
+            };
+            match store {
+                Some(store) => store.params().await,
+                None => super::behavior_calibration::CalibrationParams::default(),
+            }
+        };
+        let base_cooldown_min = wander_cfg
             .and_then(|c| c.post_cooldown_minutes)
             .unwrap_or(120)
             .max(0);
+        let cooldown_min = ((base_cooldown_min as f64) * calibration.post_cooldown_multiplier)
+            .round()
+            .max(0.0) as i64;
         let base_prob = wander_cfg
             .and_then(|c| c.post_probability)
             .unwrap_or(0.25)
@@ -1737,6 +1767,11 @@ pub(super) async fn run_wander_tick(
             daily_mood.energy,
             hour,
         );
+        let scaled_prob = if daily_mood.energy < 0.5 {
+            (scaled_prob * calibration.low_energy_restraint_scale).clamp(0.0, 0.5)
+        } else {
+            scaled_prob
+        };
         // poll は allowPoll に加えて日次上限 (TS maxPollsPerDay parity)
         let today = chrono::Utc::now()
             .with_timezone(&chrono_tz::Asia::Tokyo)
@@ -1809,13 +1844,36 @@ pub(super) async fn run_wander_tick(
                 None => (true, false),
             };
             let tl_suppressed = {
+                let tl_gate_enabled = ctx
+                    .runtime
+                    .config
+                    .aichat_tl_atmosphere()
+                    .and_then(|c| c.enabled)
+                    .unwrap_or(false);
                 let tl_store = {
                     let guard = state_ref.lock().await;
                     guard.as_ref().map(|st| st.tl_atmosphere_store.clone())
                 };
-                match tl_store {
-                    Some(s) => s.is_suppressed(chrono::Utc::now().timestamp_millis()).await,
-                    None => false,
+                if tl_gate_enabled {
+                    let feature_ok = {
+                        let guard = state_ref.lock().await;
+                        guard.as_ref().is_none_or(|st| {
+                            st.safety_controller.is_feature_enabled(
+                                super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
+                                &guardrail_config,
+                            )
+                        })
+                    };
+                    if feature_ok {
+                        match tl_store {
+                            Some(s) => s.is_suppressed(chrono::Utc::now().timestamp_millis()).await,
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
             };
             if post_allowed && !post_dry_run && !tl_suppressed {
@@ -1863,6 +1921,7 @@ pub(super) async fn run_wander_tick(
                                     &st_store,
                                     &created_note.id,
                                     &post.text,
+                                    created_note.visibility.as_deref().unwrap_or("home"),
                                     cal.self_thread_probability_scale,
                                 )
                                 .await;

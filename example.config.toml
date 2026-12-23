@@ -209,6 +209,7 @@ poll = true
 # enabled = false
 # intervalHours = 24
 # sendToMaster = false
+# outputPath = "data/aichat-ops-digest.md"
 
 [aichat.memoryConsolidation]
 # enabled = false
@@ -233,6 +234,7 @@ poll = true
 # enabled = false
 # intervalDays = 7
 # maxDeltaRatio = 0.15
+# 前週値へ戻すときは memoryDir/aichat-behavior-calibration.rollback を作成する
 
 [earthquakeWarning]
 # enabled = true

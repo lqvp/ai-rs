@@ -42,6 +42,20 @@ TS 版 `src/modules/registry.ts` に登録されている 33 モジュールは�
 | `info` | 稼働情報・master 向け詳細診断 | Node 固有指標の代わりに RSS/ホストメモリ/load average/DB/モジュール状態を返す |
 | `update-checker` | 新リリース通知 | 監視対象は `lqvp/ai` ではなく `lqvp/ai-rs` のリリース系列 |
 
+### ai-rs 独自の自律行動 (ADR 0007)
+
+TypeScript 版に対応実装がない ai-rs 独自の追加として、9 モジュールの自律行動群を搭載している。いずれも既定 `enabled = false`、個別 feature flag、`dryRun`、`.stop` kill switch で制御する。
+
+- `profile_mood`: プロフィールのカスタムフィールド 1 枠だけを日次気分に連動して更新（名前・アイコン・バイオは不変）
+- `self_thread`: 独り言への自己リプを低確率・最大 1 階層で追加（元投稿の公開範囲を継承）
+- `tl_atmosphere`: 公開 TL の空気を検知して投稿を一時抑制し、匿名集計からお題 poll を生成
+- `bookmark_curation`: 公開ブックマークを隔離保存し、public 投稿だけを公開クリップ・熟成シードに使う
+- `ops_digest`: 数値のみの運用・安全ダイジェストを master へ通知
+- `memory_consolidation`: 成長メモを深夜に整理（ロック・原子的書き込み・差分ガード付き）
+- `inquiry_project`: 公開 TL の全体語彙カウントだけを週単位で観測
+- `tool_gap_rfc`: ツール失敗カテゴリからプラグイン試作 RFC を生成（自動適用なし）
+- `behavior_calibration`: 衛生指標から投稿クールダウン等をクランプ範囲内で週次調整
+
 ## 内部アーキテクチャの主な違い
 
 | 領域 | TypeScript 版 | Rust 版 |

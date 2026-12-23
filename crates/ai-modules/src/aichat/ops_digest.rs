@@ -147,6 +147,11 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
         calibration_summary: cal_summary,
     });
 
+    if dry_run {
+        tracing::info!(report = %report, "ops_digest dryRun: skipping write and notify");
+        return;
+    }
+
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -154,8 +159,8 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
         tracing::warn!(error = %e, "ops_digest failed to write report");
     }
 
-    if dry_run || !cfg.send_to_master.unwrap_or(false) {
-        tracing::info!(path = %output_path.display(), dry_run, "ops_digest written");
+    if !cfg.send_to_master.unwrap_or(false) {
+        tracing::info!(path = %output_path.display(), "ops_digest written");
         return;
     }
 

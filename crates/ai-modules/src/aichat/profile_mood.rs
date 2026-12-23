@@ -120,7 +120,8 @@ pub fn merge_profile_field(
     }
     if !replaced {
         if out.len() >= MAX_MISSKEY_FIELDS {
-            out.truncate(MAX_MISSKEY_FIELDS - 1);
+            // 既存フィールドを黙って削らない。空きがない場合は更新を諦める。
+            return out;
         }
         out.push(serde_json::json!({ "name": field_name, "value": field_value }));
     }
@@ -216,6 +217,16 @@ pub async fn run_profile_mood_tick(
     };
 
     let merged = merge_profile_field(&existing_fields, field_name, &next_value);
+    if !merged.iter().any(|f| {
+        f.get("name").and_then(|v| v.as_str()) == Some(field_name)
+            && f.get("value").and_then(|v| v.as_str()) == Some(next_value.as_str())
+    }) {
+        tracing::info!(
+            field = field_name,
+            "profile_mood skipped: no free field slot"
+        );
+        return;
+    }
     if let Err(e) = ctx
         .runtime
         .api
@@ -256,7 +267,9 @@ mod tests {
         ];
         let merged = merge_profile_field(&existing, "いまの調子", "元気");
         assert_eq!(merged.len(), 4);
-        assert_eq!(merged[3]["name"], "いまの調子");
+        // 既存4枠を削らず、空きが無いので追加しない
+        assert_eq!(merged[3]["name"], "d");
+        assert_eq!(merged[3]["value"], "4");
     }
 
     #[test]

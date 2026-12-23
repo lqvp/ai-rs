@@ -171,17 +171,39 @@ impl BookmarkCurationStore {
         self.store.load().await.unwrap_or_default()
     }
 
+    /// TTL を過ぎた隔離項目・熟成シード・クリップのユーザー冷却を剪定する。
+    pub async fn prune_expired(&self, now_ms: i64, ttl_days: u64) {
+        let ttl_ms = (ttl_days.max(1) as i64) * 86_400_000;
+        let user_retention_ms = 90 * 86_400_000i64;
+        let _ = self
+            .store
+            .update(|st| {
+                let before = st.inbox.len() + st.thought_seeds.len() + st.clip_user_last_at.len();
+                st.inbox
+                    .retain(|b| now_ms.saturating_sub(b.saved_at_ms) <= ttl_ms);
+                st.thought_seeds
+                    .retain(|s| now_ms.saturating_sub(s.created_at_ms) <= ttl_ms);
+                st.clip_user_last_at
+                    .retain(|_, last| now_ms.saturating_sub(*last) <= user_retention_ms);
+                let after = st.inbox.len() + st.thought_seeds.len() + st.clip_user_last_at.len();
+                ((), after != before)
+            })
+            .await;
+    }
+
     /// `wander` ブックマーク成功時に T3 隔離キューへ記録する（TTL 自動剪定）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_bookmark(
         &self,
         note_id: &str,
         user_id: &str,
         text: &str,
+        visibility: &str,
         has_cw: bool,
         now_ms: i64,
         ttl_days: u64,
     ) {
-        if !is_safe_for_curation(text, has_cw) {
+        if visibility != "public" || !is_safe_for_curation(text, has_cw) {
             return;
         }
         let ttl_ms = (ttl_days.max(1) as i64) * 86_400_000;
@@ -236,6 +258,7 @@ pub struct ClipCandidate<'a> {
     pub note_id: &'a str,
     pub user_id: &'a str,
     pub text: &'a str,
+    pub visibility: &'a str,
     pub has_cw: bool,
     pub now_ms: i64,
 }
@@ -253,9 +276,12 @@ pub async fn maybe_add_to_public_clip(
     if !cfg.enabled.unwrap_or(false) || !cfg.clip_enabled.unwrap_or(false) {
         return;
     }
-    if !is_safe_for_curation(cand.text, cand.has_cw) {
+    if cand.visibility != "public" || !is_safe_for_curation(cand.text, cand.has_cw) {
         return;
     }
+    store
+        .prune_expired(cand.now_ms, cfg.ttl_days.unwrap_or(DEFAULT_TTL_DAYS))
+        .await;
     let note_id = cand.note_id;
     let user_id = cand.user_id;
     let now_ms = cand.now_ms;
@@ -316,7 +342,17 @@ pub async fn maybe_add_to_public_clip(
         existing
     } else {
         match resolve_or_create_clip(ctx, clip_name).await {
-            Some(id) => id,
+            Some(id) => {
+                let cid = id.clone();
+                let _ = store
+                    .store
+                    .update(|s| {
+                        s.clip_id = Some(cid);
+                        ((), true)
+                    })
+                    .await;
+                id
+            }
             None => return,
         }
     };
@@ -431,6 +467,7 @@ pub async fn run_bookmark_maturation_tick(
     let min_sources = cfg.min_sources.unwrap_or(DEFAULT_MIN_SOURCES).max(2);
     let ttl_days = cfg.ttl_days.unwrap_or(DEFAULT_TTL_DAYS).max(1);
 
+    store.prune_expired(now_ms, ttl_days).await;
     let st = store.load().await;
     if now_ms.saturating_sub(st.last_maturation_at_ms) < 20 * 3_600_000 {
         return;
@@ -464,7 +501,28 @@ pub async fn run_bookmark_maturation_tick(
         AutonomyActionDecision::Allowed { dry_run: false } => {}
     }
 
-    let batch: Vec<QuarantinedBookmark> = eligible.into_iter().take(6).collect();
+    // 実際に LLM へ渡す batch でも異なるユーザーが min_sources 人以上になるようにする。
+    let mut batch: Vec<QuarantinedBookmark> = Vec::new();
+    let mut batch_users: HashSet<String> = HashSet::new();
+    for item in &eligible {
+        if batch_users.insert(item.user_id.clone()) {
+            batch.push(item.clone());
+        }
+        if batch.len() >= 6 {
+            break;
+        }
+    }
+    if batch_users.len() < min_sources {
+        return;
+    }
+    for item in &eligible {
+        if batch.len() >= 6 {
+            break;
+        }
+        if !batch.iter().any(|b| b.note_id == item.note_id) {
+            batch.push(item.clone());
+        }
+    }
     let snippets = batch
         .iter()
         .enumerate()
@@ -568,5 +626,43 @@ mod tests {
             "温かいほうじ茶を淹れてひと休み",
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn record_bookmark_accepts_only_public_visibility() {
+        let path = std::env::temp_dir().join(format!(
+            "ai-rs-bookmark-vis-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let store = BookmarkCurationStore::new(path.clone());
+        let now = 1_700_000_000_000i64;
+        store
+            .record_bookmark(
+                "n1",
+                "u1",
+                "温かいお茶を飲んで一息ついた",
+                "home",
+                false,
+                now,
+                14,
+            )
+            .await;
+        assert!(store.load().await.inbox.is_empty());
+        store
+            .record_bookmark(
+                "n2",
+                "u1",
+                "温かいお茶を飲んで一息ついた",
+                "public",
+                false,
+                now,
+                14,
+            )
+            .await;
+        assert_eq!(store.load().await.inbox.len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -680,10 +680,23 @@ impl Module for AichatModule {
                             let llm_guard = state.llm_guard.clone();
                             let safety_controller = state.safety_controller.clone();
                             let tl_atmosphere = state.tl_atmosphere_store.clone();
+                            let bookmark_store = state.bookmark_curation_store.clone();
                             drop(guard);
-                            if tl_atmosphere
-                                .is_suppressed(chrono::Utc::now().timestamp_millis())
-                                .await
+                            let tl_gate_enabled = ctx2
+                                .runtime
+                                .config
+                                .aichat_tl_atmosphere()
+                                .and_then(|c| c.enabled)
+                                .unwrap_or(false);
+                            let gcfg = build_guardrail_config(&ctx2.runtime.config);
+                            if tl_gate_enabled
+                                && safety_controller.is_feature_enabled(
+                                    super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
+                                    &gcfg,
+                                )
+                                && tl_atmosphere
+                                    .is_suppressed(chrono::Utc::now().timestamp_millis())
+                                    .await
                             {
                                 tracing::info!("auto-note suppressed by tl_atmosphere");
                                 return;
@@ -692,6 +705,7 @@ impl Module for AichatModule {
                                 &ctx2,
                                 &llm_guard,
                                 &safety_controller,
+                                Some(bookmark_store),
                             )
                             .await;
                         }

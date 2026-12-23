@@ -27,8 +27,25 @@ const CANDIDATE_TTL_MS: i64 = 18 * 60 * 60 * 1000;
 pub struct PendingSelfThread {
     pub note_id: String,
     pub original_text: String,
+    /// 元投稿の公開範囲。返信でも同じ公開範囲を継承する。
+    #[serde(default = "default_self_thread_visibility")]
+    pub visibility: String,
     pub created_at_ms: i64,
     pub fire_after_ms: i64,
+    /// 失敗時の再試行回数。
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+fn default_self_thread_visibility() -> String {
+    "home".to_string()
+}
+
+fn normalize_self_thread_visibility(raw: &str) -> String {
+    match raw {
+        "public" | "home" | "followers" => raw.to_string(),
+        _ => "home".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -51,6 +68,7 @@ pub struct SelfThreadStore {
 pub struct EnqueueParams<'a> {
     pub note_id: &'a str,
     pub text: &'a str,
+    pub visibility: &'a str,
     pub now_ms: i64,
     pub probability: f64,
     pub min_delay_min: u64,
@@ -91,8 +109,10 @@ impl SelfThreadStore {
         let entry = PendingSelfThread {
             note_id: params.note_id.to_string(),
             original_text: params.text.chars().take(400).collect(),
+            visibility: normalize_self_thread_visibility(params.visibility),
             created_at_ms: params.now_ms,
             fire_after_ms,
+            attempts: 0,
         };
         let note_id_owned = params.note_id.to_string();
         self.store
@@ -122,18 +142,62 @@ impl SelfThreadStore {
                     return (None, true);
                 };
                 let item = st.pending.remove(idx);
-                if !st.completed_note_ids.contains(&item.note_id) {
-                    st.completed_note_ids.push(item.note_id.clone());
-                    if st.completed_note_ids.len() > 100 {
-                        let excess = st.completed_note_ids.len() - 100;
-                        st.completed_note_ids.drain(0..excess);
-                    }
-                }
                 (Some(item), true)
             })
             .await
             .ok()
             .flatten()
+    }
+
+    pub async fn has_due(&self, now_ms: i64) -> bool {
+        let st = self.load().await;
+        st.pending.iter().any(|p| {
+            p.fire_after_ms <= now_ms && now_ms.saturating_sub(p.created_at_ms) <= CANDIDATE_TTL_MS
+        })
+    }
+
+    pub async fn mark_completed(&self, note_id: &str) {
+        let note_id = note_id.to_string();
+        let _ = self
+            .store
+            .update(|st| {
+                if !st.completed_note_ids.contains(&note_id) {
+                    st.completed_note_ids.push(note_id.clone());
+                    if st.completed_note_ids.len() > 100 {
+                        let excess = st.completed_note_ids.len() - 100;
+                        st.completed_note_ids.drain(0..excess);
+                    }
+                }
+                ((), true)
+            })
+            .await;
+    }
+
+    /// 失敗した候補を遅延付きで戻す。上限回数に達したら false を返す。
+    pub async fn requeue(&self, item: PendingSelfThread, now_ms: i64, delay_ms: i64) -> bool {
+        let mut item = item;
+        item.attempts = item.attempts.saturating_add(1);
+        if item.attempts >= 3 {
+            return false;
+        }
+        item.created_at_ms = now_ms;
+        item.fire_after_ms = now_ms + delay_ms;
+        self.store
+            .update(|st| {
+                if st.completed_note_ids.contains(&item.note_id)
+                    || st.pending.iter().any(|p| p.note_id == item.note_id)
+                {
+                    return (false, false);
+                }
+                st.pending.push(item.clone());
+                if st.pending.len() > MAX_PENDING_CANDIDATES {
+                    let excess = st.pending.len() - MAX_PENDING_CANDIDATES;
+                    st.pending.drain(0..excess);
+                }
+                (true, true)
+            })
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -161,6 +225,7 @@ pub async fn enqueue_from_post(
     store: &SelfThreadStore,
     note_id: &str,
     text: &str,
+    visibility: &str,
     calibration_scale: f64,
 ) {
     let Some(cfg) = ctx.runtime.config.aichat_self_thread() else {
@@ -182,6 +247,7 @@ pub async fn enqueue_from_post(
         .maybe_enqueue(&EnqueueParams {
             note_id,
             text,
+            visibility,
             now_ms,
             probability: prob,
             min_delay_min: min_delay,
@@ -203,7 +269,7 @@ pub async fn run_self_thread_tick(
         return;
     }
 
-    let (store, safety_controller, llm_guard) = {
+    let (store, safety_controller, llm_guard, tl_atmosphere) = {
         let guard = state_ref.lock().await;
         let Some(state) = guard.as_ref() else {
             return;
@@ -212,6 +278,7 @@ pub async fn run_self_thread_tick(
             state.self_thread_store.clone(),
             state.safety_controller.clone(),
             state.llm_guard.clone(),
+            state.tl_atmosphere_store.clone(),
         )
     };
 
@@ -221,23 +288,10 @@ pub async fn run_self_thread_tick(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let Some(candidate) = store.pop_due(now_ms).await else {
+    if tl_atmosphere.is_suppressed(now_ms).await {
         return;
-    };
-
-    // 他人からの返信がすでに付いている場合は割り込まずスキップする。
-    let children = ctx
-        .runtime
-        .api
-        .api::<Vec<serde_json::Value>>(
-            "notes/children",
-            &serde_json::json!({ "noteId": candidate.note_id, "limit": 5 }),
-            true,
-        )
-        .await
-        .unwrap_or_default();
-    if !children.is_empty() {
-        tracing::debug!(note_id = %candidate.note_id, "self_thread skipped: replies exist");
+    }
+    if !store.has_due(now_ms).await {
         return;
     }
 
@@ -247,13 +301,40 @@ pub async fn run_self_thread_tick(
             return;
         }
         AutonomyActionDecision::Allowed { dry_run: true } => {
-            tracing::info!(
-                note_id = %candidate.note_id,
-                "self_thread dryRun: skipping reply generation"
-            );
+            tracing::info!("self_thread dryRun: skipping without consuming candidates");
             return;
         }
         AutonomyActionDecision::Allowed { dry_run: false } => {}
+    }
+
+    let Some(candidate) = store.pop_due(now_ms).await else {
+        return;
+    };
+
+    // 他人からの返信がすでに付いている場合は割り込まずスキップする。
+    let children = match ctx
+        .runtime
+        .api
+        .api::<Vec<serde_json::Value>>(
+            "notes/children",
+            &serde_json::json!({ "noteId": candidate.note_id, "limit": 5 }),
+            true,
+        )
+        .await
+    {
+        Ok(children) => children,
+        Err(e) => {
+            tracing::warn!(error = %e, note_id = %candidate.note_id, "self_thread failed to fetch children; skipping");
+            if !store.requeue(candidate, now_ms, 30 * 60_000).await {
+                tracing::debug!("self_thread retry limit reached");
+            }
+            return;
+        }
+    };
+    if !children.is_empty() {
+        tracing::debug!(note_id = %candidate.note_id, "self_thread skipped: replies exist");
+        store.mark_completed(&candidate.note_id).await;
+        return;
     }
 
     let prompt = format!(
@@ -282,6 +363,9 @@ pub async fn run_self_thread_tick(
         turn_notice: None,
     };
     let Some(text) = gen_simple_text(ctx, &llm_guard, &ai_chat).await else {
+        if !store.requeue(candidate, now_ms, 30 * 60_000).await {
+            tracing::debug!("self_thread retry limit reached");
+        }
         return;
     };
     let text = text.trim();
@@ -290,18 +374,25 @@ pub async fn run_self_thread_tick(
         || text.contains("http://")
         || text.contains("https://")
     {
+        if !store.requeue(candidate, now_ms, 30 * 60_000).await {
+            tracing::debug!("self_thread retry limit reached");
+        }
         return;
     }
 
     let note = CreateNote {
         text: Some(text.chars().take(120).collect()),
         reply_id: Some(candidate.note_id.clone()),
-        visibility: Some("public".to_string()),
+        visibility: Some(candidate.visibility.clone()),
         ..Default::default()
     };
     if let Err(e) = ctx.runtime.api.create_note(note).await {
         tracing::warn!(error = %e, "self_thread failed to post reply");
+        if !store.requeue(candidate, now_ms, 30 * 60_000).await {
+            tracing::debug!("self_thread retry limit reached");
+        }
     } else {
+        store.mark_completed(&candidate.note_id).await;
         tracing::info!(note_id = %candidate.note_id, "self_thread posted follow-up");
     }
 }
@@ -331,6 +422,7 @@ mod tests {
             .maybe_enqueue(&EnqueueParams {
                 note_id: "n1",
                 text: "お茶いれる",
+                visibility: "public",
                 now_ms: noon_jst,
                 probability: 0.2,
                 min_delay_min: 5,
@@ -343,11 +435,13 @@ mod tests {
         assert!(store.pop_due(noon_jst + 60_000).await.is_none());
         let popped = store.pop_due(noon_jst + 6 * 60_000).await;
         assert_eq!(popped.map(|x| x.note_id), Some("n1".to_string()));
+        store.mark_completed("n1").await;
         // 同じ note_id は再登録されない
         let dup = store
             .maybe_enqueue(&EnqueueParams {
                 note_id: "n1",
                 text: "お茶いれる",
+                visibility: "public",
                 now_ms: noon_jst,
                 probability: 0.2,
                 min_delay_min: 5,
@@ -371,5 +465,13 @@ mod tests {
             .with_timezone(&chrono_tz::Asia::Tokyo);
         assert_eq!(chrono::Timelike::hour(&dt), 7);
         assert_eq!(chrono::Timelike::minute(&dt), 30);
+    }
+
+    #[test]
+    fn visibility_is_inherited_and_unknown_defaults_home() {
+        assert_eq!(normalize_self_thread_visibility("public"), "public");
+        assert_eq!(normalize_self_thread_visibility("home"), "home");
+        assert_eq!(normalize_self_thread_visibility("followers"), "followers");
+        assert_eq!(normalize_self_thread_visibility("specified"), "home");
     }
 }

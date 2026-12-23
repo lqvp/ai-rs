@@ -70,6 +70,7 @@ pub async fn run_auto_note(
     ctx: &ModuleContext,
     guard: &Arc<LlmUsageGuard>,
     safety_controller: &Arc<AutonomySafetyController>,
+    bookmark_store: Option<super::bookmark_curation::BookmarkCurationStore>,
 ) {
     let config = &ctx.runtime.config;
     let gate_config = super::auto_note::AutoNoteConfig {
@@ -99,7 +100,7 @@ pub async fn run_auto_note(
     };
     let (api_url, api_key) = resolve_llm(config);
     let requires_key = api_url.starts_with("https://api.openai.com");
-    let prompt = match super::auto_note::evaluate_auto_note_gate(
+    let mut prompt = match super::auto_note::evaluate_auto_note_gate(
         &gate_config,
         requires_key,
         !api_key.is_empty(),
@@ -113,6 +114,27 @@ pub async fn run_auto_note(
 
     if !guardrail_allows(safety_controller, "autoNote", ctx) {
         return;
+    }
+
+    // ブックマーク熟成で得た隔離シードがあれば、次の独り言の材料として1件だけ使う。
+    if let Some(store) = bookmark_store {
+        if config
+            .aichat_bookmark_curation()
+            .and_then(|c| c.enabled)
+            .unwrap_or(false)
+        {
+            let ttl_days = config
+                .aichat_bookmark_curation()
+                .and_then(|c| c.ttl_days)
+                .unwrap_or(14);
+            if let Some(seed) = store
+                .take_unused_seed(chrono::Utc::now().timestamp_millis(), ttl_days)
+                .await
+            {
+                prompt.push_str("\n\n[最近の気づきメモ]\n");
+                prompt.push_str(&seed.draft_thought);
+            }
+        }
     }
 
     let ai_chat = AiChat {

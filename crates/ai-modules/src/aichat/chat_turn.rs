@@ -638,6 +638,8 @@ impl AichatModule {
         let note_id_for_exec = msg.id.clone();
         let is_chat_for_exec = msg.is_chat;
         let api_for_presence = ctx.runtime.api.clone();
+        let tool_gap_state_for_misskey = self.state.clone();
+        let tool_gap_config_for_misskey = ctx.runtime.config.clone();
         let misskey_exec = move |name: &str, arguments: &str| {
             let api = api_for_exec.clone();
             let name = name.to_string();
@@ -653,6 +655,8 @@ impl AichatModule {
             let note_id2 = note_id_for_exec.clone();
             let api2 = api_for_presence.clone();
             let server_host = server_host_for_exec.clone();
+            let tool_gap_state = tool_gap_state_for_misskey.clone();
+            let tool_gap_config = tool_gap_config_for_misskey.clone();
             let fut = async move {
                 // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
                 presence
@@ -717,6 +721,13 @@ impl AichatModule {
                             .await;
                     }
                 }
+                super::tool_gap_rfc::record_tool_gap(
+                    &tool_gap_state,
+                    &tool_gap_config,
+                    &name,
+                    &result,
+                )
+                .await;
                 result
             };
             Box::pin(fut)
@@ -746,10 +757,14 @@ impl AichatModule {
                 let store = store.clone();
                 let affinity = affinity.clone();
                 let sink = private_memory_sink.clone();
+                let tool_gap_state = self.state.clone();
+                let tool_gap_config = ctx.runtime.config.clone();
                 let closure_inner = move |name: &str, arguments: &str| {
                     let store = store.clone();
                     let affinity = affinity.clone();
                     let sink = sink.clone();
+                    let tool_gap_state = tool_gap_state.clone();
+                    let tool_gap_config = tool_gap_config.clone();
                     let name = name.to_string();
                     let arguments = arguments.to_string();
                     let fut = async move {
@@ -805,7 +820,7 @@ impl AichatModule {
                                 false
                             }
                         };
-                        super::memory::memory_tools::execute_memory_tool_call(
+                        let result = super::memory::memory_tools::execute_memory_tool_call(
                             &call,
                             &store,
                             resolve_fut,
@@ -821,7 +836,15 @@ impl AichatModule {
                             },
                             now,
                         )
-                        .await
+                        .await;
+                        super::tool_gap_rfc::record_tool_gap(
+                            &tool_gap_state,
+                            &tool_gap_config,
+                            &name,
+                            &result,
+                        )
+                        .await;
+                        result
                     };
                     Box::pin(fut)
                         as std::pin::Pin<
@@ -842,11 +865,13 @@ impl AichatModule {
         let subagent_ctx = ctx.clone();
         let subagent_msg = msg.clone();
         let subagent_state = self.state.clone();
+        let tool_gap_config_for_capability = ctx.runtime.config.clone();
         let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
             let rt = rt.clone();
             let subagent_ctx = subagent_ctx.clone();
             let subagent_msg = subagent_msg.clone();
             let subagent_state = subagent_state.clone();
+            let tool_gap_config = tool_gap_config_for_capability.clone();
             Box::new(move |name: &str, args: &str| {
                 let rt = rt.clone();
                 let name = name.to_string();
@@ -854,17 +879,27 @@ impl AichatModule {
                 let subagent_ctx = subagent_ctx.clone();
                 let subagent_msg = subagent_msg.clone();
                 let subagent_state = subagent_state.clone();
+                let tool_gap_config = tool_gap_config.clone();
                 Box::pin(async move {
-                    if name == super::subagent::SUBAGENT_TOOL_START {
-                        return super::subagent::start_subagent(
+                    let result = if name == super::subagent::SUBAGENT_TOOL_START {
+                        super::subagent::start_subagent(
                             &subagent_ctx,
                             &subagent_msg,
                             &args,
                             &subagent_state,
                         )
-                        .await;
-                    }
-                    rt.execute(&name, &args).await
+                        .await
+                    } else {
+                        rt.execute(&name, &args).await
+                    };
+                    super::tool_gap_rfc::record_tool_gap(
+                        &subagent_state,
+                        &tool_gap_config,
+                        &name,
+                        &result,
+                    )
+                    .await;
+                    result
                 })
                     as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
             }) as Box<CapExec>

@@ -116,6 +116,7 @@ pub async fn run_memory_consolidation_tick(
     }
 
     let growth_path = resolve_growth_path(&ctx.runtime.config);
+    let _growth_guard = super::self_improvement::GROWTH_FILE_LOCK.lock().await;
     let Ok(before) = std::fs::read_to_string(&growth_path) else {
         return;
     };
@@ -186,7 +187,8 @@ pub async fn run_memory_consolidation_tick(
         tracing::warn!(error = %e, "memory_consolidation failed to save snapshot; aborting");
         return;
     }
-    if let Err(e) = std::fs::write(&growth_path, format!("{after}\n")) {
+    if let Err(e) = super::self_improvement::write_text_atomic(&growth_path, &format!("{after}\n"))
+    {
         tracing::warn!(error = %e, "memory_consolidation failed to write updated growth note");
         return;
     }

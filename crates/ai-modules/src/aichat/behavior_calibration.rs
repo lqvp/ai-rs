@@ -185,9 +185,6 @@ pub async fn run_behavior_calibration_tick(
     let Some(cfg) = ctx.runtime.config.aichat_behavior_calibration() else {
         return;
     };
-    if !cfg.enabled.unwrap_or(false) {
-        return;
-    }
 
     let (store, safety_controller) = {
         let guard = state_ref.lock().await;
@@ -199,6 +196,23 @@ pub async fn run_behavior_calibration_tick(
             state.safety_controller.clone(),
         )
     };
+
+    // 運用者が置いたマーカーファイルで前週値へワンステップ戻す（機能の有効/無効に関わらず実行）。
+    let rollback_marker = PathBuf::from(&ctx.runtime.config.bot.memory_dir)
+        .join("aichat-behavior-calibration.rollback");
+    if rollback_marker.exists() {
+        if store.rollback().await {
+            let _ = std::fs::remove_file(&rollback_marker);
+            tracing::info!("behavior_calibration rolled back by marker");
+        } else {
+            tracing::warn!("behavior_calibration rollback marker found but no previous params");
+        }
+        return;
+    }
+
+    if !cfg.enabled.unwrap_or(false) {
+        return;
+    }
 
     let gcfg = build_guardrail_config(&ctx.runtime.config);
     if !safety_controller.is_feature_enabled(FEATURE_BEHAVIOR_CALIBRATION, &gcfg) {
