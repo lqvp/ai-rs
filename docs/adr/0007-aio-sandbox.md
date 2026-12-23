@@ -34,14 +34,16 @@ OSS のエージェント向けサンドボックスを比較した。
      - `browser_navigate`、`browser_get_markdown`、`browser_get_text`、`browser_read_links`、`browser_screenshot`
    - `allowNonMaster = false`、`allowInThirdPartyContext = false`、`maxToolsPerServer = 32` を維持する。
 2. **定期実行はホスト cron に移す**
-   - ホスト stick の `m` の crontab に `*/15 * * * * docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py >> /home/m/ai/agent-workspace/run/ping_cron.log 2>&1` を登録する。
+   - ホスト stick の `m` の crontab に `*/15 * * * * docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py >> /home/m/ai/logs/ping_cron.log 2>&1` を登録する。
+   - ログは sandbox から書き換えられないホスト側の `/home/m/ai/logs/` に置く。共有ワークスペース内に置くと、sandbox がシンボリックリンクに差し替えることで cron ユーザーに別のファイルへ追記させられる。
    - bot は `scripts/` に単発スクリプトを置き、定期実行は `/workspace/REQUESTS.md` でホスト側に依頼する。
 3. **ワークスペースの共有権限を調整する**
    - ai-rs は uid 65532、AIO Sandbox の実行ユーザーは `gem` (uid 1000) なので、`agent-workspace` を `chmod -R a+rwX` で両者から読み書きできるようにする。秘密情報は置かない。
 4. **旧 agent-toolbox は本番 compose から外す**
    - `tools/agent-toolbox/` のコードは比較とロールバックのために残す。README に移行済みの注記を入れる。
 5. **ai-rs の ToolPolicy を AIO の読み取りツールに対応させる**
-   - `sandbox_get_context`、`sandbox_get_packages`、`sandbox_convert_to_markdown` を read-only かつ parallel-safe として扱う。
+   - `sandbox_get_context`、`sandbox_get_packages`、`sandbox_convert_to_markdown` を read-only として扱う。
+   - これらはサンドボックスの状態に依存し、同じ応答内の書き込みで結果が変わるため parallel-safe にはせず、呼び出し順を保って直列実行する。
    - `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations`、`sandbox_str_replace_editor` は write 扱いのままにする。
 
 ## 代替案
@@ -59,11 +61,12 @@ OSS のエージェント向けサンドボックスを比較した。
 - イメージは約 3.6GB (77 レイヤ) で、旧 agent-toolbox (178MB) より大きい。stick は 61GB RAM、151GB 空きなので許容する。
 - bot は `sudo apt-get` で追加パッケージを入れられるが、コンテナ再作成で消える。恒久的に必要なものはカスタムイメージに追加する。
 - ワークスペースは 2 つの uid から読み書きできるよう `a+rwX` にする。秘密情報を置かない前提を維持する。
+- cron のログ出力先は共有ワークスペースの外 (`/home/m/ai/logs/`) に置き、sandbox からシンボリックリンクに差し替えられないようにする。
 - ai-rs の ToolPolicy 変更は次回のイメージデプロイで反映される。それまでは AIO のツールが write 扱い (1回の応答で2回まで) になる。
 
 ## 運用
 
 - 切り替え手順: バックアップを取る、compose のサービスを置換する、`.env` に `AIO_SANDBOX_API_KEY` を追加する、`config.toml` の MCP サーバーを置換する、ワークスペースを `chmod -R a+rwX` する、`docker compose up -d --remove-orphans` を実行する、`docker logs ai-app-1` と `aio-sandbox` の health を確認する。
-- ロールバック: `docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻し、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。
+- ロールバック: `crontab -l | grep -v 'scripts/ping_once.py' | crontab -` でホスト cron の登録を外し、`docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻して、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。定期計測は旧環境の `scripts/ping_scheduler.py` を起動し直すか、agent-toolbox 向けに `docker exec` する cron へ差し替える。
 - 検証: `POST /mcp` で `initialize`、`tools/list`、`sandbox_execute_bash` を確認する。`docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py` で `ping_log.jsonl` への追記を確認する。
 - 今後の課題: ブラウザツールの read-only 分類、egress 制限 (`PROXY_SERVER` やネットワーク分離)、AIO Sandbox のバージョン更新時のタグ pin と allowTools の確認。

@@ -330,6 +330,11 @@ fn is_parallel_safe_tool(name: &str) -> bool {
     if name == "mcp__agent_toolbox__reload_tools" {
         return false;
     }
+    // AIO の読み取りツールは同一応答内の書き込みでサンドボックスの状態が変わるため、
+    // 呼び出し順を保って直列実行する。
+    if name.starts_with("mcp__aio_sandbox__") {
+        return false;
+    }
     is_read_only_tool(name)
         || name == "misskey_search_users"
         || name == "mcp__agent_toolbox__read_file"
@@ -1054,7 +1059,7 @@ mod tests {
             "mcp__aio_sandbox__sandbox_convert_to_markdown",
         ] {
             assert!(is_read_only_tool(name), "{name}");
-            assert!(is_parallel_safe_tool(name), "{name}");
+            assert!(!is_parallel_safe_tool(name), "{name}");
         }
         for name in [
             "mcp__aio_sandbox__sandbox_execute_bash",
