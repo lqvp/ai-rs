@@ -255,14 +255,18 @@ pub async fn fetch_quoted_note_context(
         tracing::info!(%quote_id, "限定公開の引用元ノートは情報漏えい防止のためスキップします");
         return None;
     }
-    let text = quoted.get("text").and_then(|v| v.as_str())?;
+    let text = quoted.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let author_user_id = quoted
         .get("userId")
         .and_then(|v| v.as_str())
         .map(std::string::ToString::to_string);
     Some(super::types::ChatHistoryItem {
         role: "user".to_string(),
-        content: format!("{QUOTED_CONTEXT_PREFIX} {text}"),
+        content: if text.is_empty() {
+            QUOTED_CONTEXT_PREFIX.to_string()
+        } else {
+            format!("{QUOTED_CONTEXT_PREFIX} {text}")
+        },
         speaker_user_id: author_user_id,
         context_only: Some(true),
         at: None,

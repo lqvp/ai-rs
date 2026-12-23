@@ -1291,23 +1291,17 @@ impl AichatModule {
                 if history_empty {
                     exist.history = Some(vec![quoted_item]);
                 } else if let Some(items) = exist.history.as_mut() {
-                    // 旧履歴の引用項目は引用元IDを持たないため、本文が完全一致する
-                    // ものだけ著者を補完する (別の引用へ誤って付与しない)
-                    let mut matched = false;
-                    for item in items.iter_mut() {
-                        if item.role == "user"
+                    // 旧履歴の著者不明項目は引用元を証明できないため補完しない。
+                    // 今回の引用が未登録なら追加する。
+                    let already = items.iter().any(|item| {
+                        item.role == "user"
                             && item
                                 .content
                                 .starts_with(super::note_context::QUOTED_CONTEXT_PREFIX)
                             && item.content == quoted_item.content
-                        {
-                            if item.speaker_user_id.is_none() {
-                                item.speaker_user_id = quoted_item.speaker_user_id.clone();
-                            }
-                            matched = true;
-                        }
-                    }
-                    if !matched {
+                            && item.speaker_user_id == quoted_item.speaker_user_id
+                    });
+                    if !already {
                         items.push(quoted_item);
                     }
                 }
