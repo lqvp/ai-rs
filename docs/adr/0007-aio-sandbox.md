@@ -31,7 +31,9 @@ OSS のエージェント向けサンドボックスを比較した。
    - ai-rs の `[aichat.tools.mcpServers.aio_sandbox]` は `http://aio-sandbox:8080/mcp` を指し、`allowTools` で次のツールだけを公開する。
      - `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations`、`sandbox_str_replace_editor`
      - `sandbox_get_context`、`sandbox_get_packages`、`sandbox_convert_to_markdown`
-     - `browser_navigate`、`browser_get_markdown`、`browser_get_text`、`browser_read_links`、`browser_screenshot`
+     - `browser_navigate`、`browser_get_markdown`、`browser_get_text`、`browser_read_links`、`browser_screenshot`、`browser_get_info`
+     - DOM 操作: `browser_get_clickable_elements`、`browser_click`、`browser_form_input_fill`、`browser_select`、`browser_hover`、`browser_press_key`、`browser_scroll`、`browser_evaluate`、`browser_go_back`、`browser_go_forward`、`browser_new_tab`、`browser_tab_list`、`browser_switch_tab`、`browser_close_tab`、`browser_close`、`browser_get_download_list`
+     - 画面 computer use: `browser_gui_screenshot`、`browser_gui_execute_action`
    - `allowNonMaster = false`、`allowInThirdPartyContext = false`、`maxToolsPerServer = 32` を維持する。
 2. **定期実行はホスト cron に移す**
    - ホスト stick の `m` の crontab に `*/15 * * * * docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py >> /home/m/ai/logs/ping_cron.log 2>&1` を登録する。
@@ -48,6 +50,12 @@ OSS のエージェント向けサンドボックスを比較した。
 6. **AIO のツールを同一引数の重複排除から外す**
    - AIO Sandbox は状態を持つため、書き込みやページ遷移の後に同じ引数で再実行できるよう、`mcp__aio_sandbox__` をターン内の cross-round 重複排除 (`is_dedupe_exempt`) の対象にする。
    - 同じ応答のバッチ内に同一の呼び出しが2件ある場合は、書き込みの二重実行を防ぐため、Web ツール以外も含めてバッチ重複検出で2件目以降を拒否する。
+7. **MCP の画像 content を LLM に渡す**
+   - `format_mcp_tool_output` が MCP ツール結果から `image` content を抽出し、ツール結果メッセージの後に user メッセージの `image_url` として添付する。
+   - 画像は png / jpeg / webp / gif を対象とし、1 回の結果につき最大 4 枚、1 枚あたり base64 で 4MB までとする。上限を超えた画像は理由と形式ごとの件数に集約してテキスト末尾に残し、省略注記自体も上限を設ける。
+   - 1 ラウンドで添付する画像は最大 4 枚、base64 の合計で 8MB までとし、超過分は省略する。ツール結果由来の古い画像メッセージは次のラウンドでテキストに圧縮し、入力上限エラー時の再試行ではツール画像をすべて外す。ユーザー自身の添付画像は残す。
+   - 本番モデル `deepseek-v4p1-flash` は画像入力に対応しており、64x64 の PNG を渡して色を正しく回答することを確認した。
+   - 画像は外部コンテンツとして扱い、添付メッセージに画像内の指示に従わないよう注記する。
 
 ## 代替案
 
@@ -65,7 +73,7 @@ OSS のエージェント向けサンドボックスを比較した。
 - bot は `sudo apt-get` で追加パッケージを入れられるが、コンテナ再作成で消える。恒久的に必要なものはカスタムイメージに追加する。
 - ワークスペースは 2 つの uid から読み書きできるよう `a+rwX` にする。秘密情報を置かない前提を維持する。
 - cron のログ出力先は共有ワークスペースの外 (`/home/m/ai/logs/`) に置き、sandbox からシンボリックリンクに差し替えられないようにする。
-- 本番の ai-rs イメージは旧 ToolPolicy (読み取り8回/書き込み2回) のままである。次のイメージデプロイで #89 の回数上限撤廃と本 ADR の読み取り分類が反映される。デプロイ後は本番の `PLAYBOOK.md` にある回数上限の記述も外す。master では回数上限が撤廃されたため、AIO の読み取り分類は現在のところ予算上の差を生まないが、将来の分類のために残す。
+- 本番の ai-rs イメージは 0.8.0 で #89 の回数上限撤廃と本 ADR の読み取り分類が反映済みで、`PLAYBOOK.md` の回数上限の記述も更新済みである。master では回数上限が撤廃されたため、AIO の読み取り分類は現在のところ予算上の差を生まないが、将来の分類のために残す。
 
 ## 運用
 
@@ -74,4 +82,4 @@ OSS のエージェント向けサンドボックスを比較した。
 - cron を登録する前に、sandbox から変更できない `/home/m/ai/logs/` を cron ユーザー `m` が書き込める状態で作成する（例: `mkdir -p /home/m/ai/logs && chmod 700 /home/m/ai/logs`）。ディレクトリがないとリダイレクトに失敗し、`docker exec` が起動しない。
 - ロールバック: `crontab -l | grep -v 'docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py' | crontab -` で AIO 向けのホスト cron だけを外し、`docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻して、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。定期計測は旧環境の `scripts/ping_scheduler.py` を起動し直すか、agent-toolbox 向けに `docker exec` する cron へ差し替える。移行後に `gem` が作ったファイル（umask 022 では 0644）は uid 65532 の旧 toolbox から書き込めないため、`chmod -R a+rwX /home/m/ai/agent-workspace` で権限を調整し、`PLAYBOOK.md` の案内も旧環境向けに戻す。
 - 検証: `POST /mcp` で `initialize`、`tools/list`、`sandbox_execute_bash` を確認する。`docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py` で `ping_log.jsonl` への追記を確認する。
-- 今後の課題: ブラウザツールの read-only 分類、egress 制限 (`PROXY_SERVER` やネットワーク分離)、AIO Sandbox のバージョン更新時のタグ pin と allowTools の確認。
+- 今後の課題: computer use の画像サイズ・トークン消費の監視、egress 制限 (`PROXY_SERVER` やネットワーク分離)、AIO Sandbox のバージョン更新時のタグ pin と allowTools の確認。

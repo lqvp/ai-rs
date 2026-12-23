@@ -6,7 +6,7 @@
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -16,6 +16,7 @@ const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
 const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
 const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
 const MAX_TOOL_RESULT_CHARS: usize = 4000;
+const MAX_OMISSION_NOTES_BYTES: usize = 512;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 const OPENAI_TOOL_NAME_MAX_CHARS: usize = 64;
 
@@ -254,8 +255,32 @@ fn content_block_summary(block: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// MCP ツール結果のフォーマット (TS formatMcpToolResult parity)
-pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
+/// MCP の image content を LLM に渡すための上限。
+pub const MAX_TOOL_IMAGES: usize = 4;
+pub const MAX_TOOL_IMAGE_BASE64_CHARS: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpImage {
+    pub mime_type: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct McpToolOutput {
+    pub text: String,
+    pub images: Vec<McpImage>,
+}
+
+fn is_supported_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+/// MCP ツール結果をテキストと画像に分ける。画像は base64 のまま保持し、
+/// 呼び出し側で LLM の image_url として渡す。
+pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
         let content = result
             .get("content")
@@ -270,29 +295,65 @@ pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
-        return format!(
-            "Error: MCP tool error: {}",
-            truncate(&content, MAX_TOOL_RESULT_CHARS)
-        );
+        return McpToolOutput {
+            text: format!(
+                "Error: MCP tool error: {}",
+                truncate(&content, MAX_TOOL_RESULT_CHARS)
+            ),
+            images: Vec::new(),
+        };
     }
     let content = result.get("content").and_then(|c| c.as_array());
     let Some(blocks) = content else {
-        return "(no content)".to_string();
+        return McpToolOutput {
+            text: "(no content)".to_string(),
+            images: Vec::new(),
+        };
     };
-    let text_parts: Vec<String> = blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-        .filter_map(|b| {
-            b.get("text")
-                .and_then(|t| t.as_str())
-                .map(std::string::ToString::to_string)
-        })
-        .collect();
-    let non_text: Vec<serde_json::Value> = blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(|t| t.as_str()) != Some("text"))
-        .map(content_block_summary)
-        .collect();
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut non_text: Vec<serde_json::Value> = Vec::new();
+    let mut images: Vec<McpImage> = Vec::new();
+    let mut omitted_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for block in blocks {
+        match block.get("type").and_then(|t| t.as_str()) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                    text_parts.push(text.to_string());
+                }
+            }
+            Some("image") => {
+                let mime_type = block
+                    .get("mimeType")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let data = block.get("data").and_then(|d| d.as_str()).unwrap_or("");
+                let omitted_reason = if !is_supported_image_mime(&mime_type) {
+                    Some("unsupported format")
+                } else if data.is_empty() {
+                    Some("empty data")
+                } else if data.len() > MAX_TOOL_IMAGE_BASE64_CHARS {
+                    Some("size limit")
+                } else if images.len() >= MAX_TOOL_IMAGES {
+                    Some("count limit")
+                } else {
+                    None
+                };
+                if let Some(reason) = omitted_reason {
+                    *omitted_counts
+                        .entry((reason.to_string(), mime_type))
+                        .or_insert(0) += 1;
+                } else {
+                    images.push(McpImage {
+                        mime_type: mime_type.clone(),
+                        data: data.to_string(),
+                    });
+                    text_parts.push(format!("[image: {mime_type}]"));
+                }
+            }
+            _ => non_text.push(content_block_summary(block)),
+        }
+    }
     let mut out = text_parts.join("\n");
     if !non_text.is_empty() {
         if !out.is_empty() {
@@ -304,9 +365,34 @@ pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
         ));
     }
     if out.is_empty() {
-        return "(no content)".to_string();
+        out = "(no content)".to_string();
     }
-    truncate(&out, MAX_TOOL_RESULT_CHARS)
+    if omitted_counts.is_empty() {
+        out = truncate(&out, MAX_TOOL_RESULT_CHARS);
+    } else {
+        let raw_notes = omitted_counts
+            .iter()
+            .map(|((reason, mime_type), count)| {
+                format!("[image omitted ({reason}) x{count}: {mime_type}]")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let notes = truncate(&raw_notes, MAX_OMISSION_NOTES_BYTES);
+        let reserve = notes.len() + 1;
+        let base_limit = MAX_TOOL_RESULT_CHARS.saturating_sub(reserve + 3);
+        let mut combined = truncate(&out, base_limit);
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&notes);
+        out = combined;
+    }
+    McpToolOutput { text: out, images }
+}
+
+/// MCP ツール結果のテキスト部分 (TS formatMcpToolResult parity)
+pub fn format_mcp_tool_result(result: &serde_json::Value) -> String {
+    format_mcp_tool_output(result).text
 }
 
 /// streamable-http トランスポートによる MCP サーバー接続。
@@ -1009,28 +1095,32 @@ impl ConnectedMcpToolRuntime {
         self.tools.len()
     }
 
-    pub async fn execute(&self, call: &OpenaiToolCall) -> String {
+    pub async fn execute(&self, call: &OpenaiToolCall) -> McpToolOutput {
+        let text_error = |message: String| McpToolOutput {
+            text: message,
+            images: Vec::new(),
+        };
         let Some(tool) = self
             .tools
             .iter()
             .find(|t| t.exposed_name == call.function.name)
         else {
-            return format!("Error: unknown tool \"{}\".", call.function.name);
+            return text_error(format!("Error: unknown tool \"{}\".", call.function.name));
         };
         let args: serde_json::Value =
             match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                 Ok(v) if v.is_object() => v,
                 Ok(_) => {
-                    return format!(
+                    return text_error(format!(
                         "Error: {} requires a JSON object argument.",
                         call.function.name
-                    )
+                    ))
                 }
                 Err(e) => {
-                    return format!(
+                    return text_error(format!(
                         "Error: {} arguments JSON parse failed: {}",
                         call.function.name, e
-                    )
+                    ))
                 }
             };
 
@@ -1042,10 +1132,10 @@ impl ConnectedMcpToolRuntime {
         };
         if let Some(limit) = tool.max_calls_per_turn {
             if call_count > limit {
-                return format!(
+                return text_error(format!(
                     "Error: MCP server \"{}\" の呼び出し上限 ({}回/ターン) に達しました。別方針に切り替えるか最終回答してください。",
                     tool.server_name, limit
-                );
+                ));
             }
         }
 
@@ -1058,11 +1148,11 @@ impl ConnectedMcpToolRuntime {
                 if invalidates_discovery_after_call(&tool.original_name) {
                     self.manager.invalidate_discovery(&tool.server_name).await;
                 }
-                format_mcp_tool_result(&result)
+                format_mcp_tool_output(&result)
             }
             Err(e) => {
                 self.manager.invalidate_server(&tool.server_name).await;
-                format!("Error: MCP tool call failed: {e}")
+                text_error(format!("Error: MCP tool call failed: {e}"))
             }
         }
     }
@@ -1108,6 +1198,86 @@ mod tests {
         let name = expose_mcp_tool_name("my-server", "do_thing", &|_| false);
         assert_eq!(name, "mcp__my-server__do_thing");
         assert!(name.len() <= 64);
+    }
+
+    #[test]
+    fn mcp_image_content_is_extracted_for_llm() {
+        let result = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "screenshot taken"},
+                {"type": "image", "mimeType": "image/jpeg", "data": "QUJD"},
+            ]
+        });
+        let out = format_mcp_tool_output(&result);
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].mime_type, "image/jpeg");
+        assert_eq!(out.images[0].data, "QUJD");
+        assert!(out.text.contains("screenshot taken"));
+        assert!(out.text.contains("[image: image/jpeg]"));
+        assert_eq!(format_mcp_tool_result(&result), out.text);
+    }
+
+    #[test]
+    fn mcp_image_content_respects_limits_and_errors() {
+        let result = serde_json::json!({
+            "content": [
+                {"type": "image", "mimeType": "image/jpeg", "data": "A".repeat(MAX_TOOL_IMAGE_BASE64_CHARS + 1)},
+                {"type": "image", "mimeType": "image/svg+xml", "data": "QUJD"},
+                {"type": "image", "mimeType": "image/png", "data": "QUJD"},
+            ]
+        });
+        let out = format_mcp_tool_output(&result);
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].mime_type, "image/png");
+        assert!(out
+            .text
+            .contains("[image omitted (size limit) x1: image/jpeg]"));
+        assert!(out
+            .text
+            .contains("[image omitted (unsupported format) x1: image/svg+xml]"));
+
+        let error = serde_json::json!({
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "boom"},
+                {"type": "image", "mimeType": "image/png", "data": "QUJD"},
+            ]
+        });
+        let out = format_mcp_tool_output(&error);
+        assert_eq!(out.images.len(), 0);
+        assert!(out.text.starts_with("Error:"));
+
+        let long_text = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "a".repeat(MAX_TOOL_RESULT_CHARS)},
+                {"type": "image", "mimeType": "image/jpeg", "data": "A".repeat(MAX_TOOL_IMAGE_BASE64_CHARS + 1)},
+            ]
+        });
+        let out = format_mcp_tool_output(&long_text);
+        assert!(out
+            .text
+            .contains("[image omitted (size limit) x1: image/jpeg]"));
+
+        let many = serde_json::json!({
+            "content": (0..1000)
+                .map(|_| serde_json::json!({"type": "image", "mimeType": "image/png", "data": ""}))
+                .collect::<Vec<_>>()
+        });
+        let out = format_mcp_tool_output(&many);
+        assert!(out.text.contains("x1000"));
+        assert!(out.text.len() <= MAX_TOOL_RESULT_CHARS + 8);
+
+        let many_mimes = serde_json::json!({
+            "content": (0..100)
+                .map(|i| serde_json::json!({
+                    "type": "image",
+                    "mimeType": format!("image/x-{i}"),
+                    "data": "QQ=="
+                }))
+                .collect::<Vec<_>>()
+        });
+        let out = format_mcp_tool_output(&many_mimes);
+        assert!(out.text.len() <= MAX_TOOL_RESULT_CHARS + 8);
     }
 
     #[test]

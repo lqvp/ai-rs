@@ -28,7 +28,7 @@
 - capability オーケストレーターによる自然言語のモジュール実行
 - Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP / stdio)
 - `@user@host` のリモートユーザー解決と直近投稿の要約、読み取り/書き込みの分離、T1 grounding、確認待ちの永続化と write の exactly-once 台帳、自律機能の kill switch
-- AIO Sandbox の MCP サーバー (`aio_sandbox`) による master 向けのシェル・Python・Node 実行とファイル操作。`/workspace` を共有し、`scripts/` に置いたスクリプトを実行できる。定期実行はホスト cron で行う
+- AIO Sandbox の MCP サーバー (`aio_sandbox`) による master 向けのシェル・Python・Node 実行とファイル操作、ブラウザ操作（DOM 操作と画面 computer use）。`/workspace` を共有し、`scripts/` に置いたスクリプトを実行できる。定期実行はホスト cron で行う
 - InstaBox の hosted MCP によるクラウド Linux VM（root、Docker、apt、スナップショット）の利用。無料プランでは Linux のみで、macOS/Xcode は Pro が必要
 - 複数ツール呼び出しの並列実行、誤返信の自己削除・再返信 (`[[RETRACT_PREVIOUS]]`)
 - 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成
@@ -114,7 +114,7 @@ timeoutSeconds = 300
 
 ### 自然言語エージェント拡張 (aio_sandbox)
 
-本番の sidecar は AIO Sandbox (`ghcr.io/agent-infra/sandbox:1.11.0`) で、master 限定の MCP サーバー (streamable HTTP) としてシェル・コード実行・ファイル操作・ブラウザ操作を提供します。`/workspace` を共有し、Markdown のメモ (`MEMORY.md` など) を読み書きできます。設計とセキュリティ境界は [docs/adr/0007-aio-sandbox.md](docs/adr/0007-aio-sandbox.md) を参照してください。旧 `tools/agent-toolbox/` は自作 MCP サーバーの実装として残しています。
+本番の sidecar は AIO Sandbox (`ghcr.io/agent-infra/sandbox:1.11.0`) で、master 限定の MCP サーバー (streamable HTTP) としてシェル・コード実行・ファイル操作・ブラウザ操作（DOM 操作と画面 computer use）を提供します。`/workspace` を共有し、Markdown のメモ (`MEMORY.md` など) を読み書きできます。MCP の画像 content はツール結果の後に画像として LLM に渡されます。設計とセキュリティ境界は [docs/adr/0007-aio-sandbox.md](docs/adr/0007-aio-sandbox.md) を参照してください。旧 `tools/agent-toolbox/` は自作 MCP サーバーの実装として残しています。
 
 ## 動かす
 

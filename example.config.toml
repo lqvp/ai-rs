@@ -95,7 +95,7 @@ poll = true
 # type = "streamable-http"
 # headers = { "Authorization" = "Bearer ${env:AIO_SANDBOX_API_KEY}" }
 # timeoutMs = 60000
-# allowTools = ["sandbox_execute_bash", "sandbox_execute_code", "sandbox_file_operations", "sandbox_str_replace_editor", "sandbox_get_context", "sandbox_get_packages", "sandbox_convert_to_markdown", "browser_navigate", "browser_get_markdown", "browser_get_text", "browser_read_links", "browser_screenshot"]
+# allowTools = ["sandbox_execute_bash", "sandbox_execute_code", "sandbox_file_operations", "sandbox_str_replace_editor", "sandbox_get_context", "sandbox_get_packages", "sandbox_convert_to_markdown", "browser_navigate", "browser_get_markdown", "browser_get_text", "browser_read_links", "browser_screenshot", "browser_get_info", "browser_gui_screenshot", "browser_gui_execute_action", "browser_go_back", "browser_go_forward", "browser_form_input_fill", "browser_new_tab", "browser_tab_list", "browser_switch_tab", "browser_close_tab", "browser_evaluate", "browser_get_download_list", "browser_click", "browser_select", "browser_hover", "browser_get_clickable_elements", "browser_scroll", "browser_close", "browser_press_key"]
 # allowNonMaster = false
 # allowInThirdPartyContext = false
 # maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）
