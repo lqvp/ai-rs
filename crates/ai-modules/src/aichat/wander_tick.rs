@@ -8,10 +8,78 @@ use tokio::sync::Mutex;
 
 use super::module::{build_guardrail_config, AichatState, MODULE_KEY};
 
-const FEATURE_WANDER_BOOKMARK: &str = "wanderBookmark";
 const FEATURE_WANDER_RENOTE: &str = "wanderRenote";
 const FEATURE_WANDER_FOLLOW: &str = "wanderFollow";
-const MAX_BOOKMARKS_PER_RUN: usize = 2;
+
+/// wander 無効時の legacy autoNote でも TL の空気観測を更新できるようにする。
+pub(super) async fn observe_tl_atmosphere(
+    ctx: &ModuleContext,
+    state_ref: &Arc<Mutex<Option<AichatState>>>,
+) {
+    let enabled = ctx
+        .runtime
+        .config
+        .aichat_tl_atmosphere()
+        .and_then(|c| c.enabled)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let (store, safety_controller) = {
+        let guard = state_ref.lock().await;
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        (
+            state.tl_atmosphere_store.clone(),
+            state.safety_controller.clone(),
+        )
+    };
+    let gcfg = build_guardrail_config(&ctx.runtime.config);
+    if !safety_controller.is_feature_enabled(
+        super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
+        &gcfg,
+    ) {
+        return;
+    }
+    let timeline_kind = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .and_then(|s| s.timeline)
+        .unwrap_or(ai_config::WanderTimeline::Hybrid);
+    let notes_limit = ctx
+        .runtime
+        .config
+        .aichat_wander()
+        .and_then(|s| s.notes_limit)
+        .unwrap_or(30);
+    let Ok(serde_json::Value::Array(notes)) = ctx
+        .runtime
+        .api
+        .api::<serde_json::Value>(
+            timeline_kind.endpoint(),
+            &serde_json::json!({ "limit": notes_limit }),
+            true,
+        )
+        .await
+    else {
+        return;
+    };
+    let pairs: Vec<(String, String)> = notes
+        .iter()
+        .filter(|n| n.get("visibility").and_then(|v| v.as_str()) == Some("public"))
+        .filter(|n| n.get("localOnly").and_then(serde_json::Value::as_bool) != Some(true))
+        .filter_map(|n| {
+            let user = n.get("userId").and_then(|v| v.as_str())?;
+            let text = n.get("text").and_then(|v| v.as_str())?;
+            Some((user.to_string(), text.to_string()))
+        })
+        .collect();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let max_h = super::tl_atmosphere::resolved_suppress_max_hours(&ctx.runtime.config);
+    let _ = store.observe_public_notes(&pairs, now_ms, max_h).await;
+}
 
 /// wander ティックの実行 (TS WanderRunner.runTick の parity)。
 /// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
@@ -175,6 +243,8 @@ pub(super) async fn run_wander_tick(
         /// リモート扱いになり localOnly 絵文字が使えなくなる。
         is_remote: bool,
         text: String,
+        visibility: String,
+        local_only: bool,
         can_react: bool,
         can_reply: bool,
         affinity_score: i64,
@@ -183,7 +253,6 @@ pub(super) async fn run_wander_tick(
         reaction_count: u64,
         reply_count: u64,
         renote_count: u64,
-        can_bookmark: bool,
         can_renote: bool,
         can_follow: bool,
         suggested_emojis: Vec<String>,
@@ -229,11 +298,6 @@ pub(super) async fn run_wander_tick(
         .aichat_wander()
         .and_then(|s| s.min_affinity)
         .unwrap_or(0);
-    let enable_bookmarks = ctx
-        .runtime
-        .config
-        .aichat_wander()
-        .is_none_or(ai_config::AichatWander::bookmarks_enabled);
     let enable_renotes = ctx
         .runtime
         .config
@@ -279,6 +343,11 @@ pub(super) async fn run_wander_tick(
             let text = note
                 .get("text")
                 .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            let visibility = note
+                .get("visibility")
+                .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
             let reaction_count = note
@@ -402,11 +471,10 @@ pub(super) async fn run_wander_tick(
                 .unwrap_or(false);
             // タイムラインの note には isFavorited が含まれないため、
             // 既に行動したノートは acted_note_ids 側で除外する
-            let can_bookmark = enable_bookmarks;
             let can_renote = enable_renotes && !local_only;
             let can_follow = enable_follows && !is_following;
 
-            if !can_react && !can_reply && !can_follow && !can_bookmark && !can_renote {
+            if !can_react && !can_reply && !can_follow && !can_renote {
                 continue;
             }
             prepared.push(PreparedCandidate {
@@ -417,6 +485,8 @@ pub(super) async fn run_wander_tick(
                 is_remote: host.is_some(),
                 host,
                 text,
+                visibility,
+                local_only,
                 can_react,
                 can_reply,
                 affinity_score: entry.score,
@@ -425,7 +495,6 @@ pub(super) async fn run_wander_tick(
                 reaction_count,
                 reply_count,
                 renote_count,
-                can_bookmark,
                 can_renote,
                 can_follow,
                 suggested_emojis: Vec::new(),
@@ -436,6 +505,72 @@ pub(super) async fn run_wander_tick(
 
     if prepared.is_empty() {
         return;
+    }
+
+    // TL の空気感・匿名共通モチーフ・自由研究カウントを観測（個人識別子・原文は保持しない）
+    {
+        // 公開投稿だけを観測する（home/followers 限定の本文を集計に混ぜない）。
+        let obs_pairs: Vec<(String, String)> = prepared
+            .iter()
+            .filter(|c| c.visibility == "public" && !c.local_only)
+            .map(|c| (c.user_id.clone(), c.text.clone()))
+            .collect();
+        let obs_texts: Vec<String> = prepared
+            .iter()
+            .filter(|c| c.visibility == "public" && !c.local_only)
+            .map(|c| c.text.clone())
+            .collect();
+        let stores = {
+            let guard = state_ref.lock().await;
+            guard.as_ref().map(|st| {
+                (
+                    st.tl_atmosphere_store.clone(),
+                    st.inquiry_project_store.clone(),
+                    st.safety_controller.clone(),
+                )
+            })
+        };
+        if let Some((tl_store, inq_store, safety_controller)) = stores {
+            let now_obs = chrono::Utc::now().timestamp_millis();
+            if ctx
+                .runtime
+                .config
+                .aichat_tl_atmosphere()
+                .and_then(|c| c.enabled)
+                .unwrap_or(false)
+                && safety_controller.is_feature_enabled(
+                    super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
+                    &guardrail_config,
+                )
+            {
+                let max_h = super::tl_atmosphere::resolved_suppress_max_hours(&ctx.runtime.config);
+                let _ = tl_store
+                    .observe_public_notes(&obs_pairs, now_obs, max_h)
+                    .await;
+            }
+            if ctx
+                .runtime
+                .config
+                .aichat_inquiry_project()
+                .and_then(|c| c.enabled)
+                .unwrap_or(false)
+                && safety_controller.is_feature_enabled(
+                    super::guardrails::provenance_gate::FEATURE_INQUIRY_PROJECT,
+                    &guardrail_config,
+                )
+            {
+                let now_jst = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
+                let dur_days = super::inquiry_project::resolved_duration_days(&ctx.runtime.config);
+                inq_store
+                    .observe_public_texts(
+                        &obs_texts,
+                        chrono::Timelike::hour(&now_jst),
+                        now_obs,
+                        dur_days,
+                    )
+                    .await;
+            }
+        }
     }
 
     // 最大候補数で切る (TS parity — pick は affinity 重み付き)
@@ -688,7 +823,6 @@ pub(super) async fn run_wander_tick(
                 "reactionCount": c.reaction_count,
                 "replyCount": c.reply_count,
                 "renoteCount": c.renote_count,
-                "canBookmark": c.can_bookmark,
                 "canRenote": c.can_renote,
                 "canFollow": c.can_follow,
                 "suggestedEmojis": c.suggested_emojis,
@@ -1024,83 +1158,6 @@ pub(super) async fn run_wander_tick(
                 summary: format!("{} へ {}", candidate.acct, emoji),
             });
             reactions_done += 1;
-        }
-    }
-
-    // 周辺行動: ブックマーク (後で見る)
-    if enable_bookmarks {
-        let bookmarks_feature_enabled = {
-            let guard = state_ref.lock().await;
-            guard.as_ref().is_none_or(|st| {
-                st.safety_controller
-                    .is_feature_enabled(FEATURE_WANDER_BOOKMARK, &guardrail_config)
-            })
-        };
-        if bookmarks_feature_enabled {
-            for index in decision.bookmarks.iter().take(MAX_BOOKMARKS_PER_RUN) {
-                let Some(candidate) = prepared.get(*index) else {
-                    continue;
-                };
-                if !candidate.can_bookmark || acted_ids.contains(&candidate.note_id) {
-                    continue;
-                }
-                let action_decision = {
-                    let guard = state_ref.lock().await;
-                    guard.as_ref().map(|st| {
-                        let d = st.safety_controller.check_autonomous_action(
-                            FEATURE_WANDER_BOOKMARK,
-                            Some(&candidate.user_id),
-                            true,
-                            &guardrail_config,
-                        );
-                        if matches!(
-                            d,
-                            super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
-                        ) {
-                            st.safety_controller
-                                .record_guardrail_trip(&guardrail_config);
-                        }
-                        d
-                    })
-                };
-                let (allowed, dry_run) = match &action_decision {
-                    Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
-                        dry_run,
-                    }) => (true, *dry_run),
-                    Some(_) => (false, false),
-                    None => (true, false),
-                };
-                if !allowed || dry_run {
-                    continue;
-                }
-                if humanize_reactions {
-                    let delay = super::reaction_policy::reading_delay_ms(
-                        0,
-                        1,
-                        3,
-                        rand::rng().random::<f64>(),
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                }
-                let result = ctx
-                    .runtime
-                    .api
-                    .api::<serde_json::Value>(
-                        "notes/favorites/create",
-                        &serde_json::json!({ "noteId": candidate.note_id }),
-                        true,
-                    )
-                    .await;
-                if result.is_ok() {
-                    acted_ids.push(candidate.note_id.clone());
-                    recent_items.push(super::wander_store::WanderRecentItem {
-                        at: now_iso.clone(),
-                        kind: "bookmark".to_string(),
-                        target_acct: Some(candidate.acct.clone()),
-                        summary: format!("{} をブックマーク", candidate.acct),
-                    });
-                }
-            }
         }
     }
 
@@ -1605,10 +1662,42 @@ pub(super) async fn run_wander_tick(
         false
     } else if let Some(post) = &decision.post {
         let wander_cfg = ctx.runtime.config.aichat_wander();
-        let cooldown_min = wander_cfg
+        let calibration_enabled = ctx
+            .runtime
+            .config
+            .aichat_behavior_calibration()
+            .and_then(|c| c.enabled)
+            .unwrap_or(false)
+            && {
+                let guard = state_ref.lock().await;
+                guard.as_ref().is_some_and(|st| {
+                    st.safety_controller.is_feature_enabled(
+                        super::guardrails::provenance_gate::FEATURE_BEHAVIOR_CALIBRATION,
+                        &guardrail_config,
+                    )
+                })
+            };
+        let calibration = if calibration_enabled {
+            let store = {
+                let guard = state_ref.lock().await;
+                guard
+                    .as_ref()
+                    .map(|st| st.behavior_calibration_store.clone())
+            };
+            match store {
+                Some(store) => store.params().await,
+                None => super::behavior_calibration::CalibrationParams::default(),
+            }
+        } else {
+            super::behavior_calibration::CalibrationParams::default()
+        };
+        let base_cooldown_min = wander_cfg
             .and_then(|c| c.post_cooldown_minutes)
             .unwrap_or(120)
             .max(0);
+        let cooldown_min = ((base_cooldown_min as f64) * calibration.post_cooldown_multiplier)
+            .round()
+            .max(0.0) as i64;
         let base_prob = wander_cfg
             .and_then(|c| c.post_probability)
             .unwrap_or(0.25)
@@ -1644,6 +1733,11 @@ pub(super) async fn run_wander_tick(
             daily_mood.energy,
             hour,
         );
+        let scaled_prob = if daily_mood.energy < 0.5 {
+            (scaled_prob * calibration.low_energy_restraint_scale).clamp(0.0, 0.5)
+        } else {
+            scaled_prob
+        };
         // poll は allowPoll に加えて日次上限 (TS maxPollsPerDay parity)
         let today = chrono::Utc::now()
             .with_timezone(&chrono_tz::Asia::Tokyo)
@@ -1715,7 +1809,40 @@ pub(super) async fn run_wander_tick(
                 Some(_) => (false, false),
                 None => (true, false),
             };
-            if post_allowed && !post_dry_run {
+            let tl_suppressed = {
+                let tl_gate_enabled = ctx
+                    .runtime
+                    .config
+                    .aichat_tl_atmosphere()
+                    .and_then(|c| c.enabled)
+                    .unwrap_or(false);
+                let tl_store = {
+                    let guard = state_ref.lock().await;
+                    guard.as_ref().map(|st| st.tl_atmosphere_store.clone())
+                };
+                if tl_gate_enabled {
+                    let feature_ok = {
+                        let guard = state_ref.lock().await;
+                        guard.as_ref().is_none_or(|st| {
+                            st.safety_controller.is_feature_enabled(
+                                super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
+                                &guardrail_config,
+                            )
+                        })
+                    };
+                    if feature_ok {
+                        match tl_store {
+                            Some(s) => s.is_suppressed(chrono::Utc::now().timestamp_millis()).await,
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if post_allowed && !post_dry_run && !tl_suppressed {
                 let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
                     choices: p.choices.clone(),
                     multiple: Some(p.multiple),
@@ -1739,6 +1866,67 @@ pub(super) async fn run_wander_tick(
                         target_acct: None,
                         summary: post.text.chars().take(80).collect(),
                     });
+                    // 自己スレッド候補登録と衛生テレメトリ記録
+                    if let Ok(created_note) = &result {
+                        let post_stores = {
+                            let guard = state_ref.lock().await;
+                            guard.as_ref().map(|st| {
+                                (
+                                    st.self_thread_store.clone(),
+                                    st.behavior_calibration_store.clone(),
+                                    st.safety_controller.clone(),
+                                )
+                            })
+                        };
+                        if let Some((st_store, cal_store, safety_controller)) = post_stores {
+                            let now_p = chrono::Utc::now().timestamp_millis();
+                            let calibration_enabled = ctx
+                                .runtime
+                                .config
+                                .aichat_behavior_calibration()
+                                .and_then(|c| c.enabled)
+                                .unwrap_or(false)
+                                && {
+                                    let guard = state_ref.lock().await;
+                                    guard.as_ref().is_some_and(|st| {
+                                        st.safety_controller.is_feature_enabled(
+                                            super::guardrails::provenance_gate::FEATURE_BEHAVIOR_CALIBRATION,
+                                            &guardrail_config,
+                                        )
+                                    })
+                                };
+                            let cal_scale = if calibration_enabled {
+                                cal_store.record_autonomous_post(&post.text, now_p).await;
+                                cal_store.params().await.self_thread_probability_scale
+                            } else {
+                                1.0
+                            };
+                            if post.poll.is_none() {
+                                let self_thread_enabled = ctx
+                                    .runtime
+                                    .config
+                                    .aichat_self_thread()
+                                    .and_then(|c| c.enabled)
+                                    .unwrap_or(false)
+                                    && safety_controller.is_feature_enabled(
+                                        super::guardrails::provenance_gate::FEATURE_SELF_THREAD,
+                                        &guardrail_config,
+                                    );
+                                if self_thread_enabled {
+                                    super::self_thread::enqueue_from_post(
+                                        ctx,
+                                        &st_store,
+                                        &created_note.id,
+                                        &post.text,
+                                        created_note.visibility.as_deref().unwrap_or("home"),
+                                        false,
+                                        cal_scale,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                     // bot 行動の observation memory (TS parity)
                     let write_enabled = ctx
                         .runtime

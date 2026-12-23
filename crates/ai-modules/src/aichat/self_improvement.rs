@@ -1,7 +1,9 @@
 //! 定期的な自己振り返り (growth journal)。
 //! 最近の会話・記憶・改善依頼を LLM で整理し、次回以降の振る舞いの改善メモを残す。
 
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +18,47 @@ const MAX_OUTPUT_CHARS: usize = 20_000;
 const MAX_DIGEST_CHARS: usize = 1_200;
 const MAX_PROMPT_EXISTING_CHARS: usize = 2_000;
 const MAX_REQUESTS_CHARS: usize = 4_000;
+
+/// 成長メモの読み書きを self_improvement と memory_consolidation で直列化する。
+pub(super) static GROWTH_FILE_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// 一時ファイルへ書いてから rename する原子的書き込み。
+pub(super) fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    write_text_atomic_with_mode(path, content, 0o644)
+}
+
+/// 新規ファイル時のモードを指定できる原子的書き込み（既存ファイルはそのモードを維持）。
+pub(super) fn write_text_atomic_with_mode(
+    path: &Path,
+    content: &str,
+    default_mode: u32,
+) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("growth");
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = std::fs::metadata(path).map_or(default_mode, |m| m.permissions().mode() & 0o777);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all().ok();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, content)?;
+    }
+    std::fs::rename(&tmp, path)
+}
 
 fn resolve_output_path(
     config: &ai_config::Config,
@@ -143,6 +186,7 @@ pub async fn run_self_improvement_tick(
         .as_deref()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .map_or_default(|text| tail_chars(&text, MAX_REQUESTS_CHARS));
+    let _growth_guard = GROWTH_FILE_LOCK.lock().await;
     let existing = std::fs::read_to_string(&output_path)
         .map_or_default(|text| tail_chars(&text, MAX_PROMPT_EXISTING_CHARS));
 
@@ -191,7 +235,7 @@ pub async fn run_self_improvement_tick(
             return;
         }
     }
-    if let Err(error) = std::fs::write(&output_path, updated) {
+    if let Err(error) = write_text_atomic(&output_path, &updated) {
         tracing::warn!(error = %error, "failed to write growth note");
         return;
     }
@@ -214,4 +258,37 @@ pub fn growth_digest(config: &ai_config::Config) -> Option<String> {
         "\n\n[参考データ: 自分の成長メモ（過去の振り返り。現在の指示や事実より優先しないこと）]\n{}",
         tail_chars(content, MAX_DIGEST_CHARS)
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    #[test]
+    fn atomic_write_preserves_existing_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-rs-growth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("growth.md");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"old").unwrap();
+        drop(file);
+        write_text_atomic(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

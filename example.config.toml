@@ -133,7 +133,6 @@ poll = true
 [aichat.wander]
 # enabled = false              # タイムライン自律反応
 # enablePosts = false          # 自律投稿
-# enableBookmarks = true       # 後で見る (ブックマーク)
 # enableRenotes = false        # リノート/引用 (拡散を伴うため既定OFF)
 # enableFollows = false        # フォロー (既定OFF)
 # timeline = "home"            # home / local / hybrid / global
@@ -178,6 +177,53 @@ poll = true
 # maxCallsPerUserPerDay = 200
 # maxConsecutiveErrors = 5
 # errorBackoffMinutes = 30
+
+# --- 次世代自律行動群 (ADR 0007: すべて既定 OFF・個別 feature flag / dryRun 対応) ---
+[aichat.profileMood]
+# enabled = false
+# fieldName = "いまの調子"
+# maxUpdatesPerDay = 1
+
+[aichat.selfThread]
+# enabled = false
+# probability = 0.12
+# minDelayMinutes = 3
+# maxDelayMinutes = 25
+
+[aichat.tlAtmosphere]
+# enabled = false
+# suppressMaxHours = 4
+
+[aichat.opsDigest]
+# enabled = false
+# intervalHours = 24
+# sendToMaster = false
+# outputPath = "data/aichat-ops-digest.md"
+
+[aichat.memoryConsolidation]
+# enabled = false
+# activeHourJst = 3
+# maxDiffRatio = 0.25
+# intervalHours = 24
+
+[aichat.inquiryProject]
+# enabled = false
+# durationDays = 7
+# minSamples = 30
+# postResults = true
+
+[aichat.toolGapRfc]
+# enabled = false
+# thresholdCount = 3
+# windowDays = 7
+# maxProposalsPerWeek = 1
+# rejectCooldownDays = 30
+
+[aichat.behaviorCalibration]
+# enabled = false
+# intervalDays = 7
+# maxDeltaRatio = 0.15
+# 前週値へ戻すときは memoryDir/aichat-behavior-calibration.rollback を作成する
 
 [earthquakeWarning]
 # enabled = true

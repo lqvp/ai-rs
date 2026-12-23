@@ -17,7 +17,7 @@
 
 間合いを持たせるため、リアクション前に本文長に応じた読む時間と揺らぎを待つ。設定で無効化や範囲の調整もできる。presence リアクションの開始も小さく揺らす。
 
-周辺行動は設定で制御する。ブックマークは既定で有効、リノート/引用とフォローは既定で無効とし、いずれも guardrail の予算と feature flag を通す。ブックマークは1ティック2件まで、リノートとフォローは1ティック1件までとし、同じノートへの複数行動は避ける。
+周辺行動は設定で制御する。リノート/引用とフォローは既定で無効とし、いずれも guardrail の予算と feature flag を通す。リノートとフォローは1ティック1件までとし、同じノートへの複数行動は避ける。ブックマークは後に PR #88 で削除した。
 
 リアクションは会話の終端として扱う。リアクション通知への追いリプは、自分の投稿が問いかけ・依頼・感想募集のときだけ LLM に判断させる (`invitedOnly=true`)。返礼のための追いリプを禁止し、確率による判定と旧来のプロンプトは `invitedOnly=false` のときだけ使う。
 
@@ -33,4 +33,4 @@ emoji-react の役割を限定する。aichat と wander が有効で、`wanderR
 
 ## 影響
 
-`[aichat.wander]` に `enableBookmarks` / `enableRenotes` / `enableFollows` / `humanizeReactions` / `minReactionDelaySeconds` / `maxReactionDelaySeconds` が増える。`[aichat.reactionFollowUp]` には `invitedOnly` が増え、既定値の変更により単なるリアクションへの追いリプは大きく減る。wander の状態ファイルには気分の永続化フィールドが増えるが、旧形式は既定値で読める。TypeScript 版との挙動差が広がるため、`docs/typescript-comparison.md` に差分を記載する。
+`[aichat.wander]` に `enableRenotes` / `enableFollows` / `humanizeReactions` / `minReactionDelaySeconds` / `maxReactionDelaySeconds` が増える。`[aichat.reactionFollowUp]` には `invitedOnly` が増え、既定値の変更により単なるリアクションへの追いリプは大きく減る。wander の状態ファイルには気分の永続化フィールドが増えるが、旧形式は既定値で読める。TypeScript 版との挙動差が広がるため、`docs/typescript-comparison.md` に差分を記載する。

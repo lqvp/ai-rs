@@ -58,6 +58,14 @@ pub const FEATURE_REACTION_FOLLOW_UP: &str = "reactionFollowUp";
 pub const FEATURE_COALESCE_INTERRUPT: &str = "coalesceInterrupt";
 pub const FEATURE_PRESENCE_REACTION: &str = "presenceReaction";
 pub const FEATURE_EVENT_FOLLOW_UP: &str = "eventFollowUp";
+pub const FEATURE_PROFILE_MOOD: &str = "profileMood";
+pub const FEATURE_SELF_THREAD: &str = "selfThread";
+pub const FEATURE_TL_ATMOSPHERE: &str = "tlAtmosphere";
+pub const FEATURE_OPS_DIGEST: &str = "opsDigest";
+pub const FEATURE_MEMORY_CONSOLIDATION: &str = "memoryConsolidation";
+pub const FEATURE_INQUIRY_PROJECT: &str = "inquiryProject";
+pub const FEATURE_TOOL_GAP_RFC: &str = "toolGapRfc";
+pub const FEATURE_BEHAVIOR_CALIBRATION: &str = "behaviorCalibration";
 
 /// 自律機能フラグとして知っている名前。設定の typo 検出に使う。
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -65,7 +73,6 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "wanderPost",
     "wanderReaction",
     "wanderPoll",
-    "wanderBookmark",
     "wanderRenote",
     "wanderFollow",
     "reactionFollowUp",
@@ -76,6 +83,26 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "followBack",
     "autoNote",
     "keywordComposition",
+    "profileMood",
+    "selfThread",
+    "tlAtmosphere",
+    "opsDigest",
+    "memoryConsolidation",
+    "inquiryProject",
+    "toolGapRfc",
+    "behaviorCalibration",
+];
+
+/// 既定で無効な新機能。`features` に明示登録されていない限り実行しない。
+pub const FEATURES_DEFAULT_OFF: &[&str] = &[
+    "profileMood",
+    "selfThread",
+    "tlAtmosphere",
+    "opsDigest",
+    "memoryConsolidation",
+    "inquiryProject",
+    "toolGapRfc",
+    "behaviorCalibration",
 ];
 
 pub fn is_known_feature(name: &str) -> bool {
@@ -221,7 +248,7 @@ impl AutonomySafetyController {
             .as_ref()
             .and_then(|f| f.get(feature))
             .copied()
-            .unwrap_or(true)
+            .unwrap_or(!FEATURES_DEFAULT_OFF.contains(&feature))
     }
 
     pub fn is_feature_enabled(&self, feature: &str, config: &AutonomyGuardrailConfig) -> bool {
@@ -329,6 +356,52 @@ impl AutonomySafetyController {
         }
         AutonomyActionDecision::Allowed { dry_run }
     }
+
+    /// 運用ダイジェスト向けの読み取り専用メトリクススナップショットを返す。
+    pub fn snapshot_metrics(&self) -> AutonomyMetricsSnapshot {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = now_ms();
+        let today = today_key();
+        let (daily_count, unique_users_today) = if state.current_day == today {
+            (state.daily_count, state.user_daily_counts.len())
+        } else {
+            (0, 0)
+        };
+        let hourly_count = state
+            .hourly_timestamps
+            .iter()
+            .filter(|ts| now - **ts < HOUR_MS)
+            .count();
+        let recent_guard_violations = state
+            .recent_guard_violations
+            .iter()
+            .filter(|ts| now - **ts < TEN_MINUTES_MS)
+            .count();
+        AutonomyMetricsSnapshot {
+            day: today,
+            daily_count,
+            hourly_count,
+            recent_guard_violations,
+            circuit_open: state.circuit_open_until > now,
+            kill_switch_active: self.stop_file.as_ref().is_some_and(|p| p.exists()),
+            unique_users_today,
+        }
+    }
+}
+
+/// 運用ダイジェスト用の T0 数値スナップショット（個人識別子・本文は含めない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutonomyMetricsSnapshot {
+    pub day: String,
+    pub daily_count: usize,
+    pub hourly_count: usize,
+    pub recent_guard_violations: usize,
+    pub circuit_open: bool,
+    pub kill_switch_active: bool,
+    pub unique_users_today: usize,
 }
 
 fn write_state_atomic(path: &Path, state: &ControllerState) -> Result<(), String> {
@@ -387,7 +460,6 @@ mod tests {
             "wanderPost",
             "wanderReaction",
             "wanderPoll",
-            "wanderBookmark",
             "wanderRenote",
             "wanderFollow",
             "reactionFollowUp",
@@ -398,6 +470,14 @@ mod tests {
             "followBack",
             "autoNote",
             "keywordComposition",
+            "profileMood",
+            "selfThread",
+            "tlAtmosphere",
+            "opsDigest",
+            "memoryConsolidation",
+            "inquiryProject",
+            "toolGapRfc",
+            "behaviorCalibration",
         ] {
             assert!(is_known_feature(name), "missing known feature: {name}");
         }
@@ -421,6 +501,20 @@ mod tests {
         controller.set_feature_enabled("wanderReply", false);
         controller.record_guardrail_trip(&config);
         assert!(controller.state_path.is_none());
+    }
+
+    #[test]
+    fn new_features_default_off_while_existing_features_remain_on() {
+        let controller = AutonomySafetyController::new();
+        let config = AutonomyGuardrailConfig::default();
+        assert!(controller.is_feature_enabled("wanderReply", &config));
+        assert!(controller.is_feature_enabled("autoNote", &config));
+        for feature in FEATURES_DEFAULT_OFF {
+            assert!(
+                !controller.is_feature_enabled(feature, &config),
+                "new feature should default off: {feature}"
+            );
+        }
     }
 
     #[test]

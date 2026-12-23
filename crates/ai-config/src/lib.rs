@@ -153,6 +153,30 @@ impl Config {
     pub fn aichat_llm_guard(&self) -> Option<&AichatLlmGuard> {
         self.aichat.as_ref()?.llm_guard.as_ref()
     }
+    pub fn aichat_profile_mood(&self) -> Option<&AichatProfileMood> {
+        self.aichat.as_ref()?.profile_mood.as_ref()
+    }
+    pub fn aichat_self_thread(&self) -> Option<&AichatSelfThread> {
+        self.aichat.as_ref()?.self_thread.as_ref()
+    }
+    pub fn aichat_tl_atmosphere(&self) -> Option<&AichatTlAtmosphere> {
+        self.aichat.as_ref()?.tl_atmosphere.as_ref()
+    }
+    pub fn aichat_ops_digest(&self) -> Option<&AichatOpsDigest> {
+        self.aichat.as_ref()?.ops_digest.as_ref()
+    }
+    pub fn aichat_memory_consolidation(&self) -> Option<&AichatMemoryConsolidation> {
+        self.aichat.as_ref()?.memory_consolidation.as_ref()
+    }
+    pub fn aichat_inquiry_project(&self) -> Option<&AichatInquiryProject> {
+        self.aichat.as_ref()?.inquiry_project.as_ref()
+    }
+    pub fn aichat_tool_gap_rfc(&self) -> Option<&AichatToolGapRfc> {
+        self.aichat.as_ref()?.tool_gap_rfc.as_ref()
+    }
+    pub fn aichat_behavior_calibration(&self) -> Option<&AichatBehaviorCalibration> {
+        self.aichat.as_ref()?.behavior_calibration.as_ref()
+    }
     pub fn llm_openai(&self) -> Option<&LlmOpenaiSection> {
         self.llm.as_ref()?.openai.as_ref()
     }
@@ -355,7 +379,6 @@ host = "https://example.com"
 [bot]
 token = "tok"
 [aichat.wander]
-enableBookmarks = true
 enableRenotes = true
 enableFollows = true
 humanizeReactions = false
@@ -366,7 +389,6 @@ invitedOnly = false
 "#;
         let config: crate::Config = toml::from_str(toml_src).expect("parse");
         let wander = config.aichat_wander().expect("wander");
-        assert_eq!(wander.enable_bookmarks, Some(true));
         assert_eq!(wander.enable_renotes, Some(true));
         assert_eq!(wander.enable_follows, Some(true));
         assert_eq!(wander.humanize_reactions, Some(false));
@@ -383,7 +405,6 @@ invitedOnly = false
         let toml_src = format!("{MINIMAL}\n[aichat.wander]\n[aichat.reactionFollowUp]\n");
         let config: crate::Config = toml::from_str(&toml_src).expect("parse");
         let wander = config.aichat_wander().expect("wander");
-        assert!(wander.bookmarks_enabled());
         assert!(!wander.renotes_enabled());
         assert!(!wander.follows_enabled());
         assert!(wander.humanize_reactions_enabled());
@@ -730,6 +751,14 @@ pub struct AichatSection {
     pub social: Option<AichatSocial>,
     pub self_improvement: Option<AichatSelfImprovement>,
     pub subagent: Option<AichatSubagent>,
+    pub profile_mood: Option<AichatProfileMood>,
+    pub self_thread: Option<AichatSelfThread>,
+    pub tl_atmosphere: Option<AichatTlAtmosphere>,
+    pub ops_digest: Option<AichatOpsDigest>,
+    pub memory_consolidation: Option<AichatMemoryConsolidation>,
+    pub inquiry_project: Option<AichatInquiryProject>,
+    pub tool_gap_rfc: Option<AichatToolGapRfc>,
+    pub behavior_calibration: Option<AichatBehaviorCalibration>,
     pub tools: Option<AichatTools>,
     pub conversation: Option<AichatConversation>,
     pub respond_to_all_mentions: Option<bool>,
@@ -759,6 +788,83 @@ pub struct AichatSubagent {
     pub max_concurrent: Option<usize>,
     pub timeout_seconds: Option<u64>,
     pub max_rounds: Option<usize>,
+}
+
+/// プロフィールの静かな衣替え（カスタムフィールド1枠のみ気分連動更新）の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatProfileMood {
+    pub enabled: Option<bool>,
+    pub field_name: Option<String>,
+    pub max_updates_per_day: Option<usize>,
+}
+
+/// 自己スレッドでの「言いそびれ・余韻」設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatSelfThread {
+    pub enabled: Option<bool>,
+    pub probability: Option<f64>,
+    pub min_delay_minutes: Option<u64>,
+    pub max_delay_minutes: Option<u64>,
+}
+
+/// ローカルTLの空気・速度同調（意図的沈黙）と匿名集計お題pollの設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatTlAtmosphere {
+    pub enabled: Option<bool>,
+    pub suppress_max_hours: Option<u64>,
+}
+
+/// master限定・日次運用＆安全ダイジェストの設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatOpsDigest {
+    pub enabled: Option<bool>,
+    pub interval_hours: Option<u64>,
+    pub send_to_master: Option<bool>,
+    pub output_path: Option<String>,
+}
+
+/// 睡眠時コンソリデーション（成長メモ剪定・矛盾検出・期限切れ予定棚卸し）の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatMemoryConsolidation {
+    pub enabled: Option<bool>,
+    pub active_hour_jst: Option<u32>,
+    pub max_diff_ratio: Option<f64>,
+    pub interval_hours: Option<u64>,
+}
+
+/// ゆるい定点観測・自由研究ループの設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatInquiryProject {
+    pub enabled: Option<bool>,
+    pub duration_days: Option<u64>,
+    pub min_samples: Option<usize>,
+    pub post_results: Option<bool>,
+}
+
+/// Tool Gap 検知とプラグイン試作 RFC 提案の設定（自動適用なし・master承認必須）。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatToolGapRfc {
+    pub enabled: Option<bool>,
+    pub threshold_count: Option<usize>,
+    pub window_days: Option<u64>,
+    pub max_proposals_per_week: Option<usize>,
+    pub reject_cooldown_days: Option<u64>,
+}
+
+/// 衛生指標に基づく行動パラメータ自己校正の設定。
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AichatBehaviorCalibration {
+    pub enabled: Option<bool>,
+    pub interval_days: Option<u64>,
+    pub max_delta_ratio: Option<f64>,
 }
 
 /// オーケストレーターモード (TS capabilities/mode.ts parity)。
@@ -819,8 +925,6 @@ pub struct AichatOrchestrator {
 pub struct AichatWander {
     pub enabled: Option<bool>,
     pub enable_posts: Option<bool>,
-    /// ブックマーク (後で見る) を自律行動に含めるか
-    pub enable_bookmarks: Option<bool>,
     /// リノート/引用を自律行動に含めるか (拡散を伴うため既定は無効)
     pub enable_renotes: Option<bool>,
     /// フォローを自律行動に含めるか (既定は無効)
@@ -872,9 +976,6 @@ pub struct AichatWander {
 }
 
 impl AichatWander {
-    pub fn bookmarks_enabled(&self) -> bool {
-        self.enable_bookmarks.unwrap_or(true)
-    }
     pub fn renotes_enabled(&self) -> bool {
         self.enable_renotes.unwrap_or(false)
     }

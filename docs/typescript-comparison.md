@@ -42,6 +42,19 @@ TS 版 `src/modules/registry.ts` に登録されている 33 モジュールは�
 | `info` | 稼働情報・master 向け詳細診断 | Node 固有指標の代わりに RSS/ホストメモリ/load average/DB/モジュール状態を返す |
 | `update-checker` | 新リリース通知 | 監視対象は `lqvp/ai` ではなく `lqvp/ai-rs` のリリース系列 |
 
+### ai-rs 独自の自律行動 (ADR 0007)
+
+TypeScript 版に対応実装がない ai-rs 独自の追加として、8 モジュールの自律行動群を搭載している。いずれも既定 `enabled = false`、個別 feature flag、`dryRun`、`.stop` kill switch で制御する。
+
+- `profile_mood`: プロフィールのカスタムフィールド 1 枠だけを日次気分に連動して更新（名前・アイコン・バイオは不変）
+- `self_thread`: 独り言への自己リプを低確率・最大 1 階層で追加（元投稿の公開範囲を継承）
+- `tl_atmosphere`: 公開 TL の空気を検知して自動投稿を一時抑制
+- `ops_digest`: 数値のみの運用・安全ダイジェストを master へ通知
+- `memory_consolidation`: 成長メモを深夜に整理（ロック・原子的書き込み・差分ガード付き）
+- `inquiry_project`: 公開 TL の全体語彙カウントだけを週単位で観測
+- `tool_gap_rfc`: ツール失敗カテゴリからプラグイン試作 RFC を生成（自動適用なし）
+- `behavior_calibration`: 衛生指標から投稿クールダウン等をクランプ範囲内で週次調整
+
 ## 内部アーキテクチャの主な違い
 
 | 領域 | TypeScript 版 | Rust 版 |
@@ -68,7 +81,7 @@ wander とリアクション周りを「全投稿に均一に反応する」機�
 
 wander の LLM には「何もしない」が最も自然な選択だと伝え、`reaction_budget` が 0 のティックではリアクションを禁止する。反応予算は日ごとの気分の強さ (`moodEnergy`) と時間帯係数から決まり、深夜は控えめになる。`moodLabel` はその日の気分をプロンプトに伝えるための表示用の値。絵文字は1投稿1つで、直近と同じものは `suggestedEmojis` から選び直し、代替がなければスキップする。`suggestedEmojis` には投稿に合いそうなカスタム絵文字候補を渡し、検証に通らない絵文字は決まりきった絵文字に差し替えずスキップする。リアクションの前には本文長に応じた読む時間と揺らぎを待ち、`humanizeReactions` / `minReactionDelaySeconds` / `maxReactionDelaySeconds` で調整できる。presence リアクションの開始も ±20% の範囲で揺らす。
 
-ブックマークは既定で有効、リノート/引用とフォローは既定で無効で、いずれも guardrail の予算と feature flag (`wanderBookmark` / `wanderRenote` / `wanderFollow`) で制限する。ブックマークは1ティック2件まで、リノートとフォローは1ティック1件まで。リアクションは会話の終端として扱い、`invitedOnly` (既定true) では「問いかけ・依頼・感想募集」へのリアクションだけ LLM に追いリプの是非を判断させる。旧来の確率による判定とプロンプト (`reaction-followup-legacy`) は `invitedOnly=false` のときだけ使う。
+リノート/引用とフォローは既定で無効で、いずれも guardrail の予算と feature flag (`wanderRenote` / `wanderFollow`) で制限する。リノートとフォローは1ティック1件まで。リアクションは会話の終端として扱い、`invitedOnly` (既定true) では「問いかけ・依頼・感想募集」へのリアクションだけ LLM に追いリプの是非を判断させる。旧来の確率による判定とプロンプト (`reaction-followup-legacy`) は `invitedOnly=false` のときだけ使う。
 
 wander が有効なときは LLM 側に反応判断を任せ、レガシーの emoji-react は停止する。停止するのは aichat が実際に動き、`wanderReaction` が無効化されておらず dry_run でもない場合に限る。それ以外は 70% スキップ、深夜 (JST 0:00〜5:59) の抑制、1時間あたり6件の上限、1時間より古い投稿の除外、直近絵文字の回避、ランダム遅延で機械感を減らす。
 
