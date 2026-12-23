@@ -203,8 +203,7 @@ pub fn render_draft_rfc(category: &str, summaries: &[String]) -> String {
              \"description\": \"Deterministically handle {category} tasks.\",\n\
              \"inputSchema\": {{\"type\": \"object\", \"properties\": {{\"input\": {{\"type\": \"string\"}}}}, \"required\": [\"input\"]}},\n\
          }}\n\n\
-         def run(args: dict) -> dict:\n\
-             return {{\"ok\": True, \"result\": args.get(\"input\", \"\")}}\n\
+         def run(args: dict) -> dict:\n    return {{\"ok\": True, \"result\": args.get(\"input\", \"\")}}\n\
          ```\n\n\
          ## 承認手順\n\
          1. 内容と権限境界を確認する。\n\
@@ -287,13 +286,18 @@ pub async fn run_tool_gap_rfc_tick(
         path: rfc_path.display().to_string(),
         approved: false,
     };
-    let _ = store
+    if let Err(e) = store
         .store
         .update(|st| {
             st.proposals.push(proposal.clone());
             ((), true)
         })
-        .await;
+        .await
+    {
+        tracing::warn!(error = %e, "tool_gap_rfc failed to record proposal; removing generated RFC");
+        let _ = std::fs::remove_file(&rfc_path);
+        return;
+    }
 
     if let Some(master_id) = ctx
         .runtime
@@ -336,7 +340,15 @@ pub async fn record_tool_gap(
     tool_name: &str,
     result: &str,
 ) {
-    if !result.starts_with("Error") {
+    let structured_error = serde_json::from_str::<serde_json::Value>(result)
+        .ok()
+        .and_then(|v| {
+            v.get("status")
+                .and_then(|s| s.as_str())
+                .map(|s| s.eq_ignore_ascii_case("error"))
+        })
+        .unwrap_or(false);
+    if !result.starts_with("Error") && !structured_error {
         return;
     }
     let Some(cfg) = config.aichat_tool_gap_rfc() else {
@@ -345,13 +357,18 @@ pub async fn record_tool_gap(
     if !cfg.enabled.unwrap_or(false) {
         return;
     }
-    let store = {
+    let Some((store, safety_controller)) = ({
         let guard = state_ref.lock().await;
-        guard.as_ref().map(|st| st.tool_gap_store.clone())
-    };
-    let Some(store) = store else {
+        guard
+            .as_ref()
+            .map(|st| (st.tool_gap_store.clone(), st.safety_controller.clone()))
+    }) else {
         return;
     };
+    let gcfg = build_guardrail_config(config);
+    if !safety_controller.is_feature_enabled(FEATURE_TOOL_GAP_RFC, &gcfg) {
+        return;
+    }
     let window_days = cfg.window_days.unwrap_or(DEFAULT_WINDOW_DAYS);
     let summary = format!("tool {tool_name} failed");
     store
@@ -404,5 +421,11 @@ mod tests {
             .await
             .is_none());
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn draft_rfc_keeps_python_return_indent() {
+        let rfc = render_draft_rfc("tz_convert", &["JST変換ズレ".to_string()]);
+        assert!(rfc.contains("def run(args: dict) -> dict:\n    return"));
     }
 }

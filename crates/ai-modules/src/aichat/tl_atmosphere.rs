@@ -104,14 +104,17 @@ impl TlAtmosphereStore {
     pub async fn trigger_suppression(&self, now_ms: i64, hours: u64) {
         let capped_hours = hours.clamp(1, 6);
         let until = now_ms + (capped_hours as i64) * 3_600_000;
-        let _ = self
+        if let Err(e) = self
             .store
             .update(|st| {
                 st.mood = AtmosphereMood::TenseOrSerious;
                 st.suppress_until_ms = st.suppress_until_ms.max(until);
                 ((), true)
             })
-            .await;
+            .await
+        {
+            tracing::warn!(error = %e, "tl_atmosphere failed to persist suppression");
+        }
     }
 
     /// 公開タイムラインのバッチを観測し、沈黙フラグだけを更新する。
@@ -123,7 +126,7 @@ impl TlAtmosphereStore {
     ) -> AtmosphereMood {
         let mood = analyze_public_batch(notes);
         let capped_hours = suppress_max_hours.clamp(1, 6);
-        let _ = self
+        if let Err(e) = self
             .store
             .update(|st| {
                 st.mood = mood;
@@ -134,7 +137,10 @@ impl TlAtmosphereStore {
                 }
                 ((), true)
             })
-            .await;
+            .await
+        {
+            tracing::warn!(error = %e, "tl_atmosphere failed to persist observation");
+        }
         mood
     }
 }

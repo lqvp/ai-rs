@@ -30,6 +30,9 @@ pub struct PendingSelfThread {
     /// 元投稿の公開範囲。返信でも同じ公開範囲を継承する。
     #[serde(default = "default_self_thread_visibility")]
     pub visibility: String,
+    /// 元投稿が連合しない設定だったかを継承する。
+    #[serde(default)]
+    pub local_only: bool,
     pub created_at_ms: i64,
     pub fire_after_ms: i64,
     /// 失敗時の再試行回数。
@@ -69,6 +72,7 @@ pub struct EnqueueParams<'a> {
     pub note_id: &'a str,
     pub text: &'a str,
     pub visibility: &'a str,
+    pub local_only: bool,
     pub now_ms: i64,
     pub probability: f64,
     pub min_delay_min: u64,
@@ -110,6 +114,7 @@ impl SelfThreadStore {
             note_id: params.note_id.to_string(),
             original_text: params.text.chars().take(400).collect(),
             visibility: normalize_self_thread_visibility(params.visibility),
+            local_only: params.local_only,
             created_at_ms: params.now_ms,
             fire_after_ms,
             attempts: 0,
@@ -181,7 +186,7 @@ impl SelfThreadStore {
             return false;
         }
         item.created_at_ms = now_ms;
-        item.fire_after_ms = now_ms + delay_ms;
+        item.fire_after_ms = defer_if_night_jst(now_ms + delay_ms);
         self.store
             .update(|st| {
                 if st.completed_note_ids.contains(&item.note_id)
@@ -226,6 +231,7 @@ pub async fn enqueue_from_post(
     note_id: &str,
     text: &str,
     visibility: &str,
+    local_only: bool,
     calibration_scale: f64,
 ) {
     let Some(cfg) = ctx.runtime.config.aichat_self_thread() else {
@@ -248,6 +254,7 @@ pub async fn enqueue_from_post(
             note_id,
             text,
             visibility,
+            local_only,
             now_ms,
             probability: prob,
             min_delay_min: min_delay,
@@ -288,7 +295,17 @@ pub async fn run_self_thread_tick(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if tl_atmosphere.is_suppressed(now_ms).await {
+    let tl_gate_enabled = ctx
+        .runtime
+        .config
+        .aichat_tl_atmosphere()
+        .and_then(|c| c.enabled)
+        .unwrap_or(false)
+        && safety_controller.is_feature_enabled(
+            super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
+            &gcfg,
+        );
+    if tl_gate_enabled && tl_atmosphere.is_suppressed(now_ms).await {
         return;
     }
     if !store.has_due(now_ms).await {
@@ -380,10 +397,51 @@ pub async fn run_self_thread_tick(
         return;
     }
 
+    // 生成中に空気・返信・kill switch が変わっていたら投稿しない。
+    if (tl_gate_enabled
+        && tl_atmosphere
+            .is_suppressed(chrono::Utc::now().timestamp_millis())
+            .await)
+        || !safety_controller.is_feature_enabled(FEATURE_SELF_THREAD, &gcfg)
+        || matches!(
+            safety_controller.check_autonomous_action(FEATURE_SELF_THREAD, None, false, &gcfg),
+            AutonomyActionDecision::Blocked(_)
+        )
+    {
+        if !store.requeue(candidate, now_ms, 30 * 60_000).await {
+            tracing::debug!("self_thread retry limit reached");
+        }
+        return;
+    }
+    let children_after = match ctx
+        .runtime
+        .api
+        .api::<Vec<serde_json::Value>>(
+            "notes/children",
+            &serde_json::json!({ "noteId": candidate.note_id, "limit": 5 }),
+            true,
+        )
+        .await
+    {
+        Ok(children) => children,
+        Err(e) => {
+            tracing::warn!(error = %e, note_id = %candidate.note_id, "self_thread failed to re-fetch children; skipping");
+            if !store.requeue(candidate, now_ms, 30 * 60_000).await {
+                tracing::debug!("self_thread retry limit reached");
+            }
+            return;
+        }
+    };
+    if !children_after.is_empty() {
+        store.mark_completed(&candidate.note_id).await;
+        return;
+    }
+
     let note = CreateNote {
         text: Some(text.chars().take(120).collect()),
         reply_id: Some(candidate.note_id.clone()),
         visibility: Some(candidate.visibility.clone()),
+        local_only: Some(candidate.local_only),
         ..Default::default()
     };
     if let Err(e) = ctx.runtime.api.create_note(note).await {
@@ -423,6 +481,7 @@ mod tests {
                 note_id: "n1",
                 text: "お茶いれる",
                 visibility: "public",
+                local_only: true,
                 now_ms: noon_jst,
                 probability: 0.2,
                 min_delay_min: 5,
@@ -434,7 +493,9 @@ mod tests {
         assert!(ok);
         assert!(store.pop_due(noon_jst + 60_000).await.is_none());
         let popped = store.pop_due(noon_jst + 6 * 60_000).await;
-        assert_eq!(popped.map(|x| x.note_id), Some("n1".to_string()));
+        let popped = popped.expect("due candidate");
+        assert_eq!(popped.note_id, "n1");
+        assert!(popped.local_only);
         store.mark_completed("n1").await;
         // 同じ note_id は再登録されない
         let dup = store
@@ -442,6 +503,7 @@ mod tests {
                 note_id: "n1",
                 text: "お茶いれる",
                 visibility: "public",
+                local_only: false,
                 now_ms: noon_jst,
                 probability: 0.2,
                 min_delay_min: 5,

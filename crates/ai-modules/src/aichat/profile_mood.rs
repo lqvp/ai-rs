@@ -108,14 +108,14 @@ pub fn merge_profile_field(
     let mut replaced = false;
     for item in existing {
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
         if name == field_name {
             if !replaced {
                 out.push(serde_json::json!({ "name": field_name, "value": field_value }));
                 replaced = true;
             }
-        } else if !name.is_empty() {
-            out.push(serde_json::json!({ "name": name, "value": value }));
+        } else {
+            // 名前が空・値が非文字列の既存項目も触らずそのまま残す。
+            out.push(item.clone());
         }
     }
     if !replaced {
@@ -169,6 +169,10 @@ pub async fn run_profile_mood_tick(
     let now_jst = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
     let today = now_jst.format("%Y-%m-%d").to_string();
     let hour_jst = chrono::Timelike::hour(&now_jst);
+    // 深夜の固定文言で1日の更新枠を消費しないよう、朝になるまで更新しない。
+    if hour_jst < 7 {
+        return;
+    }
 
     let st = mood_store.load().await;
     if st.day == today && st.updates_today >= max_per_day {
@@ -270,6 +274,19 @@ mod tests {
         // 既存4枠を削らず、空きが無いので追加しない
         assert_eq!(merged[3]["name"], "d");
         assert_eq!(merged[3]["value"], "4");
+    }
+
+    #[test]
+    fn merge_profile_field_preserves_unknown_items() {
+        let existing = vec![
+            serde_json::json!({"name": "", "value": "空名"}),
+            serde_json::json!({"name": "a", "value": 123}),
+        ];
+        let merged = merge_profile_field(&existing, "いまの調子", "元気");
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0], existing[0]);
+        assert_eq!(merged[1], existing[1]);
+        assert_eq!(merged[2]["name"], "いまの調子");
     }
 
     #[test]

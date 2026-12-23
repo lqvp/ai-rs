@@ -680,6 +680,7 @@ impl Module for AichatModule {
                                 .and_then(|c| c.enabled)
                                 .unwrap_or(false);
                             let gcfg = build_guardrail_config(&ctx2.runtime.config);
+                            super::wander_tick::observe_tl_atmosphere(&ctx2, &state_ref).await;
                             if tl_gate_enabled
                                 && safety_controller.is_feature_enabled(
                                     super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,

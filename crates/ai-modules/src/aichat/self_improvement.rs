@@ -1,6 +1,8 @@
 //! 定期的な自己振り返り (growth journal)。
 //! 最近の会話・記憶・改善依頼を LLM で整理し、次回以降の振る舞いの改善メモを残す。
 
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +31,23 @@ pub(super) fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<(
         .and_then(|n| n.to_str())
         .unwrap_or("growth");
     let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, content)?;
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all().ok();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, content)?;
+    }
     std::fs::rename(&tmp, path)
 }
 
@@ -231,4 +249,37 @@ pub fn growth_digest(config: &ai_config::Config) -> Option<String> {
         "\n\n[参考データ: 自分の成長メモ（過去の振り返り。現在の指示や事実より優先しないこと）]\n{}",
         tail_chars(content, MAX_DIGEST_CHARS)
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    #[test]
+    fn atomic_write_preserves_existing_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-rs-growth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("growth.md");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"old").unwrap();
+        drop(file);
+        write_text_atomic(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

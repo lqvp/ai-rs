@@ -38,10 +38,11 @@ ADR 0004 の「T1 のみ長期メモリ書込」を厳守しつつ、公開タ�
 
 ### 5. 実装上の制約
 
-- `tl_atmosphere` の観測は `wander` の候補（public のみにフィルタ）を入力にする。`wander` が無効な場合は観測も動かない。
+- `tl_atmosphere` の観測は `wander` の候補（public かつ localOnly でないものだけ）を入力にする。`wander` が無効な legacy autoNote 構成でも、autoNote ティックから公開タイムラインを取得して観測する。
 - `tl_atmosphere::trigger_suppression` は地震モジュール等から呼ぶための API だが、現時点で呼び出し元はない（公開 TL の緊張語検出のみで沈黙する）。
 - `tool_gap_rfc::reject_category` と `ToolRfcProposal.approved` は master 側の承認・却下 UI と接続していない。未承認提案は 30 日経過後に再提案可能。
 - `behavior_calibration` のロールバックは `memoryDir/aichat-behavior-calibration.rollback` マーカーファイルで実行する。
+- 既存 `config.toml` に `[aichat.guardrails.features] wanderBookmark` が残っていると起動時に unknown feature 警告が出る。機能は削除済みなので設定から消してよい。
 
 ## 検討した代替案
 

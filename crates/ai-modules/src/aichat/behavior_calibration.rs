@@ -90,20 +90,25 @@ pub fn compute_next_params(
             (current.self_thread_probability_scale * (1.0 - delta * 0.5)).clamp(0.5, 1.3);
     } else if collision_rate == 0.0 && repeat_rate == 0.0 {
         // 問題がなければ基準値 1.0 側へ緩やかに戻す
-        next.post_cooldown_multiplier = (current.post_cooldown_multiplier
-            + (1.0 - current.post_cooldown_multiplier) * 0.2)
-            .clamp(0.8, 1.5);
+        next.post_cooldown_multiplier =
+            limited_step(current.post_cooldown_multiplier, 1.0, delta).clamp(0.8, 1.5);
+        next.self_thread_probability_scale =
+            limited_step(current.self_thread_probability_scale, 1.0, delta).clamp(0.5, 1.3);
     }
 
     if repeat_rate > 0.20 {
         next.low_energy_restraint_scale =
             (current.low_energy_restraint_scale * (1.0 - delta)).clamp(0.5, 1.2);
     } else if repeat_rate == 0.0 {
-        next.low_energy_restraint_scale = (current.low_energy_restraint_scale
-            + (1.0 - current.low_energy_restraint_scale) * 0.2)
-            .clamp(0.5, 1.2);
+        next.low_energy_restraint_scale =
+            limited_step(current.low_energy_restraint_scale, 1.0, delta).clamp(0.5, 1.2);
     }
     next
+}
+
+fn limited_step(current: f64, target: f64, delta: f64) -> f64 {
+    let max_step = current.abs() * delta;
+    current + (target - current).clamp(-max_step, max_step)
 }
 
 #[derive(Clone)]
@@ -205,6 +210,7 @@ pub async fn run_behavior_calibration_tick(
             let _ = std::fs::remove_file(&rollback_marker);
             tracing::info!("behavior_calibration rolled back by marker");
         } else {
+            let _ = std::fs::remove_file(&rollback_marker);
             tracing::warn!("behavior_calibration rollback marker found but no previous params");
         }
         return;
@@ -277,5 +283,23 @@ mod tests {
         let next = compute_next_params(&cur, &tel, 0.15);
         assert!(next.post_cooldown_multiplier > 1.0 && next.post_cooldown_multiplier <= 1.15);
         assert!(next.low_energy_restraint_scale < 1.0 && next.low_energy_restraint_scale >= 0.85);
+    }
+
+    #[test]
+    fn return_to_baseline_respects_max_delta() {
+        let cur = CalibrationParams {
+            post_cooldown_multiplier: 1.5,
+            low_energy_restraint_scale: 0.5,
+            ..Default::default()
+        };
+        let tel = HygieneTelemetry {
+            posts_total: 3,
+            time_collisions: 0,
+            repetitive_posts: 0,
+            ..Default::default()
+        };
+        let next = compute_next_params(&cur, &tel, 0.15);
+        assert!((next.post_cooldown_multiplier - 1.275).abs() < 1e-9);
+        assert!(next.low_energy_restraint_scale > 0.5 && next.low_energy_restraint_scale < 1.0);
     }
 }

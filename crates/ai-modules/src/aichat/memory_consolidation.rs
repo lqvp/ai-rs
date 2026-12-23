@@ -36,14 +36,14 @@ pub fn is_safe_consolidation_diff(before: &str, after: &str, max_diff_ratio: f64
     if len_delta > ratio_limit {
         return false;
     }
-    let before_lines: HashSet<&str> = before
+    let before_lines: HashSet<String> = before
         .lines()
-        .map(str::trim)
+        .map(normalize_growth_line)
         .filter(|l| !l.is_empty())
         .collect();
-    let after_lines: HashSet<&str> = after
+    let after_lines: HashSet<String> = after
         .lines()
-        .map(str::trim)
+        .map(normalize_growth_line)
         .filter(|l| !l.is_empty())
         .collect();
     if before_lines.is_empty() {
@@ -52,7 +52,26 @@ pub fn is_safe_consolidation_diff(before: &str, after: &str, max_diff_ratio: f64
     let retained = before_lines.intersection(&after_lines).count() as f64;
     let retention_ratio = retained / before_lines.len() as f64;
     // 少なくとも (1 - ratio_limit) の主要行が残っていること
-    retention_ratio >= (1.0 - ratio_limit) * 0.7
+    let added_ratio =
+        after_lines.difference(&before_lines).count() as f64 / before_lines.len() as f64;
+    retention_ratio >= 1.0 - ratio_limit && added_ratio <= ratio_limit
+}
+
+fn normalize_growth_line(line: &str) -> String {
+    let trimmed = line
+        .trim()
+        .trim_start_matches(['-', '*', '+', '•', '・'])
+        .trim_start();
+    let digit_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if digit_end > 0 {
+        let rest = &trimmed[digit_end..];
+        if let Some(r) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            return r.trim_start().to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 fn resolve_growth_path(config: &ai_config::Config) -> PathBuf {
@@ -70,7 +89,7 @@ fn save_snapshot(memory_dir: &str, content: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let path = dir.join(format!("aichat-growth-{stamp}.md"));
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    super::self_improvement::write_text_atomic(&path, content).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -180,6 +199,11 @@ pub async fn run_memory_consolidation_tick(
             after_chars = after.chars().count(),
             "memory_consolidation rejected: diff exceeded safety bound"
         );
+        return;
+    }
+
+    if !safety_controller.is_feature_enabled(FEATURE_MEMORY_CONSOLIDATION, &gcfg) {
+        tracing::info!("memory_consolidation aborted: disabled during generation");
         return;
     }
 

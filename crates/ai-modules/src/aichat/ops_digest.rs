@@ -68,6 +68,8 @@ fn resolve_output_path(config: &ai_config::Config, cfg: &ai_config::AichatOpsDig
     }
 }
 
+static LAST_DRY_RUN_MS: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
+
 pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Option<AichatState>>>) {
     let Some(cfg) = ctx.runtime.config.aichat_ops_digest() else {
         return;
@@ -139,6 +141,13 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
     });
 
     if dry_run {
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Ok(mut last) = LAST_DRY_RUN_MS.lock() {
+            if last.is_some_and(|l| now.saturating_sub(l) < interval_hours as i64 * 3_600_000) {
+                return;
+            }
+            *last = Some(now);
+        }
         tracing::info!(report = %report, "ops_digest dryRun: skipping write and notify");
         return;
     }
