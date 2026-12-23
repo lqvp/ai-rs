@@ -1,5 +1,7 @@
 # ADR 0001: agent-toolbox MCP サーバーによる汎用ツール実行と Markdown メモ
 
+> 2026-12-23: 本番は [ADR 0007](0007-aio-sandbox.md) の AIO Sandbox に移行済み。この ADR は当時の設計記録として残す。
+
 - 日付: 2026-12-21
 - 状態: 採用
 

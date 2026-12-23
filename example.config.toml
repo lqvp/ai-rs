@@ -90,15 +90,16 @@ poll = true
 # [aichat.tools]
 # maxRounds = 0                # ツール実行ラウンドの通常上限。0 で無制限（未設定は既定 5）。Webツール有効時は進捗に応じ最大 10 まで延長される
 
-# [aichat.tools.mcpServers.agent_toolbox]
-# url = "http://agent-toolbox:8791/mcp"
+# [aichat.tools.mcpServers.aio_sandbox]
+# url = "http://aio-sandbox:8080/mcp"
 # type = "streamable-http"
-# timeoutMs = 25000
-# allowTools = ["run_python", "read_file", "write_file", "list_files", "reload_tools", "plugin_*"]
+# headers = { "Authorization" = "Bearer ${env:AIO_SANDBOX_API_KEY}" }
+# timeoutMs = 60000
+# allowTools = ["sandbox_execute_bash", "sandbox_execute_code", "sandbox_file_operations", "sandbox_str_replace_editor", "sandbox_get_context", "sandbox_get_packages", "sandbox_convert_to_markdown", "browser_navigate", "browser_get_markdown", "browser_get_text", "browser_read_links", "browser_screenshot"]
 # allowNonMaster = false
 # allowInThirdPartyContext = false
 # maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）
-# maxToolsPerServer = 32  # 組み込み5 + プラグイン多数を公開する場合
+# maxToolsPerServer = 32
 
 # [aichat.tools.mcpServers.instabox]
 # url = "https://api.instabox.sh/mcp"
