@@ -45,6 +45,8 @@ OSS のエージェント向けサンドボックスを比較した。
    - `sandbox_get_context`、`sandbox_get_packages`、`sandbox_convert_to_markdown` を read-only として扱う。
    - これらはサンドボックスの状態に依存し、同じ応答内の書き込みで結果が変わるため parallel-safe にはせず、呼び出し順を保って直列実行する。
    - `sandbox_execute_bash`、`sandbox_execute_code`、`sandbox_file_operations`、`sandbox_str_replace_editor` は write 扱いのままにする。
+6. **AIO のツールを同一引数の重複排除から外す**
+   - AIO Sandbox は状態を持つため、書き込みやページ遷移の後に同じ引数で再実行できるよう、`mcp__aio_sandbox__` を `is_dedupe_exempt` の対象にする。
 
 ## 代替案
 
@@ -67,7 +69,8 @@ OSS のエージェント向けサンドボックスを比較した。
 ## 運用
 
 - 切り替え手順: バックアップを取る、compose のサービスを置換する、`.env` に `AIO_SANDBOX_API_KEY` を追加する、`config.toml` の MCP サーバーを置換する、ワークスペースを `chmod -R a+rwX` する、`docker compose up -d --remove-orphans` を実行する、`docker logs ai-app-1` と `aio-sandbox` の health を確認する。
+- `PLAYBOOK.md` は自動更新されないため、独自の人格・ルールを残しつつ、旧ツール（`write_file`、`run_python`、`reload_tools`、`plugins/`）の案内を AIO 向け（`sandbox_execute_bash` など）に置き換える。
 - cron を登録する前に、sandbox から変更できない `/home/m/ai/logs/` を cron ユーザー `m` が書き込める状態で作成する（例: `mkdir -p /home/m/ai/logs && chmod 700 /home/m/ai/logs`）。ディレクトリがないとリダイレクトに失敗し、`docker exec` が起動しない。
-- ロールバック: `crontab -l | grep -v 'docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py' | crontab -` で AIO 向けのホスト cron だけを外し、`docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻して、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。定期計測は旧環境の `scripts/ping_scheduler.py` を起動し直すか、agent-toolbox 向けに `docker exec` する cron へ差し替える。
+- ロールバック: `crontab -l | grep -v 'docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py' | crontab -` で AIO 向けのホスト cron だけを外し、`docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻して、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。定期計測は旧環境の `scripts/ping_scheduler.py` を起動し直すか、agent-toolbox 向けに `docker exec` する cron へ差し替える。移行後に `gem` が作ったファイル（umask 022 では 0644）は uid 65532 の旧 toolbox から書き込めないため、`chmod -R a+rwX /home/m/ai/agent-workspace` で権限を調整し、`PLAYBOOK.md` の案内も旧環境向けに戻す。
 - 検証: `POST /mcp` で `initialize`、`tools/list`、`sandbox_execute_bash` を確認する。`docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py` で `ping_log.jsonl` への追記を確認する。
 - 今後の課題: ブラウザツールの read-only 分類、egress 制限 (`PROXY_SERVER` やネットワーク分離)、AIO Sandbox のバージョン更新時のタグ pin と allowTools の確認。
