@@ -1114,7 +1114,7 @@ pub struct AichatTools {
     pub misskey: Option<AichatToolsMisskey>,
     /// MCP サーバー設定は構造が動的なので生のまま保持
     pub mcp_servers: Option<toml::Value>,
-    /// 1ターン内のツール実行ラウンド上限。0 または未設定は無制限。
+    /// 1ターン内のツール実行ラウンド上限。0 は無制限、未設定は既定 5。
     pub max_rounds: Option<usize>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
