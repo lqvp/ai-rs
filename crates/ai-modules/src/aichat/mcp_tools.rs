@@ -6,7 +6,7 @@
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -16,6 +16,7 @@ const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
 const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
 const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
 const MAX_TOOL_RESULT_CHARS: usize = 4000;
+const MAX_OMISSION_NOTES_BYTES: usize = 512;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 const OPENAI_TOOL_NAME_MAX_CHARS: usize = 64;
 
@@ -312,7 +313,7 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     let mut text_parts: Vec<String> = Vec::new();
     let mut non_text: Vec<serde_json::Value> = Vec::new();
     let mut images: Vec<McpImage> = Vec::new();
-    let mut omitted_notes: Vec<String> = Vec::new();
+    let mut omitted_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     for block in blocks {
         match block.get("type").and_then(|t| t.as_str()) {
             Some("text") => {
@@ -339,7 +340,9 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                     None
                 };
                 if let Some(reason) = omitted_reason {
-                    omitted_notes.push(format!("[image omitted ({reason}): {mime_type}]"));
+                    *omitted_counts
+                        .entry((reason.to_string(), mime_type))
+                        .or_insert(0) += 1;
                 } else {
                     images.push(McpImage {
                         mime_type: mime_type.clone(),
@@ -364,12 +367,19 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     if out.is_empty() {
         out = "(no content)".to_string();
     }
-    if omitted_notes.is_empty() {
+    if omitted_counts.is_empty() {
         out = truncate(&out, MAX_TOOL_RESULT_CHARS);
     } else {
-        let notes = omitted_notes.join("\n");
-        let reserve = notes.chars().count() + 1;
-        let base_limit = MAX_TOOL_RESULT_CHARS.saturating_sub(reserve);
+        let raw_notes = omitted_counts
+            .iter()
+            .map(|((reason, mime_type), count)| {
+                format!("[image omitted ({reason}) x{count}: {mime_type}]")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let notes = truncate(&raw_notes, MAX_OMISSION_NOTES_BYTES);
+        let reserve = notes.len() + 1;
+        let base_limit = MAX_TOOL_RESULT_CHARS.saturating_sub(reserve + 3);
         let mut combined = truncate(&out, base_limit);
         if !combined.is_empty() {
             combined.push('\n');
@@ -1221,10 +1231,10 @@ mod tests {
         assert_eq!(out.images[0].mime_type, "image/png");
         assert!(out
             .text
-            .contains("[image omitted (size limit): image/jpeg]"));
+            .contains("[image omitted (size limit) x1: image/jpeg]"));
         assert!(out
             .text
-            .contains("[image omitted (unsupported format): image/svg+xml]"));
+            .contains("[image omitted (unsupported format) x1: image/svg+xml]"));
 
         let error = serde_json::json!({
             "isError": true,
@@ -1246,7 +1256,28 @@ mod tests {
         let out = format_mcp_tool_output(&long_text);
         assert!(out
             .text
-            .contains("[image omitted (size limit): image/jpeg]"));
+            .contains("[image omitted (size limit) x1: image/jpeg]"));
+
+        let many = serde_json::json!({
+            "content": (0..1000)
+                .map(|_| serde_json::json!({"type": "image", "mimeType": "image/png", "data": ""}))
+                .collect::<Vec<_>>()
+        });
+        let out = format_mcp_tool_output(&many);
+        assert!(out.text.contains("x1000"));
+        assert!(out.text.len() <= MAX_TOOL_RESULT_CHARS + 8);
+
+        let many_mimes = serde_json::json!({
+            "content": (0..100)
+                .map(|i| serde_json::json!({
+                    "type": "image",
+                    "mimeType": format!("image/x-{i}"),
+                    "data": "QQ=="
+                }))
+                .collect::<Vec<_>>()
+        });
+        let out = format_mcp_tool_output(&many_mimes);
+        assert!(out.text.len() <= MAX_TOOL_RESULT_CHARS + 8);
     }
 
     #[test]
