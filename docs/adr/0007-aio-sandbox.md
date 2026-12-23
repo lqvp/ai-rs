@@ -67,6 +67,7 @@ OSS のエージェント向けサンドボックスを比較した。
 ## 運用
 
 - 切り替え手順: バックアップを取る、compose のサービスを置換する、`.env` に `AIO_SANDBOX_API_KEY` を追加する、`config.toml` の MCP サーバーを置換する、ワークスペースを `chmod -R a+rwX` する、`docker compose up -d --remove-orphans` を実行する、`docker logs ai-app-1` と `aio-sandbox` の health を確認する。
-- ロールバック: `crontab -l | grep -v 'scripts/ping_once.py' | crontab -` でホスト cron の登録を外し、`docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻して、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。定期計測は旧環境の `scripts/ping_scheduler.py` を起動し直すか、agent-toolbox 向けに `docker exec` する cron へ差し替える。
+- cron を登録する前に、sandbox から変更できない `/home/m/ai/logs/` を cron ユーザー `m` が書き込める状態で作成する（例: `mkdir -p /home/m/ai/logs && chmod 700 /home/m/ai/logs`）。ディレクトリがないとリダイレクトに失敗し、`docker exec` が起動しない。
+- ロールバック: `crontab -l | grep -v 'docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py' | crontab -` で AIO 向けのホスト cron だけを外し、`docker-compose.yml.backup-pre-aio-sandbox-*` と `config.toml.backup-pre-aio-sandbox-*` を戻して、ローカルに残した `ai-agent-toolbox:latest` イメージで起動する。定期計測は旧環境の `scripts/ping_scheduler.py` を起動し直すか、agent-toolbox 向けに `docker exec` する cron へ差し替える。
 - 検証: `POST /mcp` で `initialize`、`tools/list`、`sandbox_execute_bash` を確認する。`docker exec -u gem aio-sandbox python3 /workspace/scripts/ping_once.py` で `ping_log.jsonl` への追記を確認する。
 - 今後の課題: ブラウザツールの read-only 分類、egress 制限 (`PROXY_SERVER` やネットワーク分離)、AIO Sandbox のバージョン更新時のタグ pin と allowTools の確認。

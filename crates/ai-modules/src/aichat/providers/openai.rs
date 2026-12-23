@@ -839,6 +839,23 @@ pub async fn gen_text_by_openai_detailed(
             .any(|c| !is_read_only_tool(&c.function.name));
         let _ = has_potential_write_tool;
 
+        // ツール予算は呼び出し順に確保する。並列ループが後続の読み取りを
+        // 先に check すると、呼び出し順と異なる順で枠が消費されるため。
+        let mut policy_errors: Vec<Option<String>> = vec![None; effective_tool_calls.len()];
+        for (idx, call) in effective_tool_calls.iter().enumerate() {
+            if duplicate_in_batch.contains(&call.id) || web_tool_context.cached_call(call).is_some()
+            {
+                continue;
+            }
+            let is_capability = provider.capability_names.contains(&call.function.name)
+                && call.function.name != crate::aichat::subagent::SUBAGENT_TOOL_START;
+            if let Err(reason) =
+                tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
+            {
+                policy_errors[idx] = Some(reason);
+            }
+        }
+
         // ツール実行 (TS parity — 重複抑制/cache/webコンテキスト登録)。
         // 読み取り系は同じ round 内で並列実行し、書き込み系は順番を保つ。
         let mut special_results: Vec<Option<String>> = vec![None; effective_tool_calls.len()];
@@ -860,11 +877,7 @@ pub async fn gen_text_by_openai_detailed(
             if !is_parallel_safe_tool(&call.function.name) {
                 continue;
             }
-            let is_capability = provider.capability_names.contains(&call.function.name)
-                && call.function.name != crate::aichat::subagent::SUBAGENT_TOOL_START;
-            if let Err(reason) =
-                tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
-            {
+            if let Some(reason) = policy_errors[idx].take() {
                 special_results[idx] = Some(reason);
                 continue;
             }
@@ -904,9 +917,7 @@ pub async fn gen_text_by_openai_detailed(
             }
             let is_capability = provider.capability_names.contains(&call.function.name)
                 && call.function.name != crate::aichat::subagent::SUBAGENT_TOOL_START;
-            if let Err(reason) =
-                tool_policy.check(&call.function.name, &call.function.arguments, is_capability)
-            {
+            if let Some(reason) = policy_errors[idx].take() {
                 special_results[idx] = Some(reason);
                 continue;
             }
