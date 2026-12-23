@@ -88,7 +88,7 @@ poll = true
 # wander・自動投稿・追いリプ等の自律アクションを停止する。ファイルを削除すると再開する。
 
 # [aichat.tools]
-# maxRounds = 0                # ツール実行ラウンド上限。0 で無制限（未設定は既定 5）
+# maxRounds = 0                # ツール実行ラウンドの通常上限。0 で無制限（未設定は既定 5）。Webツール有効時は進捗に応じ最大 10 まで延長される
 
 # [aichat.tools.mcpServers.agent_toolbox]
 # url = "http://agent-toolbox:8791/mcp"

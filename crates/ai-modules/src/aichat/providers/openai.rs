@@ -569,6 +569,7 @@ pub async fn gen_text_by_openai_detailed(
         base_options: &serde_json::Value,
         guard: &Arc<LlmUsageGuard>,
         tool_limit_reached: bool,
+        reserved_outcome: Option<LlmOutcomeRecorder>,
         extra_user_message: Option<&str>,
         user_id: Option<&str>,
     ) -> Result<String, String> {
@@ -591,8 +592,16 @@ pub async fn gen_text_by_openai_detailed(
             body["tools"] = serde_json::to_value(tools).unwrap_or_default();
             body["tool_choice"] = serde_json::json!("none");
         }
-        let res =
-            post_chat_completion(api_url, api_key, timeout_ms, &body, None, guard, user_id).await?;
+        let res = post_chat_completion(
+            api_url,
+            api_key,
+            timeout_ms,
+            &body,
+            reserved_outcome,
+            guard,
+            user_id,
+        )
+        .await?;
         let content = res
             .get("choices")
             .and_then(|c| c.as_array())
@@ -614,6 +623,7 @@ pub async fn gen_text_by_openai_detailed(
         base_options: &serde_json::Value,
         guard: &Arc<LlmUsageGuard>,
         tool_limit_reached: bool,
+        reserved_outcome: Option<LlmOutcomeRecorder>,
         user_id: Option<&str>,
     ) -> Result<String, String> {
         let mut text = fetch_final_text(
@@ -625,16 +635,26 @@ pub async fn gen_text_by_openai_detailed(
             base_options,
             guard,
             tool_limit_reached,
+            reserved_outcome,
             None,
             user_id,
         )
         .await?;
         if text.is_empty() {
             text = fetch_final_text(
-                api_url, api_key, timeout_ms, messages, tools, base_options, guard, tool_limit_reached,
+                api_url,
+                api_key,
+                timeout_ms,
+                messages,
+                tools,
+                base_options,
+                guard,
+                tool_limit_reached,
+                None,
                 Some("（システム通知: このリクエストではツール呼び出しを使用できません。必ず通常の文章で応答してください。）"),
                 user_id,
-            ).await?;
+            )
+            .await?;
         }
         Ok(text)
     }
@@ -787,6 +807,7 @@ pub async fn gen_text_by_openai_detailed(
                 &base_options,
                 &provider.guard,
                 false,
+                reserved_next_request.take(),
                 provider.user_id.as_deref(),
             )
             .await
@@ -979,6 +1000,7 @@ pub async fn gen_text_by_openai_detailed(
                 &base_options,
                 &provider.guard,
                 true,
+                reserved_next_request.take(),
                 provider.user_id.as_deref(),
             )
             .await
@@ -986,7 +1008,6 @@ pub async fn gen_text_by_openai_detailed(
                 Ok(t) => t,
                 Err(e) => return error_response(None, e),
             };
-            let _ = reserved_next_request.take();
             break;
         }
         if soft_max_rounds == Some(round + 1) {

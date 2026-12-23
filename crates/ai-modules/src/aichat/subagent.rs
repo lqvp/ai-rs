@@ -133,12 +133,8 @@ pub async fn start_subagent(
     };
 
     let timeout_seconds = cfg.timeout_seconds.unwrap_or(300).max(10);
-    // 0 は無制限。未設定は従来の既定 6 ラウンド
-    let max_rounds = match cfg.max_rounds {
-        Some(0) => None,
-        Some(n) => Some(n),
-        None => Some(6),
-    };
+    // 0 は無制限 (共通ツールビルダーで None に正規化)。未設定は従来の既定 6 ラウンド
+    let max_rounds = cfg.max_rounds.unwrap_or(6);
     let ctx_for_task = ctx.clone();
     let msg_for_task = msg.clone();
     let task_for_task = task.to_string();
@@ -183,7 +179,7 @@ async fn run_subagent(
     context: &str,
     llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
     mcp_manager: &Arc<super::mcp_tools::McpClientManager>,
-    max_rounds: Option<usize>,
+    max_rounds: usize,
 ) -> Option<String> {
     let config = &ctx.runtime.config;
     let servers: Option<std::collections::HashMap<String, super::mcp_tools::McpServerConfig>> =
@@ -244,7 +240,7 @@ async fn run_subagent(
         reply_id: msg.reply_id.clone(),
         quote_id: msg.quote_id.clone(),
         allow_web_tools: web_enabled,
-        max_rounds,
+        max_rounds: Some(max_rounds),
         integrations_allow_misskey_tools: false,
         misskey_allow_reaction: false,
         include_memory_tools: false,
