@@ -26,7 +26,7 @@
 - 長期記憶、親愛度、思考中リアクション、会話の連投合流・引き際制御
 - タイムライン散策 (wander)、スルーを含む人間らしい自律リアクション/返信/投稿、ブックマーク/引用/フォロー、定期の独り言
 - capability オーケストレーターによる自然言語のモジュール実行
-- Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP)
+- Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP / stdio)
 - `@user@host` のリモートユーザー解決と直近投稿の要約、読み取り/書き込みの分離、T1 grounding、確認待ちの永続化と write の exactly-once 台帳、自律機能の kill switch
 - `agent-toolbox` MCP サーバーによる master 向けの Python 実行と Markdown メモの読み書き。bot が `/workspace/plugins/` に Python プラグインを追加し、`reload_tools` で自分のツールを増やせる
 - InstaBox の hosted MCP によるクラウド Linux VM（root、Docker、apt、スナップショット）の利用。無料プランでは Linux のみで、macOS/Xcode は Pro が必要

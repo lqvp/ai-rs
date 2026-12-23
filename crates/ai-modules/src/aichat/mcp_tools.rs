@@ -1372,7 +1372,7 @@ for line in sys.stdin:
         manager
             .discover("timeout-test", &config)
             .await
-            .expect("discover should use the shorter discovery timeout");
+            .expect("discover should succeed with the fixed discovery timeout");
         let started = std::time::Instant::now();
         let result = manager
             .call_tool("timeout-test", "slow", serde_json::json!({}))
