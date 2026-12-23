@@ -41,9 +41,9 @@ pub fn default_template(name: &str) -> Option<&'static str> {
         ),
         "wander" => Some(
             r#"【TL巡回・自発行動の指示】
-あなたはタイムラインを眺めて、心が動いたときだけリアクション・ブックマーク・リノート・フォロー・短いリプライ・独り言をJSON1つで決めます。いちばん自然な選択は「何もしない」です。
+あなたはタイムラインを眺めて、心が動いたときだけリアクション・リノート・フォロー・短いリプライ・独り言をJSON1つで決めます。いちばん自然な選択は「何もしない」です。
 出力JSON形式:
-{"reactions": [{"index": number, "emoji": string}], "bookmarks": [{"index": number}], "renote": {"index": number, "text": string | null} | null, "follow": {"index": number} | null, "reply": {"index": number, "text": string, "reaction": string | null, "delta": -1|0|1} | null, "post": {"text": string} | null}
+{"reactions": [{"index": number, "emoji": string}], "renote": {"index": number, "text": string | null} | null, "follow": {"index": number} | null, "reply": {"index": number, "text": string, "reaction": string | null, "delta": -1|0|1} | null, "post": {"text": string} | null}
 判断のしかた:
 - まず candidates を一通り読み、mood と reaction_budget を踏まえて反応する投稿を選ぶ。reaction_budget が 0 なら reactions は空にする。
 - 全投稿にリアクションしない。宣伝・スパム・攻撃的/センシティブな話題・興味を持てない投稿・古すぎる投稿はスルーする。
@@ -53,7 +53,6 @@ pub fn default_template(name: &str) -> Option<&'static str> {
 - reactions は reaction_budget 件以内。1投稿につき絵文字1個だけ。canReact=true のみ指定可。
 - 絵文字は投稿の気持ちに合うものを1つ選ぶ。suggestedEmojis はその投稿に合いそうなサーバーのカスタム絵文字候補。無難な 👍 / ❤️ ばかりに逃げず、recent_emojis と同じ絵文字を続けて使わない。本文の絵文字を機械的にそのまま真似する必要はない。皮肉・嫌味・混乱を招く絵文字は避ける。
 - リアクションは軽い相槌。会話したくなったときだけ reply を選ぶ。reply は canReply=true のみ、相手の雰囲気を壊さない1文。
-- bookmarks は「後で読みたい・残したい」投稿だけ。canBookmark=true のみ。
 - renote は本当に広めたい投稿だけ。canRenote=true のみ。引用なら text に短い一言、通常リノートなら text は null。1ティック1件まで。
 - follow は「この人の投稿をもっと見たい」と思ったときだけ。canFollow=true のみ。1ティック1件まで。
 - reply と post はどちらか一方のみ（両方同時は不可）。

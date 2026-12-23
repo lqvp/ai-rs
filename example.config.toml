@@ -129,7 +129,6 @@ poll = true
 [aichat.wander]
 # enabled = false              # タイムライン自律反応
 # enablePosts = false          # 自律投稿
-# enableBookmarks = true       # 後で見る (ブックマーク)
 # enableRenotes = false        # リノート/引用 (拡散を伴うため既定OFF)
 # enableFollows = false        # フォロー (既定OFF)
 # timeline = "home"            # home / local / hybrid / global

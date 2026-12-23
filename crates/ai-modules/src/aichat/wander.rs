@@ -60,7 +60,6 @@ pub struct WanderPollSpec {
 #[derive(Debug, Clone, Default)]
 pub struct WanderDecision {
     pub reactions: Vec<(usize, String)>,
-    pub bookmarks: Vec<usize>,
     pub renote: Option<WanderRenoteDecision>,
     pub follow: Option<usize>,
     pub reply: Option<WanderReplyDecision>,
@@ -111,31 +110,6 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
                 }
             }
         }
-    }
-
-    let mut bookmarks = Vec::new();
-    let mut push_bookmark = |item: &serde_json::Value| {
-        let index = item
-            .get("index")
-            .and_then(serde_json::Value::as_i64)
-            .or_else(|| item.as_i64())
-            .unwrap_or(-1);
-        if index >= 0 && (index as usize) < candidate_count {
-            let index = index as usize;
-            if !bookmarks.contains(&index) {
-                bookmarks.push(index);
-            }
-        }
-    };
-    if let Some(arr) = obj.get("bookmarks").and_then(|b| b.as_array()) {
-        for item in arr {
-            push_bookmark(item);
-        }
-    } else if let Some(item) = obj.get("bookmarks").filter(|b| b.is_object() || b.is_i64()) {
-        push_bookmark(item);
-    }
-    if let Some(item) = obj.get("bookmark").filter(|b| b.is_object() || b.is_i64()) {
-        push_bookmark(item);
     }
 
     let renote = obj.get("renote").and_then(|r| {
@@ -243,7 +217,6 @@ pub fn parse_wander_decision(obj: &serde_json::Value, candidate_count: usize) ->
 
     WanderDecision {
         reactions,
-        bookmarks,
         renote,
         follow,
         reply,
@@ -316,7 +289,6 @@ mod tests {
     fn parse_decision_basic() {
         let obj = serde_json::json!({
             "reactions": [{"index": 0, "emoji": "👍"}, {"index": 99, "emoji": "❌"}],
-            "bookmarks": [{"index": 1}, {"index": 1}, {"index": 99}],
             "renote": {"index": 2, "text": " いい話 "},
             "follow": {"index": 0},
             "reply": {"index": 1, "text": "いいですね", "delta": 1, "reaction": "❤️"},
@@ -324,7 +296,6 @@ mod tests {
         });
         let d = parse_wander_decision(&obj, 3);
         assert_eq!(d.reactions.len(), 1);
-        assert_eq!(d.bookmarks, vec![1]);
         assert_eq!(d.renote.as_ref().map(|r| r.index), Some(2));
         assert_eq!(
             d.renote.as_ref().and_then(|r| r.text.as_deref()),
@@ -346,13 +317,11 @@ mod tests {
                 {"index": 0, "emoji": "❤️"},
                 {"index": 5, "emoji": "😺"}
             ],
-            "bookmarks": [1, 2, 2, -1, 99],
             "renote": {"index": 1, "text": "   "},
             "follow": 0
         });
         let d = parse_wander_decision(&obj, 3);
         assert_eq!(d.reactions, vec![(0, "👍".to_string())]);
-        assert_eq!(d.bookmarks, vec![1, 2]);
         assert_eq!(d.renote.as_ref().map(|r| r.index), Some(1));
         assert_eq!(d.renote.as_ref().and_then(|r| r.text.clone()), None);
         assert_eq!(d.follow, Some(0));

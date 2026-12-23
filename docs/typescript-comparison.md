@@ -81,7 +81,7 @@ wander とリアクション周りを「全投稿に均一に反応する」機�
 
 wander の LLM には「何もしない」が最も自然な選択だと伝え、`reaction_budget` が 0 のティックではリアクションを禁止する。反応予算は日ごとの気分の強さ (`moodEnergy`) と時間帯係数から決まり、深夜は控えめになる。`moodLabel` はその日の気分をプロンプトに伝えるための表示用の値。絵文字は1投稿1つで、直近と同じものは `suggestedEmojis` から選び直し、代替がなければスキップする。`suggestedEmojis` には投稿に合いそうなカスタム絵文字候補を渡し、検証に通らない絵文字は決まりきった絵文字に差し替えずスキップする。リアクションの前には本文長に応じた読む時間と揺らぎを待ち、`humanizeReactions` / `minReactionDelaySeconds` / `maxReactionDelaySeconds` で調整できる。presence リアクションの開始も ±20% の範囲で揺らす。
 
-ブックマークは既定で有効、リノート/引用とフォローは既定で無効で、いずれも guardrail の予算と feature flag (`wanderBookmark` / `wanderRenote` / `wanderFollow`) で制限する。ブックマークは1ティック2件まで、リノートとフォローは1ティック1件まで。リアクションは会話の終端として扱い、`invitedOnly` (既定true) では「問いかけ・依頼・感想募集」へのリアクションだけ LLM に追いリプの是非を判断させる。旧来の確率による判定とプロンプト (`reaction-followup-legacy`) は `invitedOnly=false` のときだけ使う。
+リノート/引用とフォローは既定で無効で、いずれも guardrail の予算と feature flag (`wanderRenote` / `wanderFollow`) で制限する。リノートとフォローは1ティック1件まで。リアクションは会話の終端として扱い、`invitedOnly` (既定true) では「問いかけ・依頼・感想募集」へのリアクションだけ LLM に追いリプの是非を判断させる。旧来の確率による判定とプロンプト (`reaction-followup-legacy`) は `invitedOnly=false` のときだけ使う。
 
 wander が有効なときは LLM 側に反応判断を任せ、レガシーの emoji-react は停止する。停止するのは aichat が実際に動き、`wanderReaction` が無効化されておらず dry_run でもない場合に限る。それ以外は 70% スキップ、深夜 (JST 0:00〜5:59) の抑制、1時間あたり6件の上限、1時間より古い投稿の除外、直近絵文字の回避、ランダム遅延で機械感を減らす。
 

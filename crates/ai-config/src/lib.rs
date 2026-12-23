@@ -379,7 +379,6 @@ host = "https://example.com"
 [bot]
 token = "tok"
 [aichat.wander]
-enableBookmarks = true
 enableRenotes = true
 enableFollows = true
 humanizeReactions = false
@@ -390,7 +389,6 @@ invitedOnly = false
 "#;
         let config: crate::Config = toml::from_str(toml_src).expect("parse");
         let wander = config.aichat_wander().expect("wander");
-        assert_eq!(wander.enable_bookmarks, Some(true));
         assert_eq!(wander.enable_renotes, Some(true));
         assert_eq!(wander.enable_follows, Some(true));
         assert_eq!(wander.humanize_reactions, Some(false));
@@ -407,7 +405,6 @@ invitedOnly = false
         let toml_src = format!("{MINIMAL}\n[aichat.wander]\n[aichat.reactionFollowUp]\n");
         let config: crate::Config = toml::from_str(&toml_src).expect("parse");
         let wander = config.aichat_wander().expect("wander");
-        assert!(wander.bookmarks_enabled());
         assert!(!wander.renotes_enabled());
         assert!(!wander.follows_enabled());
         assert!(wander.humanize_reactions_enabled());
@@ -919,8 +916,6 @@ pub struct AichatOrchestrator {
 pub struct AichatWander {
     pub enabled: Option<bool>,
     pub enable_posts: Option<bool>,
-    /// ブックマーク (後で見る) を自律行動に含めるか
-    pub enable_bookmarks: Option<bool>,
     /// リノート/引用を自律行動に含めるか (拡散を伴うため既定は無効)
     pub enable_renotes: Option<bool>,
     /// フォローを自律行動に含めるか (既定は無効)
@@ -972,9 +967,6 @@ pub struct AichatWander {
 }
 
 impl AichatWander {
-    pub fn bookmarks_enabled(&self) -> bool {
-        self.enable_bookmarks.unwrap_or(true)
-    }
     pub fn renotes_enabled(&self) -> bool {
         self.enable_renotes.unwrap_or(false)
     }

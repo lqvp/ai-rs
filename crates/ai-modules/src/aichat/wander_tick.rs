@@ -8,10 +8,8 @@ use tokio::sync::Mutex;
 
 use super::module::{build_guardrail_config, AichatState, MODULE_KEY};
 
-const FEATURE_WANDER_BOOKMARK: &str = "wanderBookmark";
 const FEATURE_WANDER_RENOTE: &str = "wanderRenote";
 const FEATURE_WANDER_FOLLOW: &str = "wanderFollow";
-const MAX_BOOKMARKS_PER_RUN: usize = 2;
 
 /// wander ティックの実行 (TS WanderRunner.runTick の parity)。
 /// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
@@ -184,7 +182,6 @@ pub(super) async fn run_wander_tick(
         reaction_count: u64,
         reply_count: u64,
         renote_count: u64,
-        can_bookmark: bool,
         can_renote: bool,
         can_follow: bool,
         suggested_emojis: Vec<String>,
@@ -230,11 +227,6 @@ pub(super) async fn run_wander_tick(
         .aichat_wander()
         .and_then(|s| s.min_affinity)
         .unwrap_or(0);
-    let enable_bookmarks = ctx
-        .runtime
-        .config
-        .aichat_wander()
-        .is_none_or(ai_config::AichatWander::bookmarks_enabled);
     let enable_renotes = ctx
         .runtime
         .config
@@ -408,11 +400,10 @@ pub(super) async fn run_wander_tick(
                 .unwrap_or(false);
             // タイムラインの note には isFavorited が含まれないため、
             // 既に行動したノートは acted_note_ids 側で除外する
-            let can_bookmark = enable_bookmarks;
             let can_renote = enable_renotes && !local_only;
             let can_follow = enable_follows && !is_following;
 
-            if !can_react && !can_reply && !can_follow && !can_bookmark && !can_renote {
+            if !can_react && !can_reply && !can_follow && !can_renote {
                 continue;
             }
             prepared.push(PreparedCandidate {
@@ -432,7 +423,6 @@ pub(super) async fn run_wander_tick(
                 reaction_count,
                 reply_count,
                 renote_count,
-                can_bookmark,
                 can_renote,
                 can_follow,
                 suggested_emojis: Vec::new(),
@@ -752,7 +742,6 @@ pub(super) async fn run_wander_tick(
                 "reactionCount": c.reaction_count,
                 "replyCount": c.reply_count,
                 "renoteCount": c.renote_count,
-                "canBookmark": c.can_bookmark,
                 "canRenote": c.can_renote,
                 "canFollow": c.can_follow,
                 "suggestedEmojis": c.suggested_emojis,
@@ -1088,83 +1077,6 @@ pub(super) async fn run_wander_tick(
                 summary: format!("{} へ {}", candidate.acct, emoji),
             });
             reactions_done += 1;
-        }
-    }
-
-    // 周辺行動: ブックマーク (後で見る)
-    if enable_bookmarks {
-        let bookmarks_feature_enabled = {
-            let guard = state_ref.lock().await;
-            guard.as_ref().is_none_or(|st| {
-                st.safety_controller
-                    .is_feature_enabled(FEATURE_WANDER_BOOKMARK, &guardrail_config)
-            })
-        };
-        if bookmarks_feature_enabled {
-            for index in decision.bookmarks.iter().take(MAX_BOOKMARKS_PER_RUN) {
-                let Some(candidate) = prepared.get(*index) else {
-                    continue;
-                };
-                if !candidate.can_bookmark || acted_ids.contains(&candidate.note_id) {
-                    continue;
-                }
-                let action_decision = {
-                    let guard = state_ref.lock().await;
-                    guard.as_ref().map(|st| {
-                        let d = st.safety_controller.check_autonomous_action(
-                            FEATURE_WANDER_BOOKMARK,
-                            Some(&candidate.user_id),
-                            true,
-                            &guardrail_config,
-                        );
-                        if matches!(
-                            d,
-                            super::guardrails::provenance_gate::AutonomyActionDecision::Blocked(_)
-                        ) {
-                            st.safety_controller
-                                .record_guardrail_trip(&guardrail_config);
-                        }
-                        d
-                    })
-                };
-                let (allowed, dry_run) = match &action_decision {
-                    Some(super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
-                        dry_run,
-                    }) => (true, *dry_run),
-                    Some(_) => (false, false),
-                    None => (true, false),
-                };
-                if !allowed || dry_run {
-                    continue;
-                }
-                if humanize_reactions {
-                    let delay = super::reaction_policy::reading_delay_ms(
-                        0,
-                        1,
-                        3,
-                        rand::rng().random::<f64>(),
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                }
-                let result = ctx
-                    .runtime
-                    .api
-                    .api::<serde_json::Value>(
-                        "notes/favorites/create",
-                        &serde_json::json!({ "noteId": candidate.note_id }),
-                        true,
-                    )
-                    .await;
-                if result.is_ok() {
-                    acted_ids.push(candidate.note_id.clone());
-                    recent_items.push(super::wander_store::WanderRecentItem {
-                        at: now_iso.clone(),
-                        kind: "bookmark".to_string(),
-                        target_acct: Some(candidate.acct.clone()),
-                        summary: format!("{} をブックマーク", candidate.acct),
-                    });
-                }
-            }
         }
     }
 
