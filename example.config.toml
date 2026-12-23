@@ -190,20 +190,6 @@ poll = true
 [aichat.tlAtmosphere]
 # enabled = false
 # suppressMaxHours = 4
-# ambientPollEnabled = false
-# ambientPollMaxPerDay = 1
-# minUniqueUsers = 3
-
-[aichat.bookmarkCuration]
-# enabled = false
-# clipEnabled = false
-# clipName = "気になったメモ"
-# clipMaxPerDay = 1
-# clipUserCooldownDays = 7
-# maturationEnabled = false
-# ttlDays = 14
-# minDelayHours = 6
-# minSources = 2
 
 [aichat.opsDigest]
 # enabled = false

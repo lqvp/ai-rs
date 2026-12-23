@@ -477,9 +477,8 @@ pub(super) async fn run_wander_tick(
                 .unwrap_or(false)
             {
                 let max_h = super::tl_atmosphere::resolved_suppress_max_hours(&ctx.runtime.config);
-                let min_u = super::tl_atmosphere::resolved_min_unique_users(&ctx.runtime.config);
                 let _ = tl_store
-                    .observe_public_notes(&obs_pairs, now_obs, max_h, min_u)
+                    .observe_public_notes(&obs_pairs, now_obs, max_h)
                     .await;
             }
             if ctx
@@ -1164,49 +1163,6 @@ pub(super) async fn run_wander_tick(
                         target_acct: Some(candidate.acct.clone()),
                         summary: format!("{} をブックマーク", candidate.acct),
                     });
-                    let bm_ctx = {
-                        let guard = state_ref.lock().await;
-                        guard.as_ref().map(|st| {
-                            (
-                                st.bookmark_curation_store.clone(),
-                                st.safety_controller.clone(),
-                            )
-                        })
-                    };
-                    if let Some((bm_store, safety)) = bm_ctx {
-                        let now_bm = chrono::Utc::now().timestamp_millis();
-                        let ttl_days = ctx
-                            .runtime
-                            .config
-                            .aichat_bookmark_curation()
-                            .and_then(|c| c.ttl_days)
-                            .unwrap_or(14);
-                        bm_store
-                            .record_bookmark(
-                                &candidate.note_id,
-                                &candidate.user_id,
-                                &candidate.text,
-                                &candidate.visibility,
-                                false,
-                                now_bm,
-                                ttl_days,
-                            )
-                            .await;
-                        super::bookmark_curation::maybe_add_to_public_clip(
-                            ctx,
-                            &bm_store,
-                            &safety,
-                            &super::bookmark_curation::ClipCandidate {
-                                note_id: &candidate.note_id,
-                                user_id: &candidate.user_id,
-                                text: &candidate.text,
-                                visibility: &candidate.visibility,
-                                has_cw: false,
-                                now_ms: now_bm,
-                            },
-                        )
-                        .await;
-                    }
                 }
             }
         }

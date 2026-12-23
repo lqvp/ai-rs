@@ -61,9 +61,6 @@ pub const FEATURE_EVENT_FOLLOW_UP: &str = "eventFollowUp";
 pub const FEATURE_PROFILE_MOOD: &str = "profileMood";
 pub const FEATURE_SELF_THREAD: &str = "selfThread";
 pub const FEATURE_TL_ATMOSPHERE: &str = "tlAtmosphere";
-pub const FEATURE_AMBIENT_POLL: &str = "ambientPoll";
-pub const FEATURE_BOOKMARK_CLIP: &str = "bookmarkClip";
-pub const FEATURE_BOOKMARK_MATURATION: &str = "bookmarkMaturation";
 pub const FEATURE_OPS_DIGEST: &str = "opsDigest";
 pub const FEATURE_MEMORY_CONSOLIDATION: &str = "memoryConsolidation";
 pub const FEATURE_INQUIRY_PROJECT: &str = "inquiryProject";
@@ -90,9 +87,6 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "profileMood",
     "selfThread",
     "tlAtmosphere",
-    "ambientPoll",
-    "bookmarkClip",
-    "bookmarkMaturation",
     "opsDigest",
     "memoryConsolidation",
     "inquiryProject",
@@ -105,9 +99,6 @@ pub const FEATURES_DEFAULT_OFF: &[&str] = &[
     "profileMood",
     "selfThread",
     "tlAtmosphere",
-    "ambientPoll",
-    "bookmarkClip",
-    "bookmarkMaturation",
     "opsDigest",
     "memoryConsolidation",
     "inquiryProject",
@@ -484,9 +475,6 @@ mod tests {
             "profileMood",
             "selfThread",
             "tlAtmosphere",
-            "ambientPoll",
-            "bookmarkClip",
-            "bookmarkMaturation",
             "opsDigest",
             "memoryConsolidation",
             "inquiryProject",

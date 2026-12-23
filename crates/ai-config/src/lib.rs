@@ -162,9 +162,6 @@ impl Config {
     pub fn aichat_tl_atmosphere(&self) -> Option<&AichatTlAtmosphere> {
         self.aichat.as_ref()?.tl_atmosphere.as_ref()
     }
-    pub fn aichat_bookmark_curation(&self) -> Option<&AichatBookmarkCuration> {
-        self.aichat.as_ref()?.bookmark_curation.as_ref()
-    }
     pub fn aichat_ops_digest(&self) -> Option<&AichatOpsDigest> {
         self.aichat.as_ref()?.ops_digest.as_ref()
     }
@@ -751,7 +748,6 @@ pub struct AichatSection {
     pub profile_mood: Option<AichatProfileMood>,
     pub self_thread: Option<AichatSelfThread>,
     pub tl_atmosphere: Option<AichatTlAtmosphere>,
-    pub bookmark_curation: Option<AichatBookmarkCuration>,
     pub ops_digest: Option<AichatOpsDigest>,
     pub memory_consolidation: Option<AichatMemoryConsolidation>,
     pub inquiry_project: Option<AichatInquiryProject>,
@@ -813,24 +809,6 @@ pub struct AichatSelfThread {
 pub struct AichatTlAtmosphere {
     pub enabled: Option<bool>,
     pub suppress_max_hours: Option<u64>,
-    pub ambient_poll_enabled: Option<bool>,
-    pub ambient_poll_max_per_day: Option<usize>,
-    pub min_unique_users: Option<usize>,
-}
-
-/// ブックマークの公開クリップ編纂と遅延熟成ループ（クアランティン層）の設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatBookmarkCuration {
-    pub enabled: Option<bool>,
-    pub clip_enabled: Option<bool>,
-    pub clip_name: Option<String>,
-    pub clip_max_per_day: Option<usize>,
-    pub clip_user_cooldown_days: Option<u64>,
-    pub maturation_enabled: Option<bool>,
-    pub ttl_days: Option<u64>,
-    pub min_delay_hours: Option<u64>,
-    pub min_sources: Option<usize>,
 }
 
 /// master限定・日次運用＆安全ダイジェストの設定。

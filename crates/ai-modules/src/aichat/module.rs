@@ -89,10 +89,8 @@ pub struct AichatState {
     pub profile_mood_store: super::profile_mood::ProfileMoodStore,
     /// 自己スレッド（言いそびれ・余韻）状態
     pub self_thread_store: super::self_thread::SelfThreadStore,
-    /// ローカルTL空気感・沈黙ゲート・匿名集計状態
+    /// ローカルTL空気感・沈黙ゲート状態
     pub tl_atmosphere_store: super::tl_atmosphere::TlAtmosphereStore,
-    /// ブックマーク隔離クアランティン・クリップ・熟成状態
-    pub bookmark_curation_store: super::bookmark_curation::BookmarkCurationStore,
     /// ゆるい定点観測・自由研究状態
     pub inquiry_project_store: super::inquiry_project::InquiryProjectStore,
     /// Tool Gap 検知・Draft RFC 状態
@@ -415,9 +413,6 @@ impl Module for AichatModule {
             tl_atmosphere_store: super::tl_atmosphere::TlAtmosphereStore::new(
                 PathBuf::from(&memory_dir).join("aichat-tl-atmosphere.json"),
             ),
-            bookmark_curation_store: super::bookmark_curation::BookmarkCurationStore::new(
-                PathBuf::from(&memory_dir).join("aichat-bookmark-quarantine.json"),
-            ),
             inquiry_project_store: super::inquiry_project::InquiryProjectStore::new(
                 PathBuf::from(&memory_dir).join("aichat-inquiry-project.json"),
             ),
@@ -585,9 +580,6 @@ impl Module for AichatModule {
                 let state_ref = state_ref.clone();
                 async move {
                     super::profile_mood::run_profile_mood_tick(&ctx_bg, &state_ref).await;
-                    super::tl_atmosphere::run_ambient_poll_tick(&ctx_bg, &state_ref).await;
-                    super::bookmark_curation::run_bookmark_maturation_tick(&ctx_bg, &state_ref)
-                        .await;
                     super::inquiry_project::run_inquiry_project_tick(&ctx_bg, &state_ref).await;
                     super::memory_consolidation::run_memory_consolidation_tick(&ctx_bg, &state_ref)
                         .await;
@@ -680,7 +672,6 @@ impl Module for AichatModule {
                             let llm_guard = state.llm_guard.clone();
                             let safety_controller = state.safety_controller.clone();
                             let tl_atmosphere = state.tl_atmosphere_store.clone();
-                            let bookmark_store = state.bookmark_curation_store.clone();
                             drop(guard);
                             let tl_gate_enabled = ctx2
                                 .runtime
@@ -705,7 +696,6 @@ impl Module for AichatModule {
                                 &ctx2,
                                 &llm_guard,
                                 &safety_controller,
-                                Some(bookmark_store),
                             )
                             .await;
                         }

@@ -7,19 +7,17 @@
 
 ADR 0003（リアクションの人間化）と ADR 0004（自律行動の安全境界）により、タイムライン散策 (`wander`) と安全制御基盤は整った。一方で、SNS 上の「生きている気配」とエージェントとしての長期的な知的連続性をさらに高めるには、次の未開拓領域が残っていた。
 
-1. `wander` のブックマークが内部保存のみでユーザーに還元されていない。
-2. 災害・障害・しんみりした空気のときに定型・自動投稿を引っ込める「空気を読んで黙る」知性がない。
-3. 発言量を増やさずに存在感を出す非 TL 層（プロフィール1枠の微変化）や、独り言の撃ちっ放し感を消す自己スレッドの余韻がない。
-4. `aichat-growth.md` の肥大化・矛盾を整理する睡眠時コンソリデーション、繰り返し失敗からプラグイン試作 RFC を起こす自己拡張、衛生指標によるパラメータ自己校正、およびそれらを俯瞰する master 向け日次運用ダイジェストが不足していた。
+1. 災害・障害・しんみりした空気のときに定型・自動投稿を引っ込める「空気を読んで黙る」知性がない。
+2. 発言量を増やさずに存在感を出す非 TL 層（プロフィール1枠の微変化）や、独り言の撃ちっ放し感を消す自己スレッドの余韻がない。
+3. `aichat-growth.md` の肥大化・矛盾を整理する睡眠時コンソリデーション、繰り返し失敗からプラグイン試作 RFC を起こす自己拡張、衛生指標によるパラメータ自己校正、およびそれらを俯瞰する master 向け日次運用ダイジェストが不足していた。
 
 ## 決定
 
-### 1. エピステミック・クアランティン層の分離
+### 1. TL の空気を読む隔離観測
 
-ADR 0004 の「T1 のみ長期メモリ書込」を厳守しつつ、公開タイムラインから空気や共通テーマを学ぶための**揮発性・TTL 付き・非識別・ツール権限ゼロ**の隔離層を設ける。
+ADR 0004 の「T1 のみ長期メモリ書込」を厳守しつつ、公開タイムラインから空気だけを学ぶ**非識別・ツール権限ゼロ**の観測層を設ける。
 
-- `tl_atmosphere.rs`: 公開ノート群から決定論的に空気感 (`Calm` / `Lively` / `TenseOrSerious` / `Quiet`) と無害な一般モチーフ語彙（1ユーザー最大1票の Sybil 耐性、ユニークユーザー数 `N >= 3`）のみを抽出。`TenseOrSerious` 時は最大 4〜6 時間、`auto_note`・`wanderPost`・`ambient_poll`・`inquiry_project` を自動抑制する。
-- `bookmark_curation.rs`: `wander` ブックマークを `aichat-bookmark-quarantine.json`（TTL 14日）へ隔離保存し、CW なし・ネガティブ語彙なし・**public 投稿のみ**・ユーザー別7日クールダウン・日次上限の範囲で公開クリップへ静かに仕分ける。熟成バッチは最短 6 時間以上経過かつ異なるユーザー `N >= 2` の断片から、ツールなし隔離プロンプトで抽象化し、`@`・URL・元投稿との 4-gram 重複率 0.25 超を決定論的に破棄して `thought_seeds` に保存する。シードは `auto_note` の生成材料として1件ずつ消費する。
+- `tl_atmosphere.rs`: 公開ノート群から決定論的に空気感 (`Calm` / `Lively` / `TenseOrSerious` / `Quiet`) のみを抽出する。`TenseOrSerious` 時は最大 4〜6 時間、`auto_note`・`wanderPost`・`inquiry_project` を自動抑制する。
 
 ### 2. TL を汚さない気配と単発の呼吸
 
@@ -36,7 +34,7 @@ ADR 0004 の「T1 のみ長期メモリ書込」を厳守しつつ、公開タ�
 
 ### 4. 個別ゲートと既定オフの段階導入
 
-すべての新機能は `ai-config` の型付きセクション（既定 `enabled = false`）と `AutonomySafetyController` の個別 feature flag（`profileMood`, `selfThread`, `tlAtmosphere`, `ambientPoll`, `bookmarkClip`, `bookmarkMaturation`, `opsDigest`, `memoryConsolidation`, `inquiryProject`, `toolGapRfc`, `behaviorCalibration`）の両方で制御し、`dryRun` と `.stop` kill switch に完全連動させる。新 11 機能は `features` に未登録の場合も既定で無効（既存機能の既定 true は維持）。`dryRun` 中は外部通知に加えて RFC 生成・レポート書き込みも行わない。
+すべての新機能は `ai-config` の型付きセクション（既定 `enabled = false`）と `AutonomySafetyController` の個別 feature flag（`profileMood`, `selfThread`, `tlAtmosphere`, `opsDigest`, `memoryConsolidation`, `inquiryProject`, `toolGapRfc`, `behaviorCalibration`）の両方で制御し、`dryRun` と `.stop` kill switch に完全連動させる。新 8 機能は `features` に未登録の場合も既定で無効（既存機能の既定 true は維持）。`dryRun` 中は外部通知に加えて RFC 生成・レポート書き込みも行わない。
 
 ### 5. 実装上の制約
 
@@ -47,17 +45,17 @@ ADR 0004 の「T1 のみ長期メモリ書込」を厳守しつつ、公開タ�
 
 ## 検討した代替案
 
-- タイムライン由来の情報を T1 長期記憶へ直接昇格させる案: 間接プロンプトインジェクションとプライバシー越境のリスクが大きいため、TTL 付きの隔離層に留めた。
+- タイムライン由来の情報を T1 長期記憶へ直接昇格させる案: 間接プロンプトインジェクションとプライバシー越境のリスクが大きいため、非識別の観測に留めた。
 - プロフィールの名前・アイコン・バイオ本文まで気分で変える案: ユーザーが設定した identity を壊すため、カスタムフィールド 1 枠に限定した。
-- 公開クリップを全候補（home 含む）から作る案: ADR 0004 の可視性格子に反するため、public 投稿のみに限定した。
+- 匿名お題 poll と公開ブックマーク編纂は、既存の wander poll / wander bookmark と役割が重なり、公開クリップの同意・削除導線も未整備だったため、今回の PR からは外した。
 - `memory_consolidation` を `self_improvement` と同時に走らせる案: 同一ファイルの上書き競合が起きるため、プロセス内ロックと原子的書き込みで直列化した。
 
 ## TS parity に関する注記
 
-本 ADR の 9 モジュールは ai-rs 独自の追加であり、TypeScript 版 lqvp/ai に対応する実装はない。既存の `wander`・`auto_note` の TS parity を維持しつつ、新しい自律行動を段階的に追加する意図的な差分である。既定無効・個別 feature flag・dryRun・`.stop` で制御する。
+本 ADR の 8 モジュールは ai-rs 独自の追加であり、TypeScript 版 lqvp/ai に対応する実装はない。既存の `wander`・`auto_note` の TS parity を維持しつつ、新しい自律行動を段階的に追加する意図的な差分である。既定無効・個別 feature flag・dryRun・`.stop` で制御する。
 
 ## 影響
 
-- `crates/ai-config/src/lib.rs` に 9 個の型付き設定セクションを追加。既存 `config.toml` との完全な後方互換性を維持。
-- `crates/ai-modules/src/aichat/guardrails/provenance_gate.rs` の `KNOWN_FEATURES` に 11 個の feature flag を追加。
-- 新規状態ファイル（`aichat-profile-mood.json`, `aichat-self-thread.json`, `aichat-tl-atmosphere.json`, `aichat-bookmark-quarantine.json`, `aichat-inquiry-project.json`, `aichat-tool-gaps.json`, `aichat-behavior-calibration.json`, `aichat-ops-digest.md`）を `memoryDir` 配下に作成する。
+- `crates/ai-config/src/lib.rs` に 8 個の型付き設定セクションを追加。既存 `config.toml` との完全な後方互換性を維持。
+- `crates/ai-modules/src/aichat/guardrails/provenance_gate.rs` の `KNOWN_FEATURES` に 8 個の feature flag を追加。
+- 新規状態ファイル（`aichat-profile-mood.json`, `aichat-self-thread.json`, `aichat-tl-atmosphere.json`, `aichat-inquiry-project.json`, `aichat-tool-gaps.json`, `aichat-behavior-calibration.json`, `aichat-ops-digest.md`）を `memoryDir` 配下に作成する。

@@ -7,7 +7,6 @@ pub mod auto_note;
 pub mod autonomous_bus;
 pub mod autonomous_posts;
 pub mod behavior_calibration;
-pub mod bookmark_curation;
 pub mod chat_handler;
 pub mod chat_turn;
 pub mod constants;

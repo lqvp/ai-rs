@@ -34,7 +34,7 @@
 - 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成
 - バックグラウンドのサブエージェントで長い調査・計算を任せ、先に返信して結果を後から投稿
 - master 確認付きの高権限 Misskey 操作
-- 次世代の自律行動群（すべて既定 OFF・個別 feature flag / dryRun / `.stop` 対応）: プロフィールの気分フィールド更新、自己スレッドの余韻、TL の空気に応じた沈黙、匿名お題 poll、ブックマークの隔離・公開クリップ編纂、成長メモの睡眠時整理、自由研究、Tool Gap の RFC 生成、衛生指標による自己校正、master 向け運用ダイジェスト（[ADR 0007](docs/adr/0007-autonomous-behaviors-v2.md)）
+- 次世代の自律行動群（すべて既定 OFF・個別 feature flag / dryRun / `.stop` 対応）: プロフィールの気分フィールド更新、自己スレッドの余韻、TL の空気に応じた沈黙、成長メモの睡眠時整理、自由研究、Tool Gap の RFC 生成、衛生指標による自己校正、master 向け運用ダイジェスト（[ADR 0007](docs/adr/0007-autonomous-behaviors-v2.md)）
 
 ### ゲーム・ユーティリティ
 

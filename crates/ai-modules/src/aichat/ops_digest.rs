@@ -22,8 +22,6 @@ pub struct OpsDigestInput {
     pub autonomy: AutonomyMetricsSnapshot,
     pub llm: LlmUsageSnapshot,
     pub wander_recent_count: usize,
-    pub quarantine_bookmarks: usize,
-    pub pending_thought_seeds: usize,
     pub tl_suppressed: bool,
     pub pending_tool_rfcs: usize,
     pub calibration_summary: String,
@@ -41,7 +39,7 @@ pub fn render_ops_digest(input: &OpsDigestInput) -> String {
          - **LLM利用**: {calls}/{max_calls} ({llm_ratio:.1}%) / アクティブユーザー {llm_users} / 連続エラー {errs} / バックオフ {backoff}\n\
          - **自律アクション**: 日次 {daily} / 直近1h {hourly} / 対象ユーザー {act_users} / 違反 {viol}\n\
          - **安全状態**: KillSwitch={ks} / CircuitBreaker={cb} / TL沈黙中={sup}\n\
-         - **蓄積キュー**: wander履歴={recent} / 隔離ブックマーク={qbm} / 熟成シード={seeds} / 未承認RFC={rfcs}\n\
+         - **蓄積キュー**: wander履歴={recent} / 未承認RFC={rfcs}\n\
          - **校正パラメータ**: {cal}\n",
         day = input.autonomy.day,
         calls = input.llm.calls_today,
@@ -57,8 +55,6 @@ pub fn render_ops_digest(input: &OpsDigestInput) -> String {
         cb = if input.autonomy.circuit_open { "OPEN" } else { "CLOSED" },
         sup = if input.tl_suppressed { "ON" } else { "OFF" },
         recent = input.wander_recent_count,
-        qbm = input.quarantine_bookmarks,
-        seeds = input.pending_thought_seeds,
         rfcs = input.pending_tool_rfcs,
         cal = input.calibration_summary,
     )
@@ -93,7 +89,6 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
         safety_controller,
         llm_guard,
         wander_store,
-        bookmark_store,
         tl_atmosphere_store,
         tool_gap_store,
         calibration_store,
@@ -106,7 +101,6 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
             state.safety_controller.clone(),
             state.llm_guard.clone(),
             state.wander_store.clone(),
-            state.bookmark_curation_store.clone(),
             state.tl_atmosphere_store.clone(),
             state.tool_gap_store.clone(),
             state.behavior_calibration_store.clone(),
@@ -130,7 +124,6 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
     let autonomy = safety_controller.snapshot_metrics();
     let llm = llm_guard.snapshot().await;
     let wander = wander_store.load().await;
-    let bm = bookmark_store.load().await;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let tl_suppressed = tl_atmosphere_store.is_suppressed(now_ms).await;
     let pending_rfcs = tool_gap_store.pending_rfc_count().await;
@@ -140,8 +133,6 @@ pub async fn run_ops_digest_tick(ctx: &ModuleContext, state_ref: &Arc<Mutex<Opti
         autonomy,
         llm,
         wander_recent_count: wander.recent.len(),
-        quarantine_bookmarks: bm.inbox.len(),
-        pending_thought_seeds: bm.thought_seeds.len(),
         tl_suppressed,
         pending_tool_rfcs: pending_rfcs,
         calibration_summary: cal_summary,
@@ -211,8 +202,6 @@ mod tests {
                 in_backoff: false,
             },
             wander_recent_count: 5,
-            quarantine_bookmarks: 7,
-            pending_thought_seeds: 2,
             tl_suppressed: false,
             pending_tool_rfcs: 1,
             calibration_summary: "post_cooldown=1.00x".to_string(),
