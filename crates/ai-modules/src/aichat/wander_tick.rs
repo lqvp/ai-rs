@@ -438,6 +438,58 @@ pub(super) async fn run_wander_tick(
         return;
     }
 
+    // TL の空気感・匿名共通モチーフ・自由研究カウントを観測（個人識別子・原文は保持しない）
+    {
+        let obs_pairs: Vec<(String, String)> = prepared
+            .iter()
+            .map(|c| (c.user_id.clone(), c.text.clone()))
+            .collect();
+        let obs_texts: Vec<String> = prepared.iter().map(|c| c.text.clone()).collect();
+        let stores = {
+            let guard = state_ref.lock().await;
+            guard.as_ref().map(|st| {
+                (
+                    st.tl_atmosphere_store.clone(),
+                    st.inquiry_project_store.clone(),
+                )
+            })
+        };
+        if let Some((tl_store, inq_store)) = stores {
+            let now_obs = chrono::Utc::now().timestamp_millis();
+            if ctx
+                .runtime
+                .config
+                .aichat_tl_atmosphere()
+                .and_then(|c| c.enabled)
+                .unwrap_or(false)
+            {
+                let max_h = super::tl_atmosphere::resolved_suppress_max_hours(&ctx.runtime.config);
+                let min_u = super::tl_atmosphere::resolved_min_unique_users(&ctx.runtime.config);
+                let _ = tl_store
+                    .observe_public_notes(&obs_pairs, now_obs, max_h, min_u)
+                    .await;
+            }
+            if ctx
+                .runtime
+                .config
+                .aichat_inquiry_project()
+                .and_then(|c| c.enabled)
+                .unwrap_or(false)
+            {
+                let now_jst = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
+                let dur_days = super::inquiry_project::resolved_duration_days(&ctx.runtime.config);
+                inq_store
+                    .observe_public_texts(
+                        &obs_texts,
+                        chrono::Timelike::hour(&now_jst),
+                        now_obs,
+                        dur_days,
+                    )
+                    .await;
+            }
+        }
+    }
+
     // 最大候補数で切る (TS parity — pick は affinity 重み付き)
     prepared.sort_by_key(|c| std::cmp::Reverse(c.affinity_score));
     prepared.truncate(10);
@@ -1099,6 +1151,47 @@ pub(super) async fn run_wander_tick(
                         target_acct: Some(candidate.acct.clone()),
                         summary: format!("{} をブックマーク", candidate.acct),
                     });
+                    let bm_ctx = {
+                        let guard = state_ref.lock().await;
+                        guard.as_ref().map(|st| {
+                            (
+                                st.bookmark_curation_store.clone(),
+                                st.safety_controller.clone(),
+                            )
+                        })
+                    };
+                    if let Some((bm_store, safety)) = bm_ctx {
+                        let now_bm = chrono::Utc::now().timestamp_millis();
+                        let ttl_days = ctx
+                            .runtime
+                            .config
+                            .aichat_bookmark_curation()
+                            .and_then(|c| c.ttl_days)
+                            .unwrap_or(14);
+                        bm_store
+                            .record_bookmark(
+                                &candidate.note_id,
+                                &candidate.user_id,
+                                &candidate.text,
+                                false,
+                                now_bm,
+                                ttl_days,
+                            )
+                            .await;
+                        super::bookmark_curation::maybe_add_to_public_clip(
+                            ctx,
+                            &bm_store,
+                            &safety,
+                            &super::bookmark_curation::ClipCandidate {
+                                note_id: &candidate.note_id,
+                                user_id: &candidate.user_id,
+                                text: &candidate.text,
+                                has_cw: false,
+                                now_ms: now_bm,
+                            },
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1715,7 +1808,17 @@ pub(super) async fn run_wander_tick(
                 Some(_) => (false, false),
                 None => (true, false),
             };
-            if post_allowed && !post_dry_run {
+            let tl_suppressed = {
+                let tl_store = {
+                    let guard = state_ref.lock().await;
+                    guard.as_ref().map(|st| st.tl_atmosphere_store.clone())
+                };
+                match tl_store {
+                    Some(s) => s.is_suppressed(chrono::Utc::now().timestamp_millis()).await,
+                    None => false,
+                }
+            };
+            if post_allowed && !post_dry_run && !tl_suppressed {
                 let poll = post.poll.as_ref().map(|p| ai_misskey::types::CreatePoll {
                     choices: p.choices.clone(),
                     multiple: Some(p.multiple),
@@ -1739,6 +1842,33 @@ pub(super) async fn run_wander_tick(
                         target_acct: None,
                         summary: post.text.chars().take(80).collect(),
                     });
+                    // 自己スレッド候補登録と衛生テレメトリ記録
+                    if let Ok(created_note) = &result {
+                        let post_stores = {
+                            let guard = state_ref.lock().await;
+                            guard.as_ref().map(|st| {
+                                (
+                                    st.self_thread_store.clone(),
+                                    st.behavior_calibration_store.clone(),
+                                )
+                            })
+                        };
+                        if let Some((st_store, cal_store)) = post_stores {
+                            let now_p = chrono::Utc::now().timestamp_millis();
+                            cal_store.record_autonomous_post(&post.text, now_p).await;
+                            if post.poll.is_none() {
+                                let cal = cal_store.params().await;
+                                super::self_thread::enqueue_from_post(
+                                    ctx,
+                                    &st_store,
+                                    &created_note.id,
+                                    &post.text,
+                                    cal.self_thread_probability_scale,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     // bot 行動の observation memory (TS parity)
                     let write_enabled = ctx
                         .runtime

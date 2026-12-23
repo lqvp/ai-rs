@@ -175,6 +175,65 @@ poll = true
 # maxConsecutiveErrors = 5
 # errorBackoffMinutes = 30
 
+# --- 次世代自律行動群 (ADR 0007: すべて既定 OFF・個別 feature flag / dryRun 対応) ---
+[aichat.profileMood]
+# enabled = false
+# fieldName = "いまの調子"
+# maxUpdatesPerDay = 1
+
+[aichat.selfThread]
+# enabled = false
+# probability = 0.12
+# minDelayMinutes = 3
+# maxDelayMinutes = 25
+
+[aichat.tlAtmosphere]
+# enabled = false
+# suppressMaxHours = 4
+# ambientPollEnabled = false
+# ambientPollMaxPerDay = 1
+# minUniqueUsers = 3
+
+[aichat.bookmarkCuration]
+# enabled = false
+# clipEnabled = false
+# clipName = "気になったメモ"
+# clipMaxPerDay = 1
+# clipUserCooldownDays = 7
+# maturationEnabled = false
+# ttlDays = 14
+# minDelayHours = 6
+# minSources = 2
+
+[aichat.opsDigest]
+# enabled = false
+# intervalHours = 24
+# sendToMaster = false
+
+[aichat.memoryConsolidation]
+# enabled = false
+# activeHourJst = 3
+# maxDiffRatio = 0.25
+# intervalHours = 24
+
+[aichat.inquiryProject]
+# enabled = false
+# durationDays = 7
+# minSamples = 30
+# postResults = true
+
+[aichat.toolGapRfc]
+# enabled = false
+# thresholdCount = 3
+# windowDays = 7
+# maxProposalsPerWeek = 1
+# rejectCooldownDays = 30
+
+[aichat.behaviorCalibration]
+# enabled = false
+# intervalDays = 7
+# maxDeltaRatio = 0.15
+
 [earthquakeWarning]
 # enabled = true
 # earthquakeInfoEnabled = true   # P2P 地震情報の投稿

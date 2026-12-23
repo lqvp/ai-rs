@@ -58,6 +58,17 @@ pub const FEATURE_REACTION_FOLLOW_UP: &str = "reactionFollowUp";
 pub const FEATURE_COALESCE_INTERRUPT: &str = "coalesceInterrupt";
 pub const FEATURE_PRESENCE_REACTION: &str = "presenceReaction";
 pub const FEATURE_EVENT_FOLLOW_UP: &str = "eventFollowUp";
+pub const FEATURE_PROFILE_MOOD: &str = "profileMood";
+pub const FEATURE_SELF_THREAD: &str = "selfThread";
+pub const FEATURE_TL_ATMOSPHERE: &str = "tlAtmosphere";
+pub const FEATURE_AMBIENT_POLL: &str = "ambientPoll";
+pub const FEATURE_BOOKMARK_CLIP: &str = "bookmarkClip";
+pub const FEATURE_BOOKMARK_MATURATION: &str = "bookmarkMaturation";
+pub const FEATURE_OPS_DIGEST: &str = "opsDigest";
+pub const FEATURE_MEMORY_CONSOLIDATION: &str = "memoryConsolidation";
+pub const FEATURE_INQUIRY_PROJECT: &str = "inquiryProject";
+pub const FEATURE_TOOL_GAP_RFC: &str = "toolGapRfc";
+pub const FEATURE_BEHAVIOR_CALIBRATION: &str = "behaviorCalibration";
 
 /// 自律機能フラグとして知っている名前。設定の typo 検出に使う。
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -76,6 +87,17 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "followBack",
     "autoNote",
     "keywordComposition",
+    "profileMood",
+    "selfThread",
+    "tlAtmosphere",
+    "ambientPoll",
+    "bookmarkClip",
+    "bookmarkMaturation",
+    "opsDigest",
+    "memoryConsolidation",
+    "inquiryProject",
+    "toolGapRfc",
+    "behaviorCalibration",
 ];
 
 pub fn is_known_feature(name: &str) -> bool {
@@ -329,6 +351,46 @@ impl AutonomySafetyController {
         }
         AutonomyActionDecision::Allowed { dry_run }
     }
+
+    /// 運用ダイジェスト向けの読み取り専用メトリクススナップショットを返す。
+    pub fn snapshot_metrics(&self) -> AutonomyMetricsSnapshot {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = now_ms();
+        let today = today_key();
+        if state.current_day != today {
+            state.current_day = today;
+            state.daily_count = 0;
+            state.user_daily_counts.clear();
+        }
+        state.hourly_timestamps.retain(|ts| now - ts < HOUR_MS);
+        state
+            .recent_guard_violations
+            .retain(|ts| now - ts < TEN_MINUTES_MS);
+        AutonomyMetricsSnapshot {
+            day: state.current_day.clone(),
+            daily_count: state.daily_count,
+            hourly_count: state.hourly_timestamps.len(),
+            recent_guard_violations: state.recent_guard_violations.len(),
+            circuit_open: state.circuit_open_until > now,
+            kill_switch_active: self.stop_file.as_ref().is_some_and(|p| p.exists()),
+            unique_users_today: state.user_daily_counts.len(),
+        }
+    }
+}
+
+/// 運用ダイジェスト用の T0 数値スナップショット（個人識別子・本文は含めない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutonomyMetricsSnapshot {
+    pub day: String,
+    pub daily_count: usize,
+    pub hourly_count: usize,
+    pub recent_guard_violations: usize,
+    pub circuit_open: bool,
+    pub kill_switch_active: bool,
+    pub unique_users_today: usize,
 }
 
 fn write_state_atomic(path: &Path, state: &ControllerState) -> Result<(), String> {
@@ -398,6 +460,17 @@ mod tests {
             "followBack",
             "autoNote",
             "keywordComposition",
+            "profileMood",
+            "selfThread",
+            "tlAtmosphere",
+            "ambientPoll",
+            "bookmarkClip",
+            "bookmarkMaturation",
+            "opsDigest",
+            "memoryConsolidation",
+            "inquiryProject",
+            "toolGapRfc",
+            "behaviorCalibration",
         ] {
             assert!(is_known_feature(name), "missing known feature: {name}");
         }

@@ -11,7 +11,7 @@ use super::llm_usage_guard::LlmUsageGuard;
 use super::providers::openai::{gen_text_by_openai_detailed, OpenaiProviderContext};
 use super::types::AiChat;
 
-fn resolve_llm(config: &ai_config::Config) -> (String, String) {
+pub(super) fn resolve_llm(config: &ai_config::Config) -> (String, String) {
     let api_url = config
         .llm_openai()
         .and_then(|s| s.base_url.as_deref())
