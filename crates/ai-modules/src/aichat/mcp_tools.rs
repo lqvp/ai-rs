@@ -326,18 +326,25 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                     .unwrap_or("")
                     .to_string();
                 let data = block.get("data").and_then(|d| d.as_str()).unwrap_or("");
-                if is_supported_image_mime(&mime_type)
-                    && !data.is_empty()
-                    && data.len() <= MAX_TOOL_IMAGE_BASE64_CHARS
-                    && images.len() < MAX_TOOL_IMAGES
-                {
+                let omitted_reason = if !is_supported_image_mime(&mime_type) {
+                    Some("unsupported format")
+                } else if data.is_empty() {
+                    Some("empty data")
+                } else if data.len() > MAX_TOOL_IMAGE_BASE64_CHARS {
+                    Some("size limit")
+                } else if images.len() >= MAX_TOOL_IMAGES {
+                    Some("count limit")
+                } else {
+                    None
+                };
+                if let Some(reason) = omitted_reason {
+                    text_parts.push(format!("[image omitted ({reason}): {mime_type}]"));
+                } else {
                     images.push(McpImage {
                         mime_type: mime_type.clone(),
                         data: data.to_string(),
                     });
                     text_parts.push(format!("[image: {mime_type}]"));
-                } else {
-                    text_parts.push(format!("[image omitted: {mime_type}]"));
                 }
             }
             _ => non_text.push(content_block_summary(block)),
@@ -1201,8 +1208,12 @@ mod tests {
         let out = format_mcp_tool_output(&result);
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.images[0].mime_type, "image/png");
-        assert!(out.text.contains("[image omitted: image/jpeg]"));
-        assert!(out.text.contains("[image omitted: image/svg+xml]"));
+        assert!(out
+            .text
+            .contains("[image omitted (size limit): image/jpeg]"));
+        assert!(out
+            .text
+            .contains("[image omitted (unsupported format): image/svg+xml]"));
 
         let error = serde_json::json!({
             "isError": true,
@@ -1212,7 +1223,7 @@ mod tests {
             ]
         });
         let out = format_mcp_tool_output(&error);
-        assert!(out.images.is_empty());
+        assert_eq!(out.images.len(), 0);
         assert!(out.text.starts_with("Error:"));
     }
 

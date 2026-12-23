@@ -1,7 +1,7 @@
 //! tool-context.ts の移植。webツールのキャッシュ/進捗管理。
 //! ソースキャッシュ・重複抑制・coverage追跡・古いtoolメッセージ圧縮まで TS parity。
 
-use super::types::{OpenaiMessage, OpenaiToolCall};
+use super::types::{OpenaiContent, OpenaiContentPart, OpenaiMessage, OpenaiToolCall};
 use std::collections::{HashMap, HashSet};
 
 pub const KAGI_EXTRACT_PAGE_SEPARATOR: &str = "\n\n<!-- kagi-extract-page-break -->\n\n";
@@ -514,6 +514,8 @@ impl WebToolContext {
 /// 古い tool メッセージの圧縮 (TS compactOldToolMessages parity)。
 /// 直近 keep_full 件以外で長いツール結果をソース参照へ置き換える
 pub fn compact_old_tool_messages(messages: &mut [OpenaiMessage], keep_full: usize) -> usize {
+    let keep_images = usize::from(keep_full > 1);
+    let image_compacted = compact_old_image_messages(messages, keep_images);
     let last_tool_call_index = messages
         .iter()
         .rposition(|m| {
@@ -570,5 +572,100 @@ pub fn compact_old_tool_messages(messages: &mut [OpenaiMessage], keep_full: usiz
             compacted += 1;
         }
     }
+    compacted + image_compacted
+}
+
+/// 古い画像メッセージの画像 part をテキストに置き換える。
+/// 直近 keep_images 件以外の画像を落とし、リクエストサイズの増加を防ぐ。
+fn compact_old_image_messages(messages: &mut [OpenaiMessage], keep_images: usize) -> usize {
+    let indexes: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            matches!(
+                m,
+                OpenaiMessage::User {
+                    content: OpenaiContent::Parts(parts),
+                } if parts
+                    .iter()
+                    .any(|p| matches!(p, OpenaiContentPart::ImageUrl { .. }))
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let keep_from = indexes.len().saturating_sub(keep_images);
+    let mut compacted = 0;
+    for &index in indexes.iter().take(keep_from) {
+        let OpenaiMessage::User {
+            content: OpenaiContent::Parts(parts),
+        } = &mut messages[index]
+        else {
+            continue;
+        };
+        let mut replaced = false;
+        for part in parts.iter_mut() {
+            if matches!(part, OpenaiContentPart::ImageUrl { .. }) {
+                *part = OpenaiContentPart::Text {
+                    r#type: "text".to_string(),
+                    text: "[image omitted: 以前の画像は圧縮されました]".to_string(),
+                };
+                replaced = true;
+            }
+        }
+        if replaced {
+            compacted += 1;
+        }
+    }
     compacted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aichat::types::OpenaiImageUrl;
+
+    fn image_message(url: &str) -> OpenaiMessage {
+        OpenaiMessage::User {
+            content: OpenaiContent::Parts(vec![
+                OpenaiContentPart::Text {
+                    r#type: "text".to_string(),
+                    text: "image".to_string(),
+                },
+                OpenaiContentPart::ImageUrl {
+                    r#type: "image_url".to_string(),
+                    image_url: OpenaiImageUrl {
+                        url: url.to_string(),
+                    },
+                },
+            ]),
+        }
+    }
+
+    fn has_image(message: &OpenaiMessage) -> bool {
+        matches!(
+            message,
+            OpenaiMessage::User {
+                content: OpenaiContent::Parts(parts),
+            } if parts
+                .iter()
+                .any(|p| matches!(p, OpenaiContentPart::ImageUrl { .. }))
+        )
+    }
+
+    #[test]
+    fn old_image_messages_are_compacted() {
+        let mut messages = vec![
+            image_message("data:image/png;base64,AAA"),
+            image_message("data:image/png;base64,BBB"),
+        ];
+        let compacted = compact_old_tool_messages(&mut messages, 2);
+        assert_eq!(compacted, 1);
+        assert!(!has_image(&messages[0]));
+        assert!(has_image(&messages[1]));
+
+        let mut messages = vec![image_message("data:image/png;base64,AAA")];
+        let compacted = compact_old_tool_messages(&mut messages, 1);
+        assert_eq!(compacted, 1);
+        assert!(!has_image(&messages[0]));
+    }
 }
