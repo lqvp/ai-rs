@@ -201,6 +201,10 @@ pub struct UpdateCheckerConfig {
 pub struct ServerConfig {
     /// 例: `"https://misskey.example.com"`
     pub host: String,
+    /// API/WebSocket の接続先を内部 URL に差し替える (空なら `host` を使う)。
+    /// bot と Misskey が同じホストなら `http://host.docker.internal:3123` のように指定する。
+    #[serde(default)]
+    pub internal_host: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
 }
@@ -208,12 +212,12 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// `https://host/api`
     pub fn api_url(&self) -> String {
-        format!("{}/api", self.host.trim_end_matches('/'))
+        format!("{}/api", self.base_url())
     }
 
     /// `wss://host` (http→ws, https→wss)
     pub fn ws_url(&self) -> String {
-        let host = self.host.trim_end_matches('/');
+        let host = self.base_url();
         if let Some(rest) = host.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = host.strip_prefix("http://") {
@@ -221,6 +225,15 @@ impl ServerConfig {
         } else {
             format!("wss://{host}")
         }
+    }
+
+    /// API 接続の基底 URL (`internalHost` が空なら `host`)
+    pub fn base_url(&self) -> &str {
+        self.internal_host
+            .as_deref()
+            .filter(|host| !host.trim().is_empty())
+            .unwrap_or(&self.host)
+            .trim_end_matches('/')
     }
 }
 
@@ -320,385 +333,6 @@ impl Default for FeaturesConfig {
             maze: false,
             poll: false,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MINIMAL: &str = r#"
-[server]
-host = "https://misskey.example.com"
-
-[bot]
-token = "test-token"
-"#;
-
-    #[test]
-    fn parses_minimal_config() {
-        let config = load_str(MINIMAL).unwrap();
-        assert_eq!(config.server.host, "https://misskey.example.com");
-        assert_eq!(config.bot.memory_dir, "data");
-    }
-
-    #[test]
-    fn rejects_unknown_top_level_key() {
-        let bad = format!("{MINIMAL}\n[unknownsection]\nfoo = 1\n");
-        assert!(load_str(&bad).is_err());
-    }
-
-    #[test]
-    fn accepts_unported_module_sections_as_value() {
-        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\nanything Goes = false\n");
-        // TOML keys with spaces need quoting; fix the sample
-        let with_aichat = with_aichat.replace("anything Goes", "\"anything Goes\"");
-        let config = load_str(&with_aichat).unwrap();
-        assert!(config.aichat.is_some());
-    }
-
-    #[test]
-    fn example_config_file_parses() {
-        // CI で「サンプルがスキーマに通る」ことを担保 (設計書 §6)
-        let raw = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../example.config.toml"
-        ))
-        .expect("example.config.toml should exist");
-        let config = load_str(&raw).expect("example.config.toml must parse");
-        assert_eq!(config.bot.memory_dir, "data");
-        assert!(config.posting.force_non_public);
-        assert!(config.features.time_signal);
-    }
-
-    #[test]
-    fn parses_humanized_reaction_settings() {
-        let toml_src = r#"
-[server]
-host = "https://example.com"
-[bot]
-token = "tok"
-[aichat.wander]
-enableRenotes = true
-enableFollows = true
-humanizeReactions = false
-minReactionDelaySeconds = 1.0
-maxReactionDelaySeconds = 30
-[aichat.reactionFollowUp]
-invitedOnly = false
-"#;
-        let config: crate::Config = toml::from_str(toml_src).expect("parse");
-        let wander = config.aichat_wander().expect("wander");
-        assert_eq!(wander.enable_renotes, Some(true));
-        assert_eq!(wander.enable_follows, Some(true));
-        assert_eq!(wander.humanize_reactions, Some(false));
-        assert_eq!(wander.min_reaction_delay_seconds, Some(1));
-        assert_eq!(wander.max_reaction_delay_seconds, Some(30));
-        let follow_up = config
-            .aichat_reaction_follow_up()
-            .expect("reaction follow up");
-        assert_eq!(follow_up.invited_only, Some(false));
-    }
-
-    #[test]
-    fn humanized_reaction_defaults() {
-        let toml_src = format!("{MINIMAL}\n[aichat.wander]\n[aichat.reactionFollowUp]\n");
-        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
-        let wander = config.aichat_wander().expect("wander");
-        assert!(!wander.renotes_enabled());
-        assert!(!wander.follows_enabled());
-        assert!(wander.humanize_reactions_enabled());
-        assert_eq!(wander.min_reaction_delay_seconds_or_default(), 2);
-        assert_eq!(wander.max_reaction_delay_seconds_or_default(), 20);
-        let follow_up = config
-            .aichat_reaction_follow_up()
-            .expect("reaction follow up");
-        assert!(follow_up.invited_only_enabled());
-    }
-
-    #[test]
-    fn social_defaults_and_overrides() {
-        let toml_src = format!("{MINIMAL}\n[aichat.social]\n");
-        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
-        let social = config.aichat_social().expect("social");
-        assert!(social.renote_ack_enabled());
-        assert!(!social.follow_back_enabled());
-
-        let toml_src =
-            format!("{MINIMAL}\n[aichat.social]\nrenoteAck = false\nfollowBack = true\n");
-        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
-        let social = config.aichat_social().expect("social");
-        assert!(!social.renote_ack_enabled());
-        assert!(social.follow_back_enabled());
-    }
-
-    #[test]
-    fn ws_url_conversion() {
-        let config = load_str(MINIMAL).unwrap();
-        assert_eq!(config.server.ws_url(), "wss://misskey.example.com");
-        assert_eq!(config.server.api_url(), "https://misskey.example.com/api");
-    }
-
-    #[test]
-    fn http_host_converts_to_ws() {
-        let raw = MINIMAL.replace("https://", "http://");
-        let config = load_str(&raw).unwrap();
-        assert_eq!(config.server.ws_url(), "ws://misskey.example.com");
-    }
-
-    #[test]
-    fn lenient_i64_accepts_integer_valued_float() {
-        let toml_src = r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat.wander]
-    minAffinity = 0.0
-    maxReactionsPerRun = 2.0
-    [llm.openai]
-    maxTokens = 2048.0
-    timeoutMs = 30000.0
-    "#;
-        let config: crate::Config = toml::from_str(toml_src).expect("parse");
-        let wander = config
-            .aichat
-            .as_ref()
-            .and_then(|s| s.wander.as_ref())
-            .expect("wander");
-        assert_eq!(wander.min_affinity, Some(0));
-        assert_eq!(wander.max_reactions_per_run, Some(2));
-        let openai = config
-            .llm
-            .as_ref()
-            .and_then(|s| s.openai.as_ref())
-            .expect("openai");
-        assert_eq!(openai.max_tokens, Some(2048));
-        assert_eq!(openai.timeout_ms, Some(30000));
-    }
-
-    #[test]
-    fn lenient_i64_rejects_fractional_and_string() {
-        for snippet in ["minAffinity = 0.5", "minAffinity = \"zero\""] {
-            let toml_src = format!(
-                r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat.wander]
-    {snippet}
-    "#
-            );
-            assert!(
-                toml::from_str::<crate::Config>(&toml_src).is_err(),
-                "expected parse error for {snippet}"
-            );
-        }
-    }
-
-    #[test]
-    fn aichat_typed_section_roundtrip() {
-        let toml_src = r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat]
-    enabled = true
-    followingOnly = true
-    respondToAllMentions = false
-    unknownFutureKey = 42
-    [aichat.orchestrator]
-    enabled = true
-    mode = "full"
-    maxActionsPerTurn = 3
-    [aichat.wander]
-    enabled = true
-    minAffinity = 5
-    [aichat.reactionFollowUp]
-    probability = 0.25
-    [llm.openai]
-    apiKey = "sk-x"
-    timeoutMs = 120000
-    temperature = 0.7
-    "#;
-        let config: crate::Config = toml::from_str(toml_src).expect("parse");
-        let aichat = config.aichat.as_ref().expect("aichat");
-        assert_eq!(aichat.enabled, Some(true));
-        assert_eq!(aichat.following_only, Some(true));
-        assert_eq!(aichat.respond_to_all_mentions, Some(false));
-        assert!(aichat.extra.contains_key("unknownFutureKey"));
-        let orch = aichat.orchestrator.as_ref().expect("orchestrator");
-        assert_eq!(orch.enabled, Some(true));
-        assert_eq!(orch.mode, Some(crate::OrchestratorMode::Full));
-        assert_eq!(orch.max_actions_per_turn, Some(3));
-        let wander = aichat.wander.as_ref().expect("wander");
-        assert_eq!(wander.min_affinity, Some(5));
-        let rfu = aichat.reaction_follow_up.as_ref().expect("rfu");
-        assert_eq!(rfu.probability, Some(0.25));
-        let openai = config
-            .llm
-            .as_ref()
-            .and_then(|l| l.openai.as_ref())
-            .expect("openai");
-        assert_eq!(openai.api_key.as_deref(), Some("sk-x"));
-        assert_eq!(openai.timeout_ms, Some(120000));
-        assert_eq!(openai.temperature, Some(0.7));
-    }
-
-    #[test]
-    fn orchestrator_hybrid_alias_maps_to_assist() {
-        let config: crate::Config = toml::from_str(
-            r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat.orchestrator]
-    mode = "hybrid"
-    "#,
-        )
-        .expect("parse");
-        assert_eq!(
-            config.aichat_orchestrator().and_then(|o| o.mode),
-            Some(crate::OrchestratorMode::Assist)
-        );
-    }
-
-    #[test]
-    fn aichat_playbook_max_chars_deserializes_camel_case() {
-        let toml_src = r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat]
-    playbookMaxChars = 12000
-    "#;
-        let config: crate::Config = toml::from_str(toml_src).expect("parse");
-        let aichat = config.aichat.as_ref().expect("aichat");
-        assert_eq!(aichat.playbook_max_chars, Some(12000));
-        assert!(!aichat.extra.contains_key("playbookMaxChars"));
-    }
-
-    #[test]
-    fn aichat_playbook_max_chars_defaults_to_none() {
-        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\n");
-        let config = load_str(&with_aichat).unwrap();
-        assert_eq!(
-            config.aichat.as_ref().and_then(|a| a.playbook_max_chars),
-            None
-        );
-    }
-
-    #[test]
-    fn aichat_self_improvement_deserializes_camel_case() {
-        let toml_src = r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat.selfImprovement]
-    enabled = true
-    intervalHours = 6
-    outputPath = "/workspace/GROWTH.md"
-    requestsPath = "/workspace/REQUESTS.md"
-    "#;
-        let config: crate::Config = toml::from_str(toml_src).expect("parse");
-        let growth = config.aichat_self_improvement().expect("selfImprovement");
-        assert_eq!(growth.enabled, Some(true));
-        assert_eq!(growth.interval_hours, Some(6));
-        assert_eq!(growth.output_path.as_deref(), Some("/workspace/GROWTH.md"));
-        assert_eq!(
-            growth.requests_path.as_deref(),
-            Some("/workspace/REQUESTS.md")
-        );
-    }
-
-    #[test]
-    fn aichat_subagent_deserializes_camel_case() {
-        let toml_src = r#"
-    [server]
-    host = "https://example.com"
-    [bot]
-    token = "tok"
-    names = ["ai"]
-    [aichat.subagent]
-    enabled = true
-    maxConcurrent = 2
-    timeoutSeconds = 300
-    maxRounds = 6
-    "#;
-        let config: crate::Config = toml::from_str(toml_src).expect("parse");
-        let subagent = config.aichat_subagent().expect("subagent");
-        assert_eq!(subagent.enabled, Some(true));
-        assert_eq!(subagent.max_concurrent, Some(2));
-        assert_eq!(subagent.timeout_seconds, Some(300));
-        assert_eq!(subagent.max_rounds, Some(6));
-    }
-
-    #[test]
-    fn aichat_llm_guard_user_daily_limit() {
-        let toml_src = format!("{MINIMAL}\n[aichat.llmGuard]\nmaxCallsPerUserPerDay = 123\n");
-        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
-        let guard = config.aichat_llm_guard().expect("llmGuard");
-        assert_eq!(guard.max_calls_per_user_per_day, Some(123));
-        assert_eq!(guard.max_calls_per_user_per_day(), 123);
-        assert!(!guard.extra.contains_key("maxCallsPerUserPerDay"));
-
-        let default_src = format!("{MINIMAL}\n[aichat.llmGuard]\n");
-        let config: crate::Config = toml::from_str(&default_src).expect("parse");
-        let guard = config.aichat_llm_guard().expect("llmGuard");
-        assert_eq!(guard.max_calls_per_user_per_day, None);
-        assert_eq!(guard.max_calls_per_user_per_day(), 200);
-    }
-
-    #[test]
-    fn aichat_tools_max_rounds_deserializes_camel_case() {
-        let toml_src = format!("{MINIMAL}\n[aichat.tools]\nmaxRounds = 0\n");
-        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
-        let tools = config.aichat_tools().expect("tools");
-        assert_eq!(tools.max_rounds, Some(0));
-        assert!(!tools.extra.contains_key("maxRounds"));
-    }
-}
-
-// ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
-// 全フィールド Option — 読み出し側が TS parity のデフォルトを適用する。
-// 未知キーは flatten で保持し、将来のキー追加で設定が壊れないようにする。
-
-use std::collections::BTreeMap;
-
-/// 整数値の浮動小数点表記 (例: `2048.0`) を許容する i64 デシリアライザ。
-/// untyped 読み出し時代は float が黙って既定値化していたが、数値的に整数と
-/// 等価な表記は受け入れ、真の型不一致 (文字列等) のみ fail-fast とする。
-fn de_lenient_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-    match Option::<toml::Value>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(toml::Value::Integer(i)) => Ok(Some(i)),
-        Some(toml::Value::Float(f))
-            if f.is_finite()
-                && f.fract() == 0.0
-                && f >= i64::MIN as f64
-                && f <= i64::MAX as f64 =>
-        {
-            Ok(Some(f as i64))
-        }
-        Some(other) => Err(D::Error::custom(format!(
-            "invalid type: expected integer, got {}",
-            other.type_str()
-        ))),
     }
 }
 
@@ -1349,5 +983,452 @@ impl Config {
     }
     pub fn earthquake_warning_section(&self) -> Option<&EarthquakeWarningSection> {
         self.earthquake_warning.as_ref()
+    }
+}
+
+// ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
+// 全フィールド Option — 読み出し側が TS parity のデフォルトを適用する。
+// 未知キーは flatten で保持し、将来のキー追加で設定が壊れないようにする。
+
+use std::collections::BTreeMap;
+
+/// 整数値の浮動小数点表記 (例: `2048.0`) を許容する i64 デシリアライザ。
+/// untyped 読み出し時代は float が黙って既定値化していたが、数値的に整数と
+/// 等価な表記は受け入れ、真の型不一致 (文字列等) のみ fail-fast とする。
+fn de_lenient_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Option::<toml::Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(toml::Value::Integer(i)) => Ok(Some(i)),
+        Some(toml::Value::Float(f))
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= i64::MIN as f64
+                && f <= i64::MAX as f64 =>
+        {
+            Ok(Some(f as i64))
+        }
+        Some(other) => Err(D::Error::custom(format!(
+            "invalid type: expected integer, got {}",
+            other.type_str()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+[server]
+host = "https://misskey.example.com"
+
+[bot]
+token = "test-token"
+"#;
+
+    #[test]
+    fn parses_minimal_config() {
+        let config = load_str(MINIMAL).unwrap();
+        assert_eq!(config.server.host, "https://misskey.example.com");
+        assert_eq!(config.bot.memory_dir, "data");
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_key() {
+        let bad = format!("{MINIMAL}\n[unknownsection]\nfoo = 1\n");
+        assert!(load_str(&bad).is_err());
+    }
+
+    #[test]
+    fn accepts_unported_module_sections_as_value() {
+        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\nanything Goes = false\n");
+        // TOML keys with spaces need quoting; fix the sample
+        let with_aichat = with_aichat.replace("anything Goes", "\"anything Goes\"");
+        let config = load_str(&with_aichat).unwrap();
+        assert!(config.aichat.is_some());
+    }
+
+    #[test]
+    fn example_config_file_parses() {
+        // CI で「サンプルがスキーマに通る」ことを担保 (設計書 §6)
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../example.config.toml"
+        ))
+        .expect("example.config.toml should exist");
+        let config = load_str(&raw).expect("example.config.toml must parse");
+        assert_eq!(config.bot.memory_dir, "data");
+        assert!(config.posting.force_non_public);
+        assert!(config.features.time_signal);
+    }
+
+    #[test]
+    fn parses_humanized_reaction_settings() {
+        let toml_src = r#"
+[server]
+host = "https://example.com"
+[bot]
+token = "tok"
+[aichat.wander]
+enableRenotes = true
+enableFollows = true
+humanizeReactions = false
+minReactionDelaySeconds = 1.0
+maxReactionDelaySeconds = 30
+[aichat.reactionFollowUp]
+invitedOnly = false
+"#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let wander = config.aichat_wander().expect("wander");
+        assert_eq!(wander.enable_renotes, Some(true));
+        assert_eq!(wander.enable_follows, Some(true));
+        assert_eq!(wander.humanize_reactions, Some(false));
+        assert_eq!(wander.min_reaction_delay_seconds, Some(1));
+        assert_eq!(wander.max_reaction_delay_seconds, Some(30));
+        let follow_up = config
+            .aichat_reaction_follow_up()
+            .expect("reaction follow up");
+        assert_eq!(follow_up.invited_only, Some(false));
+    }
+
+    #[test]
+    fn humanized_reaction_defaults() {
+        let toml_src = format!("{MINIMAL}\n[aichat.wander]\n[aichat.reactionFollowUp]\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let wander = config.aichat_wander().expect("wander");
+        assert!(!wander.renotes_enabled());
+        assert!(!wander.follows_enabled());
+        assert!(wander.humanize_reactions_enabled());
+        assert_eq!(wander.min_reaction_delay_seconds_or_default(), 2);
+        assert_eq!(wander.max_reaction_delay_seconds_or_default(), 20);
+        let follow_up = config
+            .aichat_reaction_follow_up()
+            .expect("reaction follow up");
+        assert!(follow_up.invited_only_enabled());
+    }
+
+    #[test]
+    fn social_defaults_and_overrides() {
+        let toml_src = format!("{MINIMAL}\n[aichat.social]\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let social = config.aichat_social().expect("social");
+        assert!(social.renote_ack_enabled());
+        assert!(!social.follow_back_enabled());
+
+        let toml_src =
+            format!("{MINIMAL}\n[aichat.social]\nrenoteAck = false\nfollowBack = true\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let social = config.aichat_social().expect("social");
+        assert!(!social.renote_ack_enabled());
+        assert!(social.follow_back_enabled());
+    }
+
+    #[test]
+    fn ws_url_conversion() {
+        let config = load_str(MINIMAL).unwrap();
+        assert_eq!(config.server.ws_url(), "wss://misskey.example.com");
+        assert_eq!(config.server.api_url(), "https://misskey.example.com/api");
+    }
+
+    #[test]
+    fn http_host_converts_to_ws() {
+        let raw = MINIMAL.replace("https://", "http://");
+        let config = load_str(&raw).unwrap();
+        assert_eq!(config.server.ws_url(), "ws://misskey.example.com");
+    }
+
+    #[test]
+    fn internal_host_overrides_api_and_ws_urls() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = "http://host.docker.internal:3123"
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(config.server.host, "https://misskey.example.com");
+        assert_eq!(
+            config.server.api_url(),
+            "http://host.docker.internal:3123/api"
+        );
+        assert_eq!(config.server.ws_url(), "ws://host.docker.internal:3123");
+        assert_eq!(config.server.base_url(), "http://host.docker.internal:3123");
+    }
+
+    #[test]
+    fn base_url_prefers_internal_host() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = "http://host.docker.internal:3123"
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(config.server.base_url(), "http://host.docker.internal:3123");
+    }
+
+    #[test]
+    fn internal_host_trailing_slash_is_trimmed() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = "http://host.docker.internal:3123/"
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(
+            config.server.api_url(),
+            "http://host.docker.internal:3123/api"
+        );
+        assert_eq!(config.server.ws_url(), "ws://host.docker.internal:3123");
+        assert_eq!(config.server.base_url(), "http://host.docker.internal:3123");
+    }
+
+    #[test]
+    fn empty_internal_host_falls_back_to_host() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = ""
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(config.server.api_url(), "https://misskey.example.com/api");
+        assert_eq!(config.server.ws_url(), "wss://misskey.example.com");
+    }
+
+    #[test]
+    fn lenient_i64_accepts_integer_valued_float() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.wander]
+    minAffinity = 0.0
+    maxReactionsPerRun = 2.0
+    [llm.openai]
+    maxTokens = 2048.0
+    timeoutMs = 30000.0
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let wander = config
+            .aichat
+            .as_ref()
+            .and_then(|s| s.wander.as_ref())
+            .expect("wander");
+        assert_eq!(wander.min_affinity, Some(0));
+        assert_eq!(wander.max_reactions_per_run, Some(2));
+        let openai = config
+            .llm
+            .as_ref()
+            .and_then(|s| s.openai.as_ref())
+            .expect("openai");
+        assert_eq!(openai.max_tokens, Some(2048));
+        assert_eq!(openai.timeout_ms, Some(30000));
+    }
+
+    #[test]
+    fn lenient_i64_rejects_fractional_and_string() {
+        for snippet in ["minAffinity = 0.5", "minAffinity = \"zero\""] {
+            let toml_src = format!(
+                r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.wander]
+    {snippet}
+    "#
+            );
+            assert!(
+                toml::from_str::<crate::Config>(&toml_src).is_err(),
+                "expected parse error for {snippet}"
+            );
+        }
+    }
+
+    #[test]
+    fn aichat_typed_section_roundtrip() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat]
+    enabled = true
+    followingOnly = true
+    respondToAllMentions = false
+    unknownFutureKey = 42
+    [aichat.orchestrator]
+    enabled = true
+    mode = "full"
+    maxActionsPerTurn = 3
+    [aichat.wander]
+    enabled = true
+    minAffinity = 5
+    [aichat.reactionFollowUp]
+    probability = 0.25
+    [llm.openai]
+    apiKey = "sk-x"
+    timeoutMs = 120000
+    temperature = 0.7
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let aichat = config.aichat.as_ref().expect("aichat");
+        assert_eq!(aichat.enabled, Some(true));
+        assert_eq!(aichat.following_only, Some(true));
+        assert_eq!(aichat.respond_to_all_mentions, Some(false));
+        assert!(aichat.extra.contains_key("unknownFutureKey"));
+        let orch = aichat.orchestrator.as_ref().expect("orchestrator");
+        assert_eq!(orch.enabled, Some(true));
+        assert_eq!(orch.mode, Some(crate::OrchestratorMode::Full));
+        assert_eq!(orch.max_actions_per_turn, Some(3));
+        let wander = aichat.wander.as_ref().expect("wander");
+        assert_eq!(wander.min_affinity, Some(5));
+        let rfu = aichat.reaction_follow_up.as_ref().expect("rfu");
+        assert_eq!(rfu.probability, Some(0.25));
+        let openai = config
+            .llm
+            .as_ref()
+            .and_then(|l| l.openai.as_ref())
+            .expect("openai");
+        assert_eq!(openai.api_key.as_deref(), Some("sk-x"));
+        assert_eq!(openai.timeout_ms, Some(120000));
+        assert_eq!(openai.temperature, Some(0.7));
+    }
+
+    #[test]
+    fn orchestrator_hybrid_alias_maps_to_assist() {
+        let config: crate::Config = toml::from_str(
+            r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.orchestrator]
+    mode = "hybrid"
+    "#,
+        )
+        .expect("parse");
+        assert_eq!(
+            config.aichat_orchestrator().and_then(|o| o.mode),
+            Some(crate::OrchestratorMode::Assist)
+        );
+    }
+
+    #[test]
+    fn aichat_playbook_max_chars_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat]
+    playbookMaxChars = 12000
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let aichat = config.aichat.as_ref().expect("aichat");
+        assert_eq!(aichat.playbook_max_chars, Some(12000));
+        assert!(!aichat.extra.contains_key("playbookMaxChars"));
+    }
+
+    #[test]
+    fn aichat_playbook_max_chars_defaults_to_none() {
+        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\n");
+        let config = load_str(&with_aichat).unwrap();
+        assert_eq!(
+            config.aichat.as_ref().and_then(|a| a.playbook_max_chars),
+            None
+        );
+    }
+
+    #[test]
+    fn aichat_self_improvement_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.selfImprovement]
+    enabled = true
+    intervalHours = 6
+    outputPath = "/workspace/GROWTH.md"
+    requestsPath = "/workspace/REQUESTS.md"
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let growth = config.aichat_self_improvement().expect("selfImprovement");
+        assert_eq!(growth.enabled, Some(true));
+        assert_eq!(growth.interval_hours, Some(6));
+        assert_eq!(growth.output_path.as_deref(), Some("/workspace/GROWTH.md"));
+        assert_eq!(
+            growth.requests_path.as_deref(),
+            Some("/workspace/REQUESTS.md")
+        );
+    }
+
+    #[test]
+    fn aichat_subagent_deserializes_camel_case() {
+        let toml_src = r#"
+    [server]
+    host = "https://example.com"
+    [bot]
+    token = "tok"
+    names = ["ai"]
+    [aichat.subagent]
+    enabled = true
+    maxConcurrent = 2
+    timeoutSeconds = 300
+    maxRounds = 6
+    "#;
+        let config: crate::Config = toml::from_str(toml_src).expect("parse");
+        let subagent = config.aichat_subagent().expect("subagent");
+        assert_eq!(subagent.enabled, Some(true));
+        assert_eq!(subagent.max_concurrent, Some(2));
+        assert_eq!(subagent.timeout_seconds, Some(300));
+        assert_eq!(subagent.max_rounds, Some(6));
+    }
+
+    #[test]
+    fn aichat_llm_guard_user_daily_limit() {
+        let toml_src = format!("{MINIMAL}\n[aichat.llmGuard]\nmaxCallsPerUserPerDay = 123\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_user_per_day, Some(123));
+        assert_eq!(guard.max_calls_per_user_per_day(), 123);
+        assert!(!guard.extra.contains_key("maxCallsPerUserPerDay"));
+
+        let default_src = format!("{MINIMAL}\n[aichat.llmGuard]\n");
+        let config: crate::Config = toml::from_str(&default_src).expect("parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_user_per_day, None);
+        assert_eq!(guard.max_calls_per_user_per_day(), 200);
+    }
+
+    #[test]
+    fn aichat_tools_max_rounds_deserializes_camel_case() {
+        let toml_src = format!("{MINIMAL}\n[aichat.tools]\nmaxRounds = 0\n");
+        let config: crate::Config = toml::from_str(&toml_src).expect("parse");
+        let tools = config.aichat_tools().expect("tools");
+        assert_eq!(tools.max_rounds, Some(0));
+        assert!(!tools.extra.contains_key("maxRounds"));
     }
 }

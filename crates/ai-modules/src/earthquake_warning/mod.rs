@@ -1456,21 +1456,20 @@ async fn run_wolfx_info_fallback(
             // 直前の報文の再受信で再試行できるよう signature だけ未処理へ戻す。
             // ノートIDは残し、別title/訂正へ進んでいる場合は新しい状態を消さない。
             let mut st = state.lock().await;
-            let rolled_back = if is_latest_fallback_sequence(&st, &entry.event_id, seq) {
-                if let Some(event) = st.persisted.earthquake_info_events.get_mut(&entry.event_id) {
-                    if event.signature == signature {
-                        event.signature.clear();
-                        event.last_update = now_ms();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let rolled_back = is_latest_fallback_sequence(&st, &entry.event_id, seq)
+                && st
+                    .persisted
+                    .earthquake_info_events
+                    .get_mut(&entry.event_id)
+                    .is_some_and(|event| {
+                        if event.signature == signature {
+                            event.signature.clear();
+                            event.last_update = now_ms();
+                            true
+                        } else {
+                            false
+                        }
+                    });
             if rolled_back {
                 persist_state(ctx, &st).await;
             }

@@ -1830,14 +1830,11 @@ pub(super) async fn run_wander_tick(
                             )
                         })
                     };
-                    if feature_ok {
-                        match tl_store {
+                    feature_ok
+                        && match tl_store {
                             Some(s) => s.is_suppressed(chrono::Utc::now().timestamp_millis()).await,
                             None => false,
                         }
-                    } else {
-                        false
-                    }
                 } else {
                     false
                 }

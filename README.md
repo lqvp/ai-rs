@@ -83,6 +83,16 @@ master = "your-username"
 memoryDir = "data"
 ```
 
+bot と Misskey が同じホストで動いている場合は、`internalHost` で API/WebSocket の接続先だけを内部 URL にできる。`host` はアカウントのホスト表記や URL 生成に使われるため変更しない。
+
+```toml
+[server]
+host = "https://your-misskey.example.com"
+internalHost = "http://host.docker.internal:3123" # Docker コンテナからホストの Misskey へ
+```
+
+`internalHost` は公開側の `host` と同じ Misskey を指すことを確認して使う。`http://` を指定するとトークンや URL プレビューのクエリが平文で流れるため、同一ホストや信頼できるネットワーク内に限る。Linux の Docker Engine では `host.docker.internal` が自動で解決されないため、`docker run` では `--add-host=host.docker.internal:host-gateway` を、Compose では `extra_hosts` を追加する。
+
 aichat を使う場合:
 
 ```toml
@@ -130,7 +140,7 @@ AI_CONFIG=/path/to/config.toml cargo run -p ai
 
 ```sh
 docker build -t ai-rs .
-docker run -v ./data:/data -v ./config.toml:/config.toml:ro ai-rs
+docker run --add-host=host.docker.internal:host-gateway -v ./data:/data -v ./config.toml:/config.toml:ro ai-rs
 ```
 
 ランタイムは musl 静的バイナリ + distroless nonroot。シェル・パッケージマネージャ・Node.js は入らない。stdio MCP を同コンテナで動かす用途には向かないため、remote MCP (streamable HTTP) を使う。

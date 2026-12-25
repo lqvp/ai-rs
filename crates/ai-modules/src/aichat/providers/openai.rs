@@ -822,7 +822,7 @@ pub async fn gen_text_by_openai_detailed(
         }
 
         if residual_tool_markup_pattern().is_match(&content_text) {
-            content_text = String::new();
+            content_text.clear();
         }
 
         {

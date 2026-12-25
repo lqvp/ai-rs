@@ -1646,7 +1646,7 @@ impl AichatModule {
                 if web_tools_enabled {
                     let preview = super::url_context::collect_url_info(
                         &prep.ai_chat,
-                        &ctx.runtime.config.server.host,
+                        ctx.runtime.config.server.base_url(),
                     )
                     .await;
                     if !preview.fallback_url_info.is_empty() {

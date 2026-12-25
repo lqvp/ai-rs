@@ -5,6 +5,8 @@
 # 接続先のMisskeyサーバー
 [server]
 host = "https://example.com"
+# bot と Misskey が同じホストなら、API/WebSocket の接続先だけ内部 URL にする
+# internalHost = "http://host.docker.internal:3123"
 # name = "Example Server"
 
 # botアカウント・永続化の基本設定
