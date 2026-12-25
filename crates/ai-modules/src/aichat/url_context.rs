@@ -69,13 +69,13 @@ pub struct UrlPreviewResult {
 }
 
 /// Misskey サーバーの /url プレビュー (utils/url2json.ts parity)
-async fn fetch_url_preview(server_host: &str, url: &str) -> Result<serde_json::Value, String> {
+async fn fetch_url_preview(server_base: &str, url: &str) -> Result<serde_json::Value, String> {
     let client = ai_misskey::bundled_roots_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
     let response = client
-        .get(format!("{server_host}/url"))
+        .get(format!("{server_base}/url"))
         .query(&[("url", url), ("lang", "ja-JP")])
         .send()
         .await
@@ -87,7 +87,7 @@ async fn fetch_url_preview(server_host: &str, url: &str) -> Result<serde_json::V
 }
 
 /// 質問文と会話履歴から YouTube URL とプレビュー文を集める (TS collectUrlInfo parity)
-pub async fn collect_url_info(ai_chat: &AiChat, server_host: &str) -> UrlPreviewResult {
+pub async fn collect_url_info(ai_chat: &AiChat, server_base: &str) -> UrlPreviewResult {
     let mut youtube_urls: Vec<String> = Vec::new();
     let mut has_youtube_url = false;
     let mut fallback_url_info = String::new();
@@ -106,7 +106,7 @@ pub async fn collect_url_info(ai_chat: &AiChat, server_host: &str) -> UrlPreview
         if !is_allowed_public_url(url) {
             continue;
         }
-        let result = fetch_url_preview(server_host, url).await;
+        let result = fetch_url_preview(server_base, url).await;
         let Ok(preview) = result else {
             fallback_url_info += &format!("補足として提供されたURLは無効でした:URL=>{url}\n");
             continue;
