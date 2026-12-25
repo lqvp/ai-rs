@@ -212,12 +212,12 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// `https://host/api`
     pub fn api_url(&self) -> String {
-        format!("{}/api", self.base_url().trim_end_matches('/'))
+        format!("{}/api", self.base_url())
     }
 
     /// `wss://host` (http→ws, https→wss)
     pub fn ws_url(&self) -> String {
-        let host = self.base_url().trim_end_matches('/');
+        let host = self.base_url();
         if let Some(rest) = host.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = host.strip_prefix("http://") {
@@ -233,6 +233,7 @@ impl ServerConfig {
             .as_deref()
             .filter(|host| !host.trim().is_empty())
             .unwrap_or(&self.host)
+            .trim_end_matches('/')
     }
 }
 
@@ -1157,6 +1158,7 @@ token = "test-token"
             "http://host.docker.internal:3123/api"
         );
         assert_eq!(config.server.ws_url(), "ws://host.docker.internal:3123");
+        assert_eq!(config.server.base_url(), "http://host.docker.internal:3123");
     }
 
     #[test]
@@ -1189,6 +1191,7 @@ token = "test-token"
             "http://host.docker.internal:3123/api"
         );
         assert_eq!(config.server.ws_url(), "ws://host.docker.internal:3123");
+        assert_eq!(config.server.base_url(), "http://host.docker.internal:3123");
     }
 
     #[test]

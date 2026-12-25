@@ -91,7 +91,7 @@ host = "https://your-misskey.example.com"
 internalHost = "http://host.docker.internal:3123" # Docker コンテナからホストの Misskey へ
 ```
 
-`internalHost` は公開側の `host` と同じ Misskey を指すことを確認して使う。`http://` を指定するとトークンが平文で流れるため、同一ホストや信頼できるネットワーク内に限る。Linux の Docker Engine では `host.docker.internal` が自動で解決されないため、`docker run` では `--add-host=host.docker.internal:host-gateway` を、Compose では `extra_hosts` を追加する。
+`internalHost` は公開側の `host` と同じ Misskey を指すことを確認して使う。`http://` を指定するとトークンや URL プレビューのクエリが平文で流れるため、同一ホストや信頼できるネットワーク内に限る。Linux の Docker Engine では `host.docker.internal` が自動で解決されないため、`docker run` では `--add-host=host.docker.internal:host-gateway` を、Compose では `extra_hosts` を追加する。
 
 aichat を使う場合:
 
