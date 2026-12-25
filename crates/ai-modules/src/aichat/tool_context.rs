@@ -296,7 +296,7 @@ impl WebToolContext {
             for chunk in &chunks {
                 if boundary.is_match(chunk) && !current.is_empty() {
                     parts.push(current.clone());
-                    current = String::new();
+                    current.clear();
                 }
                 if !current.is_empty() {
                     current.push_str("\n\n");

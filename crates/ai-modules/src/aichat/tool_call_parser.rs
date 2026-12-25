@@ -409,7 +409,7 @@ fn strip_empty_code_fences(content: &str) -> String {
                 if has_block_content {
                     output.extend(pending_block.clone());
                 }
-                pending_block = Vec::new();
+                pending_block.clear();
                 open_fence_length = None;
                 continue;
             }
