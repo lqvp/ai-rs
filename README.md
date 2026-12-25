@@ -83,6 +83,16 @@ master = "your-username"
 memoryDir = "data"
 ```
 
+bot と Misskey が同じホストで動いている場合は、`internalHost` で API/WebSocket の接続先だけを内部 URL にできる。`host` はアカウントのホスト表記や URL 生成に使われるため変更しない。
+
+```toml
+[server]
+host = "https://your-misskey.example.com"
+internalHost = "http://host.docker.internal:3123" # Docker コンテナからホストの Misskey へ
+```
+
+`internalHost` に `http://` を指定するとトークンが平文で流れるため、同一ホストや信頼できるネットワーク内に限る。
+
 aichat を使う場合:
 
 ```toml

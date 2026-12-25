@@ -201,6 +201,10 @@ pub struct UpdateCheckerConfig {
 pub struct ServerConfig {
     /// 例: `"https://misskey.example.com"`
     pub host: String,
+    /// API/WebSocket の接続先を内部 URL に差し替える (空なら `host` を使う)。
+    /// bot と Misskey が同じホストなら `http://host.docker.internal:3123` のように指定する。
+    #[serde(default)]
+    pub internal_host: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
 }
@@ -208,12 +212,12 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// `https://host/api`
     pub fn api_url(&self) -> String {
-        format!("{}/api", self.host.trim_end_matches('/'))
+        format!("{}/api", self.connect_base_url().trim_end_matches('/'))
     }
 
     /// `wss://host` (http→ws, https→wss)
     pub fn ws_url(&self) -> String {
-        let host = self.host.trim_end_matches('/');
+        let host = self.connect_base_url().trim_end_matches('/');
         if let Some(rest) = host.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = host.strip_prefix("http://") {
@@ -221,6 +225,13 @@ impl ServerConfig {
         } else {
             format!("wss://{host}")
         }
+    }
+
+    fn connect_base_url(&self) -> &str {
+        self.internal_host
+            .as_deref()
+            .filter(|host| !host.trim().is_empty())
+            .unwrap_or(&self.host)
     }
 }
 
@@ -444,6 +455,58 @@ invitedOnly = false
         let raw = MINIMAL.replace("https://", "http://");
         let config = load_str(&raw).unwrap();
         assert_eq!(config.server.ws_url(), "ws://misskey.example.com");
+    }
+
+    #[test]
+    fn internal_host_overrides_api_and_ws_urls() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = "http://host.docker.internal:3123"
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(config.server.host, "https://misskey.example.com");
+        assert_eq!(
+            config.server.api_url(),
+            "http://host.docker.internal:3123/api"
+        );
+        assert_eq!(config.server.ws_url(), "ws://host.docker.internal:3123");
+    }
+
+    #[test]
+    fn internal_host_trailing_slash_is_trimmed() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = "http://host.docker.internal:3123/"
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(
+            config.server.api_url(),
+            "http://host.docker.internal:3123/api"
+        );
+        assert_eq!(config.server.ws_url(), "ws://host.docker.internal:3123");
+    }
+
+    #[test]
+    fn empty_internal_host_falls_back_to_host() {
+        let raw = r#"
+[server]
+host = "https://misskey.example.com"
+internalHost = ""
+
+[bot]
+token = "test-token"
+"#;
+        let config = load_str(raw).unwrap();
+        assert_eq!(config.server.api_url(), "https://misskey.example.com/api");
+        assert_eq!(config.server.ws_url(), "wss://misskey.example.com");
     }
 
     #[test]
