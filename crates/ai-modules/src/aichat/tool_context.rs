@@ -164,9 +164,10 @@ fn requests_integrated_extraction(
     }
     let arg_extract_count = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
         .ok()
-        .and_then(|v| v.get("extractCount").and_then(serde_json::Value::as_i64));
+        .and_then(|v| v.get("extractCount").and_then(serde_json::Value::as_u64));
     match arg_extract_count {
-        // 明示的な extractCount 引数 (0 を含む) は config より優先する
+        // 明示的な extractCount 引数 (0 を含む) は config より優先する。
+        // 負数・非数値は kagi_search_options と同じく「未指定」として config に従う。
         Some(count) => count > 0,
         None => default_extract_count.is_some_and(|c| c > 0),
     }
@@ -699,6 +700,11 @@ mod tests {
 
         let five = kagi_search_call(r#"{"query":"rust","extractCount":5}"#);
         assert!(requests_integrated_extraction(&five, Some(3)));
+
+        // 負数は kagi_search_options と同じく未指定扱いで config の既定値に従う
+        let negative = kagi_search_call(r#"{"query":"rust","extractCount":-1}"#);
+        assert!(requests_integrated_extraction(&negative, Some(3)));
+        assert!(!requests_integrated_extraction(&negative, None));
     }
 
     #[test]

@@ -391,6 +391,17 @@ where
     )
 }
 
+fn de_kagi_search_extract_timeout<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_opt_timeout_in_range(
+        deserializer,
+        KAGI_SEARCH_TIMEOUT_RANGE,
+        "kagi.search.extractTimeoutSeconds",
+    )
+}
+
 fn de_kagi_read_timeout<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -434,7 +445,7 @@ pub struct KagiSearchSection {
     #[serde(default, deserialize_with = "de_kagi_search_timeout")]
     pub timeout_seconds: Option<u64>,
     pub extract_count: Option<usize>,
-    #[serde(default, deserialize_with = "de_kagi_search_timeout")]
+    #[serde(default, deserialize_with = "de_kagi_search_extract_timeout")]
     pub extract_timeout_seconds: Option<u64>,
     pub extract_max_characters: Option<usize>,
 }
@@ -1581,6 +1592,10 @@ extractMaxCharacters = 4000
                 "[llm.kagi.search]\ntimeoutSeconds = 5\n",
                 "search timeout 5",
             ),
+            (
+                "[llm.kagi.search]\nextractTimeoutSeconds = 5\n",
+                "search extract timeout 5",
+            ),
             ("[llm.kagi.read]\ntimeoutSeconds = 11\n", "read timeout 11"),
         ];
         for (snippet, label) in cases {
@@ -1591,6 +1606,16 @@ extractMaxCharacters = 4000
                 "{label}: expected ConfigError::Parse, got {err:?}"
             );
         }
+
+        let err = load_str(&format!(
+            "{MINIMAL}\n[llm.kagi.search]\nextractTimeoutSeconds = 5\n"
+        ))
+        .expect_err("extractTimeoutSeconds out of range");
+        assert!(
+            err.to_string()
+                .contains("kagi.search.extractTimeoutSeconds"),
+            "error should name the extract timeout key: {err}"
+        );
     }
 
     #[test]
