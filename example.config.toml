@@ -1,6 +1,7 @@
 # ai-rs Configuration File
-# 不明なトップレベルセクションや既知キーの型違いは起動時にエラーになります。
-# aichat/llm セクションは既知キーを型付きで検証し、未知キーは拡張用に保持します。
+# すべてのセクションを起動時に厳格に検証します。未知のセクション・未知のキー・
+# 型違いはエラーになり、bot は起動しません。キー名は TS 版と異なる箇所があるため、
+# このサンプルを基準にしてください。
 
 # 接続先のMisskeyサーバー
 [server]
@@ -72,6 +73,14 @@ poll = true
 # repository = "lqvp/ai-rs"
 # intervalMinutes = 60
 
+# Sentry 互換のエラー通知 (Rustrak など)。
+# 有効時は ERROR ログとパニックを DSN のエンドポイントへ送る。トレースは送らない。
+# DSN はログに出さない。不正・欠落の場合は警告して Sentry だけ無効化する。
+# [sentry]
+# enabled = false
+# dsn = "https://public-key@rustrak.example.com/1"
+# environment = "production"
+
 # ---- aichat / llm (藍チャット) ----
 # キーはすべて省略可。省略時は TS 版と同じデフォルト。
 
@@ -137,12 +146,12 @@ poll = true
 # enablePosts = false          # 自律投稿
 # enableRenotes = false        # リノート/引用 (拡散を伴うため既定OFF)
 # enableFollows = false        # フォロー (既定OFF)
-# timeline = "home"            # home / local / hybrid / global
+# timeline = "home"            # home / local / hybrid / global の単一値 (配列の timelines は不可)
 # minAffinity = 0.0
 # maxReactionsPerRun = 2
 # minRunsPerHour = 0
 # maxRunsPerHour = 2
-# activeHoursStart = 8
+# activeHoursStart = 8         # 有効時間帯の開始 (時)。ネストした activeHours は不可
 # activeHoursEnd = 23
 # humanizeReactions = true     # 読む時間ぶん待ってからリアクションする
 # minReactionDelaySeconds = 2
@@ -156,6 +165,13 @@ poll = true
 # delaySeconds = 10
 # userCooldownMinutes = 360
 # noteMaxAgeMinutes = 15
+
+# 連投の合流と割り込み (旧 aichat.conversation.coalesce* の移行先)
+# [aichat.turnCoalesce]
+# enabled = true               # 短い間隔の連投を 1 ターンに合流する
+# windowMs = 3000              # 合流待ちの基本ウィンドウ (ms)
+# maxWaitMs = 8000             # 合流待ちの上限 (ms)
+# maxAbortRetries = 2          # 新しい発言で中断したときの再試行回数
 
 [aichat.social]
 # renoteAck = true             # リノート/引用通知への絵文字リアクション (確率・クールダウンあり)
@@ -174,58 +190,12 @@ poll = true
 # thinkingEmoji = "👀"
 # delayMs = 2200
 
+# LLM 呼び出しの予算ガード (旧 llm.budget.* の移行先)
 [aichat.llmGuard]
-# maxCallsPerDay = 500
+# maxCallsPerDay = 500             # 例。本番の移行後は 1500 (旧 llm.budget.maxCallsPerDay)
 # maxCallsPerUserPerDay = 200
 # maxConsecutiveErrors = 5
-# errorBackoffMinutes = 30
-
-# --- 次世代自律行動群 (ADR 0007: すべて既定 OFF・個別 feature flag / dryRun 対応) ---
-[aichat.profileMood]
-# enabled = false
-# fieldName = "いまの調子"
-# maxUpdatesPerDay = 1
-
-[aichat.selfThread]
-# enabled = false
-# probability = 0.12
-# minDelayMinutes = 3
-# maxDelayMinutes = 25
-
-[aichat.tlAtmosphere]
-# enabled = false
-# suppressMaxHours = 4
-
-[aichat.opsDigest]
-# enabled = false
-# intervalHours = 24
-# sendToMaster = false
-# outputPath = "data/aichat-ops-digest.md"
-
-[aichat.memoryConsolidation]
-# enabled = false
-# activeHourJst = 3
-# maxDiffRatio = 0.25
-# intervalHours = 24
-
-[aichat.inquiryProject]
-# enabled = false
-# durationDays = 7
-# minSamples = 30
-# postResults = true
-
-[aichat.toolGapRfc]
-# enabled = false
-# thresholdCount = 3
-# windowDays = 7
-# maxProposalsPerWeek = 1
-# rejectCooldownDays = 30
-
-[aichat.behaviorCalibration]
-# enabled = false
-# intervalDays = 7
-# maxDeltaRatio = 0.15
-# 前週値へ戻すときは memoryDir/aichat-behavior-calibration.rollback を作成する
+# errorBackoffMinutes = 30         # 例。本番の移行後は 10 (旧 llm.budget.errorBackoffMinutes)
 
 [earthquakeWarning]
 # enabled = true

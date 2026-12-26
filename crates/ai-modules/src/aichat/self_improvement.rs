@@ -19,7 +19,7 @@ const MAX_DIGEST_CHARS: usize = 1_200;
 const MAX_PROMPT_EXISTING_CHARS: usize = 2_000;
 const MAX_REQUESTS_CHARS: usize = 4_000;
 
-/// 成長メモの読み書きを self_improvement と memory_consolidation で直列化する。
+/// 成長メモの読み書きを直列化する。
 pub(super) static GROWTH_FILE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// 一時ファイルへ書いてから rename する原子的書き込み。

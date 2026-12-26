@@ -5,10 +5,11 @@
 //! JSON-RPC で実装し、legacy SSE は未対応。
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+pub use ai_config::McpServerConfig;
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_MAX_CALLS_PER_TURN: usize = 4;
@@ -148,36 +149,6 @@ pub fn sanitize_mcp_input_schema(input: &serde_json::Value) -> serde_json::Value
     }
     out["type"] = serde_json::json!("object");
     out
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct McpServerConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(rename = "type", default)]
-    pub transport_type: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub headers: Option<HashMap<String, String>>,
-    #[serde(default)]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub args: Option<Vec<String>>,
-    #[serde(rename = "allowTools", default)]
-    pub allow_tools: Option<Vec<String>>,
-    #[serde(rename = "denyTools", default)]
-    pub deny_tools: Option<Vec<String>>,
-    #[serde(rename = "allowNonMaster", default)]
-    pub allow_non_master: Option<bool>,
-    #[serde(rename = "allowInThirdPartyContext", default)]
-    pub allow_in_third_party_context: Option<bool>,
-    #[serde(rename = "timeoutMs", default)]
-    pub timeout_ms: Option<u64>,
-    #[serde(rename = "maxCallsPerTurn", default)]
-    pub max_calls_per_turn: Option<usize>,
-    #[serde(rename = "maxToolsPerServer", default)]
-    pub max_tools_per_server: Option<usize>,
 }
 
 pub struct McpToolRuntimePolicy {
@@ -1160,7 +1131,7 @@ impl ConnectedMcpToolRuntime {
 
 /// config の mcpServers セクションからポリシー適用済みランタイムを作る
 pub async fn create_mcp_runtime(
-    servers_config: &HashMap<String, McpServerConfig>,
+    servers_config: &BTreeMap<String, McpServerConfig>,
     policy: &McpToolRuntimePolicy,
     manager: &Arc<McpClientManager>,
 ) -> ConnectedMcpToolRuntime {

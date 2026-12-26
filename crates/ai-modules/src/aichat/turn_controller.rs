@@ -278,16 +278,6 @@ impl<T> Default for CoalesceState<T> {
     }
 }
 
-/// 親ノートの存在確認 (TS verifyParentNoteExists parity)。
-/// 削除済みなら返信中止のため false
-pub fn is_deleted_note_error(error_message: &str, status: Option<u16>) -> bool {
-    if status == Some(404) || status == Some(400) {
-        return true;
-    }
-    let re = regex::Regex::new(r"(?i)NO_SUCH_NOTE|note not found").unwrap();
-    re.is_match(error_message)
-}
-
 impl CoalesceMessage for ai_core::Message {
     fn text(&self) -> String {
         self.text.clone().unwrap_or_default()

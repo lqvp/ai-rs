@@ -85,18 +85,6 @@ pub struct AichatState {
     pub event_followup_store: super::autonomous_bus::EventFollowUpStore,
     /// 実行中のバックグラウンドサブエージェント数
     pub subagent_active: Arc<AtomicUsize>,
-    /// プロフィール気分フィールド更新状態
-    pub profile_mood_store: super::profile_mood::ProfileMoodStore,
-    /// 自己スレッド（言いそびれ・余韻）状態
-    pub self_thread_store: super::self_thread::SelfThreadStore,
-    /// ローカルTL空気感・沈黙ゲート状態
-    pub tl_atmosphere_store: super::tl_atmosphere::TlAtmosphereStore,
-    /// ゆるい定点観測・自由研究状態
-    pub inquiry_project_store: super::inquiry_project::InquiryProjectStore,
-    /// Tool Gap 検知・Draft RFC 状態
-    pub tool_gap_store: super::tool_gap_rfc::ToolGapStore,
-    /// 衛生指標に基づく行動パラメータ自己校正状態
-    pub behavior_calibration_store: super::behavior_calibration::BehaviorCalibrationStore,
 }
 
 pub(super) fn build_guardrail_config(
@@ -107,19 +95,28 @@ pub(super) fn build_guardrail_config(
         features: config
             .aichat_guardrails()
             .and_then(|s| s.features.as_ref())
-            .and_then(|v| v.as_table())
-            .map(|t| {
-                t.iter()
-                    .filter_map(|(k, v)| {
-                        if !super::guardrails::provenance_gate::is_known_feature(k) {
-                            tracing::warn!(
-                                feature = %k,
-                                "unknown aichat guardrails feature name"
-                            );
-                        }
-                        v.as_bool().map(|b| (k.clone(), b))
-                    })
-                    .collect()
+            .map(|f| {
+                let mut map = std::collections::HashMap::new();
+                let mut insert = |key: &str, value: Option<bool>| {
+                    if let Some(v) = value {
+                        map.insert(key.to_string(), v);
+                    }
+                };
+                insert("wanderReply", f.wander_reply);
+                insert("wanderPost", f.wander_post);
+                insert("wanderReaction", f.wander_reaction);
+                insert("wanderPoll", f.wander_poll);
+                insert("wanderRenote", f.wander_renote);
+                insert("wanderFollow", f.wander_follow);
+                insert("reactionFollowUp", f.reaction_follow_up);
+                insert("coalesceInterrupt", f.coalesce_interrupt);
+                insert("presenceReaction", f.presence_reaction);
+                insert("eventFollowUp", f.event_follow_up);
+                insert("renoteAck", f.renote_ack);
+                insert("followBack", f.follow_back);
+                insert("autoNote", f.auto_note);
+                insert("keywordComposition", f.keyword_composition);
+                map
             }),
         max_autonomous_actions_per_hour: config
             .aichat_guardrails()
@@ -404,24 +401,6 @@ impl Module for AichatModule {
                 true,
             )),
             in_flight_notes: std::sync::Arc::new(InFlightNotes::new()),
-            profile_mood_store: super::profile_mood::ProfileMoodStore::new(
-                PathBuf::from(&memory_dir).join("aichat-profile-mood.json"),
-            ),
-            self_thread_store: super::self_thread::SelfThreadStore::new(
-                PathBuf::from(&memory_dir).join("aichat-self-thread.json"),
-            ),
-            tl_atmosphere_store: super::tl_atmosphere::TlAtmosphereStore::new(
-                PathBuf::from(&memory_dir).join("aichat-tl-atmosphere.json"),
-            ),
-            inquiry_project_store: super::inquiry_project::InquiryProjectStore::new(
-                PathBuf::from(&memory_dir).join("aichat-inquiry-project.json"),
-            ),
-            tool_gap_store: super::tool_gap_rfc::ToolGapStore::new(
-                PathBuf::from(&memory_dir).join("aichat-tool-gaps.json"),
-            ),
-            behavior_calibration_store: super::behavior_calibration::BehaviorCalibrationStore::new(
-                PathBuf::from(&memory_dir).join("aichat-behavior-calibration.json"),
-            ),
         };
         // legacy memory 移行 (TS runLegacyMemoryImport parity) —
         // memory.json/aichat-affinity.json から1回だけ取り込む
@@ -563,34 +542,6 @@ impl Module for AichatModule {
             }
         });
 
-        // 次世代自律行動の定期ループ（各機能は config.enabled + guardrail feature flag で個別制御）
-        ctx.every(Duration::from_secs(120), {
-            let state_ref = self.state.clone();
-            move |ctx_st| {
-                let state_ref = state_ref.clone();
-                async move {
-                    super::self_thread::run_self_thread_tick(&ctx_st, &state_ref).await;
-                }
-            }
-        });
-
-        ctx.every(Duration::from_mins(30), {
-            let state_ref = self.state.clone();
-            move |ctx_bg| {
-                let state_ref = state_ref.clone();
-                async move {
-                    super::profile_mood::run_profile_mood_tick(&ctx_bg, &state_ref).await;
-                    super::inquiry_project::run_inquiry_project_tick(&ctx_bg, &state_ref).await;
-                    super::memory_consolidation::run_memory_consolidation_tick(&ctx_bg, &state_ref)
-                        .await;
-                    super::tool_gap_rfc::run_tool_gap_rfc_tick(&ctx_bg, &state_ref).await;
-                    super::behavior_calibration::run_behavior_calibration_tick(&ctx_bg, &state_ref)
-                        .await;
-                    super::ops_digest::run_ops_digest_tick(&ctx_bg, &state_ref).await;
-                }
-            }
-        });
-
         ctx.every(Duration::from_secs(SESSION_SWEEP_SECS), {
             let state_ref = self.state.clone();
             move |ctx_sweep| {
@@ -671,28 +622,7 @@ impl Module for AichatModule {
                             };
                             let llm_guard = state.llm_guard.clone();
                             let safety_controller = state.safety_controller.clone();
-                            let tl_atmosphere = state.tl_atmosphere_store.clone();
                             drop(guard);
-                            let tl_gate_enabled = ctx2
-                                .runtime
-                                .config
-                                .aichat_tl_atmosphere()
-                                .and_then(|c| c.enabled)
-                                .unwrap_or(false);
-                            let gcfg = build_guardrail_config(&ctx2.runtime.config);
-                            super::wander_tick::observe_tl_atmosphere(&ctx2, &state_ref).await;
-                            if tl_gate_enabled
-                                && safety_controller.is_feature_enabled(
-                                    super::guardrails::provenance_gate::FEATURE_TL_ATMOSPHERE,
-                                    &gcfg,
-                                )
-                                && tl_atmosphere
-                                    .is_suppressed(chrono::Utc::now().timestamp_millis())
-                                    .await
-                            {
-                                tracing::info!("auto-note suppressed by tl_atmosphere");
-                                return;
-                            }
                             super::autonomous_posts::run_auto_note(
                                 &ctx2,
                                 &llm_guard,

@@ -255,9 +255,7 @@ impl Module for EmojiReactModule {
         let dry_run = guardrails.and_then(|g| g.dry_run).unwrap_or(false);
         let reaction_feature = guardrails
             .and_then(|g| g.features.as_ref())
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("wanderReaction"))
-            .and_then(toml::Value::as_bool)
+            .and_then(|f| f.wander_reaction)
             .unwrap_or(true);
         if wander_enabled
             && reaction_feature

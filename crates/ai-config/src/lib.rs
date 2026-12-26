@@ -1,8 +1,7 @@
 //! ai-config: TOML 設定の厳格スキーマ + 値参照解決。
 //!
-//! トップレベルのセクション名は `deny_unknown_fields` で厳格に検証する。
-//! aichat など拡張性の高いセクションは既知キーを型付けし、未知キーは
-//! `flatten` / `extra` に保持してモジュール側で解釈する。
+//! すべての設定構造体は `deny_unknown_fields` で厳格に検証する。
+//! 未知キーや削除済みキーは起動時のパースでエラーになる。
 
 mod value_ref;
 
@@ -10,6 +9,7 @@ pub use value_ref::resolve_value_references;
 
 use secrecy::SecretString;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +44,7 @@ pub fn load_from(path: &Path) -> Result<Config, ConfigError> {
 
 pub fn load_str(raw: &str) -> Result<Config, ConfigError> {
     // デシリアライズ前のツリー段階で参照を解決する。
-    // こうしないと生の `toml::Value` として保持するセクション内の参照が残ってしまう。
+    // これで型付きフィールドへ参照文字列が渡るのを防ぐ (解決後に型付きデシリアライズする)。
     let mut tree: toml::Value = toml::from_str(raw)?;
     value_ref::resolve_value_tree(&mut tree).map_err(ConfigError::ValueReference)?;
     let mut config: Config = tree
@@ -54,7 +54,7 @@ pub fn load_str(raw: &str) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-/// トップレベルスキーマ。セクション名は厳格、拡張セクション内は extra を許容する。
+/// トップレベルスキーマ。セクション名・セクション内キーともに厳格。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -69,7 +69,7 @@ pub struct Config {
     /// LLM 設定。aichat の OpenAI 互換プロバイダ接続に使う。
     #[serde(default)]
     pub llm: Option<LlmSection>,
-    /// aichat セクション。既知キーは型付けし、未知キーは extra に保持する。
+    /// aichat セクション。すべてのキーを型付けする。
     #[serde(default)]
     pub aichat: Option<AichatSection>,
     #[serde(default)]
@@ -81,12 +81,9 @@ pub struct Config {
     #[serde(default)]
     pub kiatsu: Option<KiatsuSection>,
     #[serde(default)]
-    pub sentry: Option<toml::Value>,
+    pub sentry: Option<SentrySection>,
     #[serde(default)]
     pub update_checker: UpdateCheckerConfig,
-    /// info セクション。現状は互換性のため生の TOML として保持する。
-    #[serde(default)]
-    pub info: Option<toml::Value>,
 }
 
 impl Config {
@@ -152,30 +149,6 @@ impl Config {
     }
     pub fn aichat_llm_guard(&self) -> Option<&AichatLlmGuard> {
         self.aichat.as_ref()?.llm_guard.as_ref()
-    }
-    pub fn aichat_profile_mood(&self) -> Option<&AichatProfileMood> {
-        self.aichat.as_ref()?.profile_mood.as_ref()
-    }
-    pub fn aichat_self_thread(&self) -> Option<&AichatSelfThread> {
-        self.aichat.as_ref()?.self_thread.as_ref()
-    }
-    pub fn aichat_tl_atmosphere(&self) -> Option<&AichatTlAtmosphere> {
-        self.aichat.as_ref()?.tl_atmosphere.as_ref()
-    }
-    pub fn aichat_ops_digest(&self) -> Option<&AichatOpsDigest> {
-        self.aichat.as_ref()?.ops_digest.as_ref()
-    }
-    pub fn aichat_memory_consolidation(&self) -> Option<&AichatMemoryConsolidation> {
-        self.aichat.as_ref()?.memory_consolidation.as_ref()
-    }
-    pub fn aichat_inquiry_project(&self) -> Option<&AichatInquiryProject> {
-        self.aichat.as_ref()?.inquiry_project.as_ref()
-    }
-    pub fn aichat_tool_gap_rfc(&self) -> Option<&AichatToolGapRfc> {
-        self.aichat.as_ref()?.tool_gap_rfc.as_ref()
-    }
-    pub fn aichat_behavior_calibration(&self) -> Option<&AichatBehaviorCalibration> {
-        self.aichat.as_ref()?.behavior_calibration.as_ref()
     }
     pub fn llm_openai(&self) -> Option<&LlmOpenaiSection> {
         self.llm.as_ref()?.openai.as_ref()
@@ -336,32 +309,99 @@ impl Default for FeaturesConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LlmSection {
     pub openai: Option<LlmOpenaiSection>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
+    pub exa: Option<ExaSection>,
+    pub kagi: Option<KagiSection>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// Exa 検索/本文取得の設定 (TS config.integrations.exa parity)。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExaSection {
+    pub enabled: Option<bool>,
+    pub api_key: Option<String>,
+    pub search: Option<ExaSearchSection>,
+    pub read: Option<ExaReadSection>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExaSearchSection {
+    pub enabled: Option<bool>,
+    pub max_results: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExaReadSection {
+    pub enabled: Option<bool>,
+    pub max_characters: Option<usize>,
+}
+
+/// Kagi 検索/本文取得/FastGPT/Summarizer の設定 (TS config.integrations.kagi parity)。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KagiSection {
+    pub enabled: Option<bool>,
+    pub api_key: Option<String>,
+    pub search: Option<KagiSearchSection>,
+    pub read: Option<KagiReadSection>,
+    pub fastgpt: Option<KagiFastGptSection>,
+    pub summarizer: Option<KagiSummarizerSection>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KagiSearchSection {
+    pub enabled: Option<bool>,
+    pub max_results: Option<usize>,
+    pub workflow: Option<String>,
+    pub timeout_seconds: Option<u64>,
+    pub extract_count: Option<usize>,
+    pub extract_timeout_seconds: Option<u64>,
+    pub extract_max_characters: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KagiReadSection {
+    pub enabled: Option<bool>,
+    pub max_characters: Option<usize>,
+    pub max_total_characters: Option<usize>,
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KagiFastGptSection {
+    pub enabled: Option<bool>,
+    pub cache: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KagiSummarizerSection {
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LlmOpenaiSection {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
-    pub vision_model: Option<String>,
     pub temperature: Option<f64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_tokens: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub timeout_ms: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatSection {
     pub enabled: Option<bool>,
     pub following_only: Option<bool>,
@@ -385,25 +425,15 @@ pub struct AichatSection {
     pub social: Option<AichatSocial>,
     pub self_improvement: Option<AichatSelfImprovement>,
     pub subagent: Option<AichatSubagent>,
-    pub profile_mood: Option<AichatProfileMood>,
-    pub self_thread: Option<AichatSelfThread>,
-    pub tl_atmosphere: Option<AichatTlAtmosphere>,
-    pub ops_digest: Option<AichatOpsDigest>,
-    pub memory_consolidation: Option<AichatMemoryConsolidation>,
-    pub inquiry_project: Option<AichatInquiryProject>,
-    pub tool_gap_rfc: Option<AichatToolGapRfc>,
-    pub behavior_calibration: Option<AichatBehaviorCalibration>,
     pub tools: Option<AichatTools>,
     pub conversation: Option<AichatConversation>,
     pub respond_to_all_mentions: Option<bool>,
     pub random_talk: Option<AichatRandomTalk>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// 自律的な振り返り (growth journal) の設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatSelfImprovement {
     pub enabled: Option<bool>,
     pub interval_hours: Option<u64>,
@@ -415,8 +445,8 @@ pub struct AichatSelfImprovement {
 }
 
 /// バックグラウンドのサブエージェント実行の設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatSubagent {
     pub enabled: Option<bool>,
     pub max_concurrent: Option<usize>,
@@ -424,88 +454,11 @@ pub struct AichatSubagent {
     pub max_rounds: Option<usize>,
 }
 
-/// プロフィールの静かな衣替え（カスタムフィールド1枠のみ気分連動更新）の設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatProfileMood {
-    pub enabled: Option<bool>,
-    pub field_name: Option<String>,
-    pub max_updates_per_day: Option<usize>,
-}
-
-/// 自己スレッドでの「言いそびれ・余韻」設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatSelfThread {
-    pub enabled: Option<bool>,
-    pub probability: Option<f64>,
-    pub min_delay_minutes: Option<u64>,
-    pub max_delay_minutes: Option<u64>,
-}
-
-/// ローカルTLの空気・速度同調（意図的沈黙）と匿名集計お題pollの設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatTlAtmosphere {
-    pub enabled: Option<bool>,
-    pub suppress_max_hours: Option<u64>,
-}
-
-/// master限定・日次運用＆安全ダイジェストの設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatOpsDigest {
-    pub enabled: Option<bool>,
-    pub interval_hours: Option<u64>,
-    pub send_to_master: Option<bool>,
-    pub output_path: Option<String>,
-}
-
-/// 睡眠時コンソリデーション（成長メモ剪定・矛盾検出・期限切れ予定棚卸し）の設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatMemoryConsolidation {
-    pub enabled: Option<bool>,
-    pub active_hour_jst: Option<u32>,
-    pub max_diff_ratio: Option<f64>,
-    pub interval_hours: Option<u64>,
-}
-
-/// ゆるい定点観測・自由研究ループの設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatInquiryProject {
-    pub enabled: Option<bool>,
-    pub duration_days: Option<u64>,
-    pub min_samples: Option<usize>,
-    pub post_results: Option<bool>,
-}
-
-/// Tool Gap 検知とプラグイン試作 RFC 提案の設定（自動適用なし・master承認必須）。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatToolGapRfc {
-    pub enabled: Option<bool>,
-    pub threshold_count: Option<usize>,
-    pub window_days: Option<u64>,
-    pub max_proposals_per_week: Option<usize>,
-    pub reject_cooldown_days: Option<u64>,
-}
-
-/// 衛生指標に基づく行動パラメータ自己校正の設定。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AichatBehaviorCalibration {
-    pub enabled: Option<bool>,
-    pub interval_days: Option<u64>,
-    pub max_delta_ratio: Option<f64>,
-}
-
 /// オーケストレーターモード (TS capabilities/mode.ts parity)。
 /// assist/hybrid = 既存モジュール応答を残しつつLLMツールを補助利用、
 /// full = 対象モジュールのmention応答をLLMへ完全集約。
 /// TS 版が "hybrid"、初期の Rust 版が "assist" と呼んだため両方を受け付ける。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OrchestratorMode {
     #[serde(alias = "hybrid")]
@@ -514,7 +467,7 @@ pub enum OrchestratorMode {
 }
 
 /// wander の参照タイムライン種別 (TS TIMELINE_KINDS parity)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WanderTimeline {
     Home,
@@ -543,19 +496,17 @@ impl WanderTimeline {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatOrchestrator {
     pub enabled: Option<bool>,
     pub mode: Option<OrchestratorMode>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_actions_per_turn: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatWander {
     pub enabled: Option<bool>,
     pub enable_posts: Option<bool>,
@@ -605,8 +556,6 @@ pub struct AichatWander {
     pub min_reaction_delay_seconds: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_reaction_delay_seconds: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 impl AichatWander {
@@ -627,8 +576,8 @@ impl AichatWander {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatMemory {
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -643,12 +592,10 @@ pub struct AichatMemory {
     pub extraction_min_user_turns: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub extraction_turn_interval: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatAffinity {
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -657,24 +604,20 @@ pub struct AichatAffinity {
     pub decay_idle_days: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub ignore_threshold: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatPresenceReaction {
     pub enabled: Option<bool>,
     pub thinking_emoji: Option<String>,
     pub searching_emoji: Option<String>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub delay_ms: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatLlmGuard {
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_calls_per_day: Option<i64>,
@@ -684,8 +627,6 @@ pub struct AichatLlmGuard {
     pub max_consecutive_errors: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub error_backoff_minutes: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 impl AichatLlmGuard {
@@ -695,8 +636,8 @@ impl AichatLlmGuard {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatTurnCoalesce {
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -705,22 +646,18 @@ pub struct AichatTurnCoalesce {
     pub max_wait_ms: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_abort_retries: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatEmojis {
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub cache_ttl_hours: Option<i64>,
     pub nsfw_categories: Option<Vec<String>>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatAutoNote {
     pub enabled: Option<bool>,
     pub prompt: Option<String>,
@@ -729,23 +666,19 @@ pub struct AichatAutoNote {
     pub interval_minutes: Option<i64>,
     pub probability: Option<f64>,
     pub night_hours: Option<AichatNightHours>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatNightHours {
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub start: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub end: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatEventFollowUp {
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -756,28 +689,22 @@ pub struct AichatEventFollowUp {
     pub max_age_days: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_per_day: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatAudit {
     pub enabled: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatChat {
     pub web_search: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatGuardrails {
     pub dry_run: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
@@ -790,14 +717,33 @@ pub struct AichatGuardrails {
     pub max_autonomous_actions_per_day: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub max_autonomous_per_user_per_day: Option<i64>,
-    /// 機能別フラグは動的キーのため生のまま保持
-    pub features: Option<toml::Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
+    /// 機能別フラグ。既知の自律機能名を型付きで受け付ける。
+    pub features: Option<AichatGuardrailFeatures>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// guardrails.features の機能別フラグ (14 機能)。
+/// 未知キーは `deny_unknown_fields` で拒否し、typo を起動時に検出する。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AichatGuardrailFeatures {
+    pub wander_reply: Option<bool>,
+    pub wander_post: Option<bool>,
+    pub wander_reaction: Option<bool>,
+    pub wander_poll: Option<bool>,
+    pub wander_renote: Option<bool>,
+    pub wander_follow: Option<bool>,
+    pub reaction_follow_up: Option<bool>,
+    pub coalesce_interrupt: Option<bool>,
+    pub presence_reaction: Option<bool>,
+    pub event_follow_up: Option<bool>,
+    pub renote_ack: Option<bool>,
+    pub follow_back: Option<bool>,
+    pub auto_note: Option<bool>,
+    pub keyword_composition: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatReactionFollowUp {
     pub enabled: Option<bool>,
     /// true なら「返事を期待する投稿」へのリアクションだけ追いリプを検討する。
@@ -812,8 +758,6 @@ pub struct AichatReactionFollowUp {
     pub probability: Option<f64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub min_affinity: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 impl AichatReactionFollowUp {
@@ -823,15 +767,13 @@ impl AichatReactionFollowUp {
 }
 
 /// 受信側の社会的行動 (リノート/引用への反応、フォローバック)。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatSocial {
     /// リノート/引用通知への絵文字リアクション (既定 true)
     pub renote_ack: Option<bool>,
     /// フォロー通知へのフォローバック (既定 false)
     pub follow_back: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 impl AichatSocial {
@@ -843,66 +785,85 @@ impl AichatSocial {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatTools {
     pub misskey: Option<AichatToolsMisskey>,
-    /// MCP サーバー設定は構造が動的なので生のまま保持
-    pub mcp_servers: Option<toml::Value>,
+    /// MCP サーバー設定。サーバー名をキーとする型付きマップ。
+    pub mcp_servers: Option<BTreeMap<String, McpServerConfig>>,
     /// 1ターン内のツール実行ラウンド上限。0 は無制限、未設定は既定 5。
     pub max_rounds: Option<usize>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// MCP サーバー 1 台の接続設定 (TS mcpServers parity)。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(rename = "type", default)]
+    pub transport_type: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(rename = "allowTools", default)]
+    pub allow_tools: Option<Vec<String>>,
+    #[serde(rename = "denyTools", default)]
+    pub deny_tools: Option<Vec<String>>,
+    #[serde(rename = "allowNonMaster", default)]
+    pub allow_non_master: Option<bool>,
+    #[serde(rename = "allowInThirdPartyContext", default)]
+    pub allow_in_third_party_context: Option<bool>,
+    #[serde(rename = "timeoutMs", default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(rename = "maxCallsPerTurn", default)]
+    pub max_calls_per_turn: Option<usize>,
+    #[serde(rename = "maxToolsPerServer", default)]
+    pub max_tools_per_server: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatConversation {
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub auto_downgrade_visibility_after_turns: Option<i64>,
     pub enable_horizon_guidance: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatRandomTalk {
     pub enabled: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AichatToolsMisskey {
     pub enabled: Option<bool>,
     pub allow_reaction: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WeatherSection {
     pub place: Option<String>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub post_hour: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MecabSection {
-    pub path: Option<String>,
     pub dictionary_path: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct KiatsuSection {
     pub enabled: Option<bool>,
     pub latitude: Option<f64>,
@@ -920,12 +881,10 @@ pub struct KiatsuSection {
     pub request_timeout_ms: Option<i64>,
     #[serde(default, deserialize_with = "de_lenient_opt_i64")]
     pub update_interval_ms: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EarthquakeWarningSection {
     pub enabled: Option<bool>,
     pub earthquake_info_enabled: Option<bool>,
@@ -967,8 +926,6 @@ pub struct EarthquakeWarningSection {
     pub wolfx_special_eq_web_socket_url: Option<String>,
     pub p2p_web_socket_url: Option<String>,
     pub wolfx_special_eq_snapshot_url: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 impl Config {
@@ -986,11 +943,19 @@ impl Config {
     }
 }
 
+/// Sentry / Rustrak エラー通知の設定。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SentrySection {
+    #[serde(default)]
+    pub enabled: bool,
+    pub dsn: Option<String>,
+    pub environment: Option<String>,
+}
+
 // ---- aichat/llm 型付きセクション (リファクタ: untyped toml::Value からの移行) ----
 // 全フィールド Option — 読み出し側が TS parity のデフォルトを適用する。
-// 未知キーは flatten で保持し、将来のキー追加で設定が壊れないようにする。
-
-use std::collections::BTreeMap;
+// 未知キーは `deny_unknown_fields` で拒否する。
 
 /// 整数値の浮動小数点表記 (例: `2048.0`) を許容する i64 デシリアライザ。
 /// untyped 読み出し時代は float が黙って既定値化していたが、数値的に整数と
@@ -1044,12 +1009,47 @@ token = "test-token"
     }
 
     #[test]
-    fn accepts_unported_module_sections_as_value() {
-        let with_aichat = format!("{MINIMAL}\n[aichat]\nenabled = true\nanything Goes = false\n");
-        // TOML keys with spaces need quoting; fix the sample
-        let with_aichat = with_aichat.replace("anything Goes", "\"anything Goes\"");
-        let config = load_str(&with_aichat).unwrap();
-        assert!(config.aichat.is_some());
+    fn rejects_unknown_aichat_key() {
+        let raw = format!("{MINIMAL}\n[aichat]\nunknownFutureKey = 42\n");
+        assert!(load_str(&raw).is_err());
+    }
+
+    #[test]
+    fn rejects_removed_and_unknown_keys() {
+        for snippet in [
+            "[info]\nprecision = 2",
+            "[mecab]\npath = \"/usr/bin/mecab\"",
+            "[llm.openai]\nvisionModel = \"x\"",
+            "[llm.openai]\njsonMode = \"json_object\"",
+            "[llm.budget]\nenabled = true",
+            "[aichat]\nallowNonMasterWebTools = true",
+            "[aichat.chat]\nenabled = true",
+            "[aichat.engagement]\nblockedUsers = []",
+            "[aichat.wander]\ntimelines = [\"home\"]",
+            "[aichat.wander]\nfollowingOnly = true",
+            "[aichat.wander]\nreplyProbability = 0.5",
+            "[aichat.wander.activeHours]\nstart = 6",
+            "[aichat.conversation]\ncoalesceWindowMs = 3000",
+            "[aichat.memory]\neventRetentionDays = 30",
+            "[sentry]\ntracesSampleRate = 0.2",
+            "[weather]\nunknownKey = 1",
+            "[earthquakeWarning]\nunknownKey = 1",
+            "[kiatsu]\nunknownKey = 1",
+        ] {
+            let raw = format!("{MINIMAL}\n{snippet}\n");
+            let err = load_str(&raw).expect_err(&format!("expected rejection: {snippet}"));
+            assert!(
+                matches!(err, ConfigError::Parse(_)),
+                "expected parse error: {snippet}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_known_key_with_wrong_type() {
+        let raw = format!("{MINIMAL}\n[aichat.wander]\nenabled = \"yes\"\n");
+        let err = load_str(&raw).expect_err("expected parse error for wrong type");
+        assert!(matches!(err, ConfigError::Parse(_)));
     }
 
     #[test]
@@ -1274,7 +1274,6 @@ token = "test-token"
     enabled = true
     followingOnly = true
     respondToAllMentions = false
-    unknownFutureKey = 42
     [aichat.orchestrator]
     enabled = true
     mode = "full"
@@ -1294,7 +1293,6 @@ token = "test-token"
         assert_eq!(aichat.enabled, Some(true));
         assert_eq!(aichat.following_only, Some(true));
         assert_eq!(aichat.respond_to_all_mentions, Some(false));
-        assert!(aichat.extra.contains_key("unknownFutureKey"));
         let orch = aichat.orchestrator.as_ref().expect("orchestrator");
         assert_eq!(orch.enabled, Some(true));
         assert_eq!(orch.mode, Some(crate::OrchestratorMode::Full));
@@ -1347,7 +1345,6 @@ token = "test-token"
         let config: crate::Config = toml::from_str(toml_src).expect("parse");
         let aichat = config.aichat.as_ref().expect("aichat");
         assert_eq!(aichat.playbook_max_chars, Some(12000));
-        assert!(!aichat.extra.contains_key("playbookMaxChars"));
     }
 
     #[test]
@@ -1414,7 +1411,6 @@ token = "test-token"
         let guard = config.aichat_llm_guard().expect("llmGuard");
         assert_eq!(guard.max_calls_per_user_per_day, Some(123));
         assert_eq!(guard.max_calls_per_user_per_day(), 123);
-        assert!(!guard.extra.contains_key("maxCallsPerUserPerDay"));
 
         let default_src = format!("{MINIMAL}\n[aichat.llmGuard]\n");
         let config: crate::Config = toml::from_str(&default_src).expect("parse");
@@ -1429,6 +1425,132 @@ token = "test-token"
         let config: crate::Config = toml::from_str(&toml_src).expect("parse");
         let tools = config.aichat_tools().expect("tools");
         assert_eq!(tools.max_rounds, Some(0));
-        assert!(!tools.extra.contains_key("maxRounds"));
+    }
+
+    #[test]
+    fn sentry_section_parses_typed_fields() {
+        let raw = format!("{MINIMAL}\n[sentry]\nenabled = true\ndsn = \"https://public@example.com/1\"\nenvironment = \"production\"\n");
+        let config = load_str(&raw).unwrap();
+        let s = config.sentry.as_ref().unwrap();
+        assert!(s.enabled);
+        assert_eq!(s.dsn.as_deref(), Some("https://public@example.com/1"));
+        assert_eq!(s.environment.as_deref(), Some("production"));
+    }
+
+    #[test]
+    fn sentry_section_rejects_unknown_key() {
+        let raw = format!("{MINIMAL}\n[sentry]\nenabled = true\ntracesSampleRate = 0.2\n");
+        assert!(load_str(&raw).is_err());
+    }
+
+    #[test]
+    fn sentry_section_defaults_disabled() {
+        let raw = format!("{MINIMAL}\n[sentry]\n");
+        let config = load_str(&raw).unwrap();
+        assert!(!config.sentry.as_ref().unwrap().enabled);
+    }
+
+    #[test]
+    fn llm_exa_and_kagi_parse_typed_fields() {
+        let raw = format!(
+            r#"{MINIMAL}
+[llm.exa]
+enabled = true
+apiKey = "exa-key"
+[llm.exa.search]
+maxResults = 7
+[llm.kagi]
+enabled = true
+apiKey = "kagi-key"
+[llm.kagi.search]
+workflow = "news"
+timeoutSeconds = 12
+extractCount = 3
+extractTimeoutSeconds = 9
+extractMaxCharacters = 4000
+"#
+        );
+        let config = load_str(&raw).unwrap();
+        let llm = config.llm.as_ref().expect("llm");
+        let exa = llm.exa.as_ref().expect("exa");
+        assert_eq!(exa.enabled, Some(true));
+        assert_eq!(exa.api_key.as_deref(), Some("exa-key"));
+        assert_eq!(
+            exa.search.as_ref().and_then(|s| s.max_results),
+            Some(7),
+            "exa.search.maxResults"
+        );
+        let kagi = llm.kagi.as_ref().expect("kagi");
+        assert_eq!(kagi.enabled, Some(true));
+        assert_eq!(kagi.api_key.as_deref(), Some("kagi-key"));
+        let search = kagi.search.as_ref().expect("kagi.search");
+        assert_eq!(search.workflow.as_deref(), Some("news"));
+        assert_eq!(search.timeout_seconds, Some(12));
+        assert_eq!(search.extract_count, Some(3));
+        assert_eq!(search.extract_timeout_seconds, Some(9));
+        assert_eq!(search.extract_max_characters, Some(4000));
+    }
+
+    #[test]
+    fn mcp_server_config_is_typed_and_rejects_unknown_key() {
+        let raw = format!(
+            r#"{MINIMAL}
+[aichat.tools.mcpServers.foo]
+url = "http://example.com/mcp"
+"#
+        );
+        let config = load_str(&raw).unwrap();
+        let tools = config.aichat_tools().expect("tools");
+        let servers = tools.mcp_servers.as_ref().expect("mcpServers");
+        assert_eq!(
+            servers.get("foo").and_then(|s| s.url.as_deref()),
+            Some("http://example.com/mcp")
+        );
+
+        let bad = format!(
+            r#"{MINIMAL}
+[aichat.tools.mcpServers.foo]
+url = "http://example.com/mcp"
+unknownField = true
+"#
+        );
+        assert!(load_str(&bad).is_err());
+    }
+
+    #[test]
+    fn guardrail_features_are_typed_and_reject_unknown_key() {
+        let raw = format!("{MINIMAL}\n[aichat.guardrails.features]\nwanderReply = false\n");
+        let config = load_str(&raw).unwrap();
+        let guardrails = config.aichat_guardrails().expect("guardrails");
+        let features = guardrails.features.as_ref().expect("features");
+        assert_eq!(features.wander_reply, Some(false));
+        assert_eq!(features.wander_post, None);
+
+        let bad = format!("{MINIMAL}\n[aichat.guardrails.features]\nwanderReaktio = true\n");
+        assert!(load_str(&bad).is_err());
+    }
+
+    #[test]
+    fn prod_migrated_config_parses() {
+        let raw = include_str!("../tests/fixtures/prod-migrated.toml");
+        let config = load_str(raw).expect("migrated prod config must parse");
+        let guard = config.aichat_llm_guard().expect("llmGuard");
+        assert_eq!(guard.max_calls_per_day, Some(1500));
+        assert_eq!(guard.error_backoff_minutes, Some(10));
+        let coalesce = config.aichat_turn_coalesce().expect("turnCoalesce");
+        assert_eq!(coalesce.window_ms, Some(3000));
+        let wander = config.aichat_wander().expect("wander");
+        assert_eq!(wander.timeline, Some(crate::WanderTimeline::Hybrid));
+        assert_eq!(wander.active_hours_start, Some(6));
+        assert_eq!(wander.active_hours_end, Some(23));
+        let kagi = config
+            .llm
+            .as_ref()
+            .and_then(|l| l.kagi.as_ref())
+            .and_then(|k| k.search.as_ref())
+            .unwrap();
+        assert_eq!(kagi.workflow.as_deref(), Some("search"));
+        assert_eq!(kagi.extract_count, Some(3));
+        assert!(config.sentry.as_ref().unwrap().enabled);
     }
 }

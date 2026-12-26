@@ -102,8 +102,7 @@ pub struct KagiSearchOptions {
 /// 検索 (TS kagiSearch parity — workflow別コレクション+interesting finds/news)
 pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
     let Some(api_key) = &options.api_key else {
-        return "Error: kagi search requires an apiKey (configure [integrations.kagi].apiKey)."
-            .to_string();
+        return "Error: kagi search requires an apiKey (configure [llm.kagi].apiKey).".to_string();
     };
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -329,8 +328,7 @@ pub struct KagiExtractOptions {
 /// 本文抽出 (TS kagiExtract parity — 複数URLのページ分割)
 pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> String {
     let Some(api_key) = &options.api_key else {
-        return "Error: kagi extract requires an apiKey (configure [integrations.kagi].apiKey)."
-            .to_string();
+        return "Error: kagi extract requires an apiKey (configure [llm.kagi].apiKey).".to_string();
     };
     if urls.is_empty() {
         return "Error: kagi extract requires at least one URL.".to_string();
@@ -422,8 +420,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
 /// legacy v0 FastGPT (TS parity — Kagi側が検索+回答生成)
 pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) -> String {
     let Some(api_key) = api_key else {
-        return "Error: kagi fastgpt requires an apiKey (configure [integrations.kagi].apiKey)."
-            .to_string();
+        return "Error: kagi fastgpt requires an apiKey (configure [llm.kagi].apiKey).".to_string();
     };
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -493,7 +490,7 @@ pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) ->
 /// 要約 (TS kagiSummarize parity)
 pub async fn kagi_summarize(url: &str, api_key: &Option<String>) -> String {
     let Some(api_key) = api_key else {
-        return "Error: kagi summarize requires an apiKey (configure [integrations.kagi].apiKey)."
+        return "Error: kagi summarize requires an apiKey (configure [llm.kagi].apiKey)."
             .to_string();
     };
     if !is_allowed_public_url(url) {
