@@ -206,6 +206,15 @@ pub async fn fetch_note_files(
     note_id: &str,
     include_url: bool,
 ) -> Vec<Base64File> {
+    fetch_note_files_with_limit(api, note_id, include_url, MAX_FILES).await
+}
+
+pub(super) async fn fetch_note_files_with_limit(
+    api: &ai_misskey::ApiClient,
+    note_id: &str,
+    include_url: bool,
+    max_files: usize,
+) -> Vec<Base64File> {
     let note = api
         .api::<serde_json::Value>(
             "notes/show",
@@ -224,7 +233,7 @@ pub async fn fetch_note_files(
     if files.is_empty() {
         return Vec::new();
     }
-    fetch_image_files(&files, include_url, MAX_FILES).await
+    fetch_image_files(&files, include_url, max_files.min(MAX_FILES)).await
 }
 
 /// 引用元ノートの添付画像を取得する。引用本文 (`fetch_quoted_note_context`) と
@@ -233,6 +242,15 @@ pub async fn fetch_quoted_note_files(
     api: &ai_misskey::ApiClient,
     note_id: &str,
     include_url: bool,
+) -> Vec<Base64File> {
+    fetch_quoted_note_files_with_limit(api, note_id, include_url, MAX_FILES).await
+}
+
+pub(super) async fn fetch_quoted_note_files_with_limit(
+    api: &ai_misskey::ApiClient,
+    note_id: &str,
+    include_url: bool,
+    max_files: usize,
 ) -> Vec<Base64File> {
     let note = api
         .api::<serde_json::Value>(
@@ -265,5 +283,5 @@ pub async fn fetch_quoted_note_files(
     if files.is_empty() {
         return Vec::new();
     }
-    fetch_image_files(&files, include_url, MAX_FILES).await
+    fetch_image_files(&files, include_url, max_files.min(MAX_FILES)).await
 }

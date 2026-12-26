@@ -438,20 +438,16 @@ fn can_abort_active_turn(
     owner_user_id == Some(user_id) || chat_user_id == Some(user_id)
 }
 
-/// 連投合流バッチのうち、最新メッセージ以外の先行メッセージの id を集める。
-/// 最新メッセージの id と、既に呼び出し側が取得する最新 quote_id は除外する。
-/// ソート・重複排除済み。引用元の quote_id は `extra_coalesced_quote_ids` で別に扱う。
+/// 連投合流バッチの直接入力から、最新メッセージ以外の id を集める。
+/// ソート・重複排除済み。
 fn extra_coalesced_message_ids<'a>(
-    messages: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    message_ids: impl Iterator<Item = &'a str>,
     latest_id: &str,
-    latest_quote_id: Option<&str>,
 ) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for (id, _quote_id) in messages {
-        if id != latest_id && latest_quote_id != Some(id) {
-            ids.push(id.to_string());
-        }
-    }
+    let mut ids: Vec<String> = message_ids
+        .filter(|&id| id != latest_id)
+        .map(str::to_owned)
+        .collect();
     ids.sort();
     ids.dedup();
     ids
@@ -639,17 +635,10 @@ impl AichatModule {
                     &msg_owned.id,
                     msg_owned.quote_id.as_deref(),
                 );
-                // 先行メッセージの添付画像も生成へ渡す。引用元 id と同じものは
-                // 引用元として1回だけ取得するため、ここからは除外する
                 coalesced_extra_message_ids = extra_coalesced_message_ids(
-                    batch
-                        .messages
-                        .iter()
-                        .map(|m| (m.id.as_str(), m.quote_id.as_deref())),
+                    batch.messages.iter().map(|m| m.id.as_str()),
                     &msg_owned.id,
-                    msg_owned.quote_id.as_deref(),
                 );
-                coalesced_extra_message_ids.retain(|id| !coalesced_extra_quote_ids.contains(id));
             }
         }
         let msg = &msg_owned;
@@ -1789,34 +1778,48 @@ impl AichatModule {
         } else {
             super::media::fetch_note_files(&ctx.runtime.api, &msg.id, true).await
         };
-        // 引用元の画像も添付 (TS quotedFiles parity)。
-        // 引用本文と同じく public 可視のノートだけを対象にする
+        // バッチ内の直接入力は引用と重なっても直接入力として一度だけ取得する。
+        let is_prior_input = |id: &String| coalesced_extra_message_ids.binary_search(id).is_ok();
         if let Some(quote_id) = &msg.quote_id {
-            if quote_id != &msg.id {
+            if quote_id != &msg.id && !is_prior_input(quote_id) {
                 let mut quoted =
                     super::media::fetch_quoted_note_files(&ctx.runtime.api, quote_id, true).await;
                 files.append(&mut quoted);
             }
         }
-        // 合流バッチ内の先行メッセージの添付画像・引用元も添付する
-        // (チャットは対象外、取得失敗は画像なしで続行)。追加取得は最大 8 枚に
-        // 制限し、連投の量に比例して処理時間・メモリ・送信量が増え続けないようにする
+        // 先行メッセージとその引用元で、追加画像の枠を共有する。
         if !msg.is_chat {
             const MAX_COALESCED_EXTRA_FILES: usize = 8;
+            let mut remaining = MAX_COALESCED_EXTRA_FILES;
             for extra_id in coalesced_extra_message_ids {
-                if files.len() >= MAX_COALESCED_EXTRA_FILES {
+                if remaining == 0 {
                     break;
                 }
-                let mut extra =
-                    super::media::fetch_note_files(&ctx.runtime.api, extra_id, true).await;
+                let mut extra = super::media::fetch_note_files_with_limit(
+                    &ctx.runtime.api,
+                    extra_id,
+                    true,
+                    remaining,
+                )
+                .await;
+                remaining -= extra.len();
                 files.append(&mut extra);
             }
-            for quote_id in coalesced_extra_quote_ids {
-                if files.len() >= MAX_COALESCED_EXTRA_FILES {
+            for quote_id in coalesced_extra_quote_ids
+                .iter()
+                .filter(|id| !is_prior_input(id))
+            {
+                if remaining == 0 {
                     break;
                 }
-                let mut extra =
-                    super::media::fetch_quoted_note_files(&ctx.runtime.api, quote_id, true).await;
+                let mut extra = super::media::fetch_quoted_note_files_with_limit(
+                    &ctx.runtime.api,
+                    quote_id,
+                    true,
+                    remaining,
+                )
+                .await;
+                remaining -= extra.len();
                 files.append(&mut extra);
             }
         }
@@ -2371,22 +2374,8 @@ mod tests {
     }
 
     #[test]
-    fn extra_coalesced_message_ids_excludes_latest_and_quote_ids() {
-        let messages = [("n1", None), ("n2", Some("q1")), ("n3", Some("q2"))];
-        let ids =
-            extra_coalesced_message_ids(messages.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+    fn extra_coalesced_message_ids_excludes_latest_and_dedupes() {
+        let ids = extra_coalesced_message_ids(["n2", "n1", "n2", "n3"].into_iter(), "n3");
         assert_eq!(ids, vec!["n1", "n2"]);
-
-        // 同じ id の重複は1つにまとめ、最新 id を quote に持つ場合も除外する
-        let dup = [("n1", None), ("n1", Some("n3")), ("n2", Some("q1"))];
-        let ids =
-            extra_coalesced_message_ids(dup.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
-        assert_eq!(ids, vec!["n1", "n2"]);
-
-        // 先行メッセージの id が最新メッセージの quote_id と一致する場合も除外する
-        let quoted = [("q2", None), ("n1", None), ("n3", Some("q2"))];
-        let ids =
-            extra_coalesced_message_ids(quoted.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
-        assert_eq!(ids, vec!["n1"]);
     }
 }
