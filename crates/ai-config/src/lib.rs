@@ -353,14 +353,88 @@ pub struct KagiSection {
     pub summarizer: Option<KagiSummarizerSection>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KagiSearchWorkflow {
+    Search,
+    Images,
+    Videos,
+    News,
+    Podcasts,
+}
+
+impl KagiSearchWorkflow {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Images => "images",
+            Self::Videos => "videos",
+            Self::News => "news",
+            Self::Podcasts => "podcasts",
+        }
+    }
+}
+
+/// kagi.search のタイムアウト範囲 (TS の 0.5–4s のうち整数秒のみ受け付ける)。
+const KAGI_SEARCH_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=4;
+/// kagi.read のタイムアウト範囲 (TS の 0.5–10s のうち整数秒のみ受け付ける)。
+const KAGI_READ_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=10;
+
+fn de_kagi_search_timeout<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_opt_timeout_in_range(
+        deserializer,
+        KAGI_SEARCH_TIMEOUT_RANGE,
+        "kagi.search.timeoutSeconds",
+    )
+}
+
+fn de_kagi_read_timeout<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_opt_timeout_in_range(
+        deserializer,
+        KAGI_READ_TIMEOUT_RANGE,
+        "kagi.read.timeoutSeconds",
+    )
+}
+
+fn de_opt_timeout_in_range<'de, D>(
+    deserializer: D,
+    range: std::ops::RangeInclusive<u64>,
+    field: &str,
+) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let Some(value) = Option::<u64>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if range.contains(&value) {
+        Ok(Some(value))
+    } else {
+        Err(D::Error::custom(format!(
+            "{field} must be an integer between {} and {}, got {value}",
+            range.start(),
+            range.end()
+        )))
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct KagiSearchSection {
     pub enabled: Option<bool>,
     pub max_results: Option<usize>,
-    pub workflow: Option<String>,
+    pub workflow: Option<KagiSearchWorkflow>,
+    #[serde(default, deserialize_with = "de_kagi_search_timeout")]
     pub timeout_seconds: Option<u64>,
     pub extract_count: Option<usize>,
+    #[serde(default, deserialize_with = "de_kagi_search_timeout")]
     pub extract_timeout_seconds: Option<u64>,
     pub extract_max_characters: Option<usize>,
 }
@@ -371,6 +445,7 @@ pub struct KagiReadSection {
     pub enabled: Option<bool>,
     pub max_characters: Option<usize>,
     pub max_total_characters: Option<usize>,
+    #[serde(default, deserialize_with = "de_kagi_read_timeout")]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -1464,9 +1539,9 @@ enabled = true
 apiKey = "kagi-key"
 [llm.kagi.search]
 workflow = "news"
-timeoutSeconds = 12
+timeoutSeconds = 4
 extractCount = 3
-extractTimeoutSeconds = 9
+extractTimeoutSeconds = 4
 extractMaxCharacters = 4000
 "#
         );
@@ -1484,11 +1559,38 @@ extractMaxCharacters = 4000
         assert_eq!(kagi.enabled, Some(true));
         assert_eq!(kagi.api_key.as_deref(), Some("kagi-key"));
         let search = kagi.search.as_ref().expect("kagi.search");
-        assert_eq!(search.workflow.as_deref(), Some("news"));
-        assert_eq!(search.timeout_seconds, Some(12));
+        assert_eq!(search.workflow, Some(KagiSearchWorkflow::News));
+        assert_eq!(search.timeout_seconds, Some(4));
         assert_eq!(search.extract_count, Some(3));
-        assert_eq!(search.extract_timeout_seconds, Some(9));
+        assert_eq!(search.extract_timeout_seconds, Some(4));
         assert_eq!(search.extract_max_characters, Some(4000));
+    }
+
+    #[test]
+    fn rejects_invalid_kagi_workflow_and_timeout() {
+        let cases = [
+            (
+                "[llm.kagi.search]\nworkflow = \"bogus\"\n",
+                "unknown workflow",
+            ),
+            (
+                "[llm.kagi.search]\ntimeoutSeconds = 0\n",
+                "search timeout 0",
+            ),
+            (
+                "[llm.kagi.search]\ntimeoutSeconds = 5\n",
+                "search timeout 5",
+            ),
+            ("[llm.kagi.read]\ntimeoutSeconds = 11\n", "read timeout 11"),
+        ];
+        for (snippet, label) in cases {
+            let raw = format!("{MINIMAL}\n{snippet}");
+            let err = load_str(&raw).expect_err(label);
+            assert!(
+                matches!(err, ConfigError::Parse(_)),
+                "{label}: expected ConfigError::Parse, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1549,7 +1651,7 @@ unknownField = true
             .and_then(|l| l.kagi.as_ref())
             .and_then(|k| k.search.as_ref())
             .unwrap();
-        assert_eq!(kagi.workflow.as_deref(), Some("search"));
+        assert_eq!(kagi.workflow, Some(KagiSearchWorkflow::Search));
         assert_eq!(kagi.extract_count, Some(3));
         assert!(config.sentry.as_ref().unwrap().enabled);
     }

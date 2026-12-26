@@ -92,7 +92,9 @@ impl IntegrationConfig {
             kagi_summarizer_enabled: kagi_summarizer.and_then(|s| s.enabled).unwrap_or(false),
             kagi_fastgpt_cache: kagi_fastgpt.and_then(|f| f.cache).unwrap_or(true),
             kagi_search_max_results: kagi_search.and_then(|s| s.max_results),
-            kagi_search_workflow: kagi_search.and_then(|s| s.workflow.clone()),
+            kagi_search_workflow: kagi_search
+                .and_then(|s| s.workflow)
+                .map(|w| w.as_str().to_string()),
             kagi_search_extract_count: kagi_search.and_then(|s| s.extract_count),
             kagi_search_extract_max_characters: kagi_search.and_then(|s| s.extract_max_characters),
             kagi_search_timeout_seconds: kagi_search.and_then(|s| s.timeout_seconds),

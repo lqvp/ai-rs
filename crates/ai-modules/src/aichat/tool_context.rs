@@ -153,15 +153,23 @@ fn truncate_read_result_for_display(raw_result: &str, total_max_characters: usiz
     out.join(KAGI_EXTRACT_PAGE_SEPARATOR)
 }
 
-fn requests_integrated_extraction(call: &OpenaiToolCall) -> bool {
-    // kagi_search の extractCount 指定は統合抽出を含む (TS parity)
+fn requests_integrated_extraction(
+    call: &OpenaiToolCall,
+    default_extract_count: Option<usize>,
+) -> bool {
+    // kagi_search の extractCount 指定は統合抽出を含む (TS parity)。
+    // 引数が無い場合は config の extractCount が使われるため、そちらも見る。
     if call.function.name != "kagi_search" {
         return false;
     }
-    serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+    let arg_extract_count = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
         .ok()
-        .and_then(|v| v.get("extractCount").and_then(serde_json::Value::as_i64))
-        .is_some_and(|c| c > 0)
+        .and_then(|v| v.get("extractCount").and_then(serde_json::Value::as_i64));
+    match arg_extract_count {
+        // 明示的な extractCount 引数 (0 を含む) は config より優先する
+        Some(count) => count > 0,
+        None => default_extract_count.is_some_and(|c| c > 0),
+    }
 }
 
 pub struct WebToolContext {
@@ -171,6 +179,9 @@ pub struct WebToolContext {
     sources: HashMap<String, CachedSource>,
     source_coverage: HashMap<String, Vec<(usize, usize)>>,
     source_counter: usize,
+    /// config の `kagi.search.extractCount`。ツール引数に extractCount が
+    /// 無いとき kagi_search は統合抽出を行うため、重複判定でも同じ既定値を使う。
+    kagi_extract_count: Option<usize>,
     pub no_progress_rounds: usize,
 }
 
@@ -189,8 +200,13 @@ impl WebToolContext {
             sources: HashMap::new(),
             source_coverage: HashMap::new(),
             source_counter: 0,
+            kagi_extract_count: None,
             no_progress_rounds: 0,
         }
+    }
+
+    pub fn set_kagi_extract_count(&mut self, count: Option<usize>) {
+        self.kagi_extract_count = count;
     }
 
     pub fn is_web_tool(&self, name: &str) -> bool {
@@ -361,7 +377,7 @@ impl WebToolContext {
             && is_search
             && !urls.is_empty()
             && new_urls.is_empty()
-            && !requests_integrated_extraction(call)
+            && !requests_integrated_extraction(call, self.kagi_extract_count)
         {
             progress = false;
             result = "検索結果はすべて既出でした。同じ方針の検索を繰り返さず、既読ソースの続きを読むか、検索語/対象を変えるか、十分なら最終回答してください。".to_string();
@@ -658,6 +674,31 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, OpenaiContentPart::ImageUrl { .. }))
         )
+    }
+
+    fn kagi_search_call(arguments: &str) -> OpenaiToolCall {
+        OpenaiToolCall {
+            id: "call-1".to_string(),
+            r#type: "function".to_string(),
+            function: super::super::types::OpenaiToolCallFunction {
+                name: "kagi_search".to_string(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn integrated_extraction_uses_config_default_when_arg_missing() {
+        let no_arg = kagi_search_call(r#"{"query":"rust"}"#);
+        assert!(requests_integrated_extraction(&no_arg, Some(3)));
+        assert!(!requests_integrated_extraction(&no_arg, None));
+
+        // 明示的な extractCount: 0 は config の既定値より優先して抽出を無効化する
+        let zero = kagi_search_call(r#"{"query":"rust","extractCount":0}"#);
+        assert!(!requests_integrated_extraction(&zero, Some(3)));
+
+        let five = kagi_search_call(r#"{"query":"rust","extractCount":5}"#);
+        assert!(requests_integrated_extraction(&five, Some(3)));
     }
 
     #[test]

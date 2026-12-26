@@ -5,8 +5,10 @@
 //! 返し、Sentry だけ無効化して起動を継続する。
 //!
 //! `sentry::integrations::tracing::ErrorLayer` は `tags.` 以外の tracing フィールドを
-//! Sentry イベントの `Rust Tracing Fields` コンテキストへ載せて送信する。ERROR イベントの
-//! tracing フィールドには秘密情報を含む値を置かないこと (before_send での scrub は行わない)。
+//! Sentry イベントの `Rust Tracing Fields` コンテキストへ載せて送信する。Misskey
+//! `ApiError` の Display はレスポンス本文を含むため、そのまま送ると ERROR ログの
+//! フィールド値が Rustrak へ漏れる。`before_send` で `Rust Tracing Fields` コンテキストを
+//! 取り除き、メッセージ・タグ・`Rust Tracing Location` などの他コンテキストだけを送る。
 
 use ai_config::{Config, SentrySection};
 use std::sync::Arc;
@@ -65,6 +67,12 @@ pub fn client_options(section: &SentrySection) -> Result<Option<sentry::ClientOp
     }
     options.release = Some(env!("CARGO_PKG_VERSION").into());
     options.transport = Some(Arc::new(BundledRootsTransportFactory));
+    options.before_send = Some(Arc::new(|mut event: sentry::protocol::Event<'static>| {
+        // 任意の tracing フィールド値 (Misskey ApiError の Display は
+        // レスポンス本文を含む) を Rustrak へ送らない
+        event.contexts.remove("Rust Tracing Fields");
+        Some(event)
+    }));
     Ok(Some(options))
 }
 
@@ -150,6 +158,31 @@ token = "test-token"
             opts.transport.is_some(),
             "sentry transport must be the bundled-roots factory"
         );
+    }
+
+    #[test]
+    fn before_send_scrubs_rust_tracing_fields_context() {
+        let opts = client_options(&section(true, Some("https://public@example.com/1")))
+            .unwrap()
+            .expect("some options");
+        let before_send = opts.before_send.as_ref().expect("before_send callback");
+
+        let mut event = sentry::protocol::Event::default();
+        event.contexts.insert(
+            "Rust Tracing Fields".to_string(),
+            sentry::protocol::Context::Other(std::collections::BTreeMap::new()),
+        );
+        event.contexts.insert(
+            "Rust Tracing Location".to_string(),
+            sentry::protocol::Context::Other(std::collections::BTreeMap::new()),
+        );
+        let event = before_send(event).expect("event is kept");
+
+        assert!(
+            !event.contexts.contains_key("Rust Tracing Fields"),
+            "tracing field values must be scrubbed before sending"
+        );
+        assert!(event.contexts.contains_key("Rust Tracing Location"));
     }
 
     #[test]

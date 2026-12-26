@@ -421,6 +421,28 @@ fn detect_memory_reference_and_third_party_context(
     (has_explicit_memory_reference, has_third_party_context)
 }
 
+/// 連投 coalesce のセッションキー。送信者・返信先・宛先 (可視性+受信者) が
+/// すべて一致するメッセージだけを合流させる。送信者を含めないと、同じノートへの
+/// 別ユーザーの返信が合流して `latest_message` の user_id が権限判定・履歴を
+/// 誤って所有してしまう。
+fn coalesce_session_key(
+    user_id: &str,
+    reply_id: Option<&str>,
+    visibility: Option<&str>,
+    visible_user_ids: &[String],
+) -> String {
+    // 宛先はソートして正規化 — 順序差だけで別バッチにならないように
+    let mut ids: Vec<&str> = visible_user_ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let audience_key = format!("{}:{}", visibility.unwrap_or("dm"), ids.join(","));
+    format!(
+        "{}|{}|{}",
+        user_id,
+        reply_id.unwrap_or_default(),
+        audience_key
+    )
+}
+
 impl AichatModule {
     /// チャットメッセージの完全処理パイプライン。
     /// セッション解決 → 生成 → 返信投稿 → 履歴更新 (TS parity)
@@ -468,22 +490,14 @@ impl AichatModule {
                     .and_then(|s| s.max_abort_retries)
                     .unwrap_or(3) as u32,
             };
-            // 可視性/宛先が異なるメッセージは合流しない (SEC hardening —
-            // 宛先の異なるノートが混ざると内容が受信者外へ漏れる)
-            let audience_key = {
-                // 宛先はソートして正規化 — 順序差だけで別バッチにならないように
-                let mut ids = msg.visible_user_ids.clone();
-                ids.sort();
-                format!(
-                    "{}:{}",
-                    msg.visibility.as_deref().unwrap_or("dm"),
-                    ids.join(",")
-                )
-            };
-            let session_key = format!(
-                "{}|{}",
-                msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone()),
-                audience_key
+            // 可視性/宛先/送信者が異なるメッセージは合流しない (SEC hardening —
+            // 宛先の異なるノートが混ざると内容が受信者外へ漏れ、別ユーザーの返信が
+            // 混ざると latest_message の user_id が他人の権限で処理してしまう)
+            let session_key = coalesce_session_key(
+                &msg.user_id,
+                msg.reply_id.as_deref(),
+                msg.visibility.as_deref(),
+                &msg.visible_user_ids,
             );
             let batch = self
                 .turn_controller
@@ -1992,7 +2006,9 @@ impl AichatModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_memory_reference_and_third_party_context, QuoteContext};
+    use super::{
+        coalesce_session_key, detect_memory_reference_and_third_party_context, QuoteContext,
+    };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
 
@@ -2055,5 +2071,36 @@ mod tests {
             true,
             Some("other-user")
         ));
+    }
+
+    #[test]
+    fn coalesce_key_same_user_same_reply_and_audience_is_equal() {
+        let ids = vec!["u-2".to_string(), "u-3".to_string()];
+        let a = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &ids);
+        let b = coalesce_session_key(
+            "u-1",
+            Some("note-1"),
+            Some("specified"),
+            &["u-3".to_string(), "u-2".to_string()],
+        );
+        assert_eq!(a, b, "宛先の順序差だけでは別キーにしない");
+    }
+
+    #[test]
+    fn coalesce_key_different_users_with_same_reply_and_audience_differ() {
+        let ids = vec!["u-2".to_string()];
+        let a = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &ids);
+        let b = coalesce_session_key("u-2", Some("note-1"), Some("specified"), &ids);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn coalesce_key_same_user_different_audience_differs() {
+        let a = coalesce_session_key("u-1", Some("note-1"), Some("public"), &[]);
+        let b = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &[]);
+        assert_ne!(a, b);
+        let c = coalesce_session_key("u-1", Some("note-1"), Some("public"), &["u-2".to_string()]);
+        let d = coalesce_session_key("u-1", Some("note-1"), Some("public"), &[]);
+        assert_ne!(c, d);
     }
 }
