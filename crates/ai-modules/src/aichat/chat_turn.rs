@@ -347,6 +347,9 @@ async fn build_capability_state(
 struct QuoteContext<'a> {
     present: bool,
     author: Option<&'a str>,
+    /// 合流バッチ内の先行メッセージの引用元に第三者のものが含まれるか。
+    /// 引用元の取得失敗や著者不明も第三者扱い (fail-closed) で true になる
+    extra_third_party: bool,
 }
 
 fn detect_memory_reference_and_third_party_context(
@@ -402,8 +405,10 @@ fn detect_memory_reference_and_third_party_context(
         .is_some_and(|author| is_own_or_user(Some(author)));
     // 今回の引用元の著者が取れなかった場合も第三者扱いのままにする (fail-closed)。
     // 履歴内の own 引用の有無で今回の引用の判定を打ち消さない。
-    let has_quoted_context =
-        has_third_party_quoted_context || (quote.present && !current_quote_is_own);
+    // 合流バッチ内の先行メッセージの引用元も同じ判定対象に含める
+    let has_quoted_context = has_third_party_quoted_context
+        || (quote.present && !current_quote_is_own)
+        || quote.extra_third_party;
     let has_third_party_history = history_items.iter().any(|item| {
         if item.role != "user" || item.context_only == Some(true) {
             return false;
@@ -457,6 +462,29 @@ fn extra_coalesced_file_ids<'a>(
     ids
 }
 
+/// 合流バッチ内の先行メッセージが引用している quote_id だけを集める。
+/// 最新メッセージの id と、既に第三者判定済みの最新 quote_id
+/// (`latest_quote_id`) は除外する。ソート・重複排除済み。
+/// これらは画像取得対象 (`extra_coalesced_file_ids`) と違い、
+/// 著者判定 (第三者コンテキスト検出) にだけ使う。
+fn extra_coalesced_quote_ids<'a>(
+    messages: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    latest_id: &str,
+    latest_quote_id: Option<&str>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for (_id, quote_id) in messages {
+        if let Some(q) = quote_id {
+            if q != latest_id && latest_quote_id != Some(q) {
+                ids.push(q.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// 連投 coalesce のセッションキー。送信者・返信先・宛先 (可視性+受信者) が
 /// すべて一致するメッセージだけを合流させる。送信者を含めないと、同じノートへの
 /// 別ユーザーの返信が合流して `latest_message` の user_id が権限判定・履歴を
@@ -477,6 +505,17 @@ fn coalesce_session_key(
         reply_id.unwrap_or_default(),
         audience_key
     )
+}
+
+/// 確認待ち Misskey 操作の「実行」/「キャンセル」コマンドか。
+/// `consume_pending_confirmation` は trim 後の本文の完全一致で判定するため、
+/// 合流で本文が連結されるとコマンドとして認識されなくなる。
+/// この2語だけは合流させず即時に処理する。
+fn is_pending_confirmation_command(text: Option<&str>) -> bool {
+    let normalized = crate::util::extracted_text(text.unwrap_or(""));
+    let trimmed = normalized.trim();
+    trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
+        || trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
 }
 
 impl AichatModule {
@@ -502,11 +541,14 @@ impl AichatModule {
             .aichat_turn_coalesce()
             .and_then(|s| s.enabled)
             .unwrap_or(true)
-            && coalesce_window_check > 0;
+            && coalesce_window_check > 0
+            && !is_pending_confirmation_command(msg.text.as_deref());
         let mut msg_owned = msg.clone();
         // 合流バッチのうち最新メッセージ以外の添付/引用ファイル取得対象 ID。
         // 後のファイル取得ブロックで使うため coalesce ブロックの外へ持ち出す
         let mut coalesced_extra_file_ids: Vec<String> = Vec::new();
+        // 合流バッチ内の先行メッセージの引用元 ID (第三者コンテキスト検出用)
+        let mut coalesced_extra_quote_ids: Vec<String> = Vec::new();
         if coalesce_enabled {
             let coalesce_cfg = super::turn_controller::CoalesceConfig {
                 // TS parity — デフォルトは 0 (無効)。aichat.turnCoalesce.windowMs 相当
@@ -602,6 +644,16 @@ impl AichatModule {
                     &msg_owned.id,
                     msg_owned.quote_id.as_deref(),
                 );
+                // 先行メッセージの引用元も著者判定へ渡す (最新の引用だけを
+                // 見ると、別の人のノートを引用した先行発言が検出されない)
+                coalesced_extra_quote_ids = extra_coalesced_quote_ids(
+                    batch
+                        .messages
+                        .iter()
+                        .map(|m| (m.id.as_str(), m.quote_id.as_deref())),
+                    &msg_owned.id,
+                    msg_owned.quote_id.as_deref(),
+                );
             }
         }
         let msg = &msg_owned;
@@ -622,7 +674,13 @@ impl AichatModule {
             }
         };
         let result = self
-            .process_chat_turn(ctx, msg, now_ms, &coalesced_extra_file_ids)
+            .process_chat_turn(
+                ctx,
+                msg,
+                now_ms,
+                &coalesced_extra_file_ids,
+                &coalesced_extra_quote_ids,
+            )
             .await;
         drop(in_flight_guard);
         result
@@ -1155,6 +1213,7 @@ impl AichatModule {
         msg: &Message,
         now_ms: i64,
         coalesced_extra_file_ids: &[String],
+        coalesced_extra_quote_ids: &[String],
     ) -> anyhow::Result<MentionResult> {
         // セッションロック (TS parity — 同一セッションの並行ターンを直列化し、
         // history の read-modify-write 競合を防ぐ)。
@@ -1534,6 +1593,23 @@ impl AichatModule {
         // 第三者コンテキスト判定 (TS hasThirdPartyContext parity) —
         // 引用/返信チェーン/履歴に他人の発言が混ざる場合は攻撃面になるため
         // memory ツールとリアクションツールを無効化する
+        // 合流バッチ内の先行メッセージの引用元は履歴には入れず、著者だけを
+        // 第三者判定に使う (画像は coalesced_extra_file_ids で既に送信対象)。
+        // 取得失敗や著者不明は第三者扱い (fail-closed)。
+        let mut coalesced_extra_third_party = false;
+        for quote_id in coalesced_extra_quote_ids {
+            let author = super::note_context::fetch_quoted_note_context(&ctx.runtime.api, quote_id)
+                .await
+                .and_then(|item| item.speaker_user_id);
+            let is_self =
+                ctx.runtime.self_user_id.as_deref().is_some_and(|self_id| {
+                    !self_id.is_empty() && author.as_deref() == Some(self_id)
+                });
+            if !is_self && author.as_deref() != Some(msg.user_id.as_str()) {
+                coalesced_extra_third_party = true;
+                break;
+            }
+        }
         let (has_explicit_memory_reference, has_third_party_context) =
             detect_memory_reference_and_third_party_context(
                 prep.ai_chat.history.as_deref().unwrap_or(&[]),
@@ -1544,6 +1620,7 @@ impl AichatModule {
                 QuoteContext {
                     present: msg.quote_id.is_some(),
                     author: current_quote_author.as_deref(),
+                    extra_third_party: coalesced_extra_third_party,
                 },
                 ctx.runtime.self_user_id.as_deref().unwrap_or(""),
             );
@@ -2081,7 +2158,8 @@ impl AichatModule {
 mod tests {
     use super::{
         can_abort_active_turn, coalesce_session_key,
-        detect_memory_reference_and_third_party_context, extra_coalesced_file_ids, QuoteContext,
+        detect_memory_reference_and_third_party_context, extra_coalesced_file_ids,
+        extra_coalesced_quote_ids, is_pending_confirmation_command, QuoteContext,
     };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
@@ -2107,6 +2185,29 @@ mod tests {
             QuoteContext {
                 present: quote_present,
                 author: quote_author,
+                extra_third_party: false,
+            },
+            "bot-1",
+        )
+        .1
+    }
+
+    fn detect_with_extra(
+        items: &[ChatHistoryItem],
+        quote_present: bool,
+        quote_author: Option<&str>,
+        extra_third_party: bool,
+    ) -> bool {
+        detect_memory_reference_and_third_party_context(
+            items,
+            "これできた？",
+            None,
+            "user-1",
+            false,
+            QuoteContext {
+                present: quote_present,
+                author: quote_author,
+                extra_third_party,
             },
             "bot-1",
         )
@@ -2145,6 +2246,68 @@ mod tests {
             true,
             Some("other-user")
         ));
+    }
+
+    #[test]
+    fn extra_third_party_quote_sets_third_party_context() {
+        // 最新の引用は自分のものでも、合流バッチ内の先行メッセージが
+        // 第三者のノートを引用していれば第三者コンテキストとして検出する
+        assert!(detect_with_extra(&[], true, Some("bot-1"), true));
+        assert!(detect_with_extra(&[], false, None, true));
+        assert!(!detect_with_extra(&[], true, Some("bot-1"), false));
+        assert!(!detect_with_extra(&[], false, None, false));
+    }
+
+    #[test]
+    fn extra_quotes_owned_by_self_or_bot_are_not_third_party() {
+        // 追加引用の著者がすべて自分自身 / bot なら extra_third_party は false
+        let authors = [Some("user-1".to_string()), Some("bot-1".to_string())];
+        let extra_third_party = authors.iter().any(|author| {
+            !author
+                .as_deref()
+                .is_some_and(|a| a == "user-1" || a == "bot-1")
+        });
+        assert!(!extra_third_party);
+        assert!(!detect_with_extra(&[], false, None, extra_third_party));
+        // 第三者の著者が1つでも混ざれば true
+        let authors = [Some("user-1".to_string()), Some("other-user".to_string())];
+        let extra_third_party = authors.iter().any(|author| {
+            !author
+                .as_deref()
+                .is_some_and(|a| a == "user-1" || a == "bot-1")
+        });
+        assert!(extra_third_party);
+        assert!(detect_with_extra(&[], false, None, extra_third_party));
+    }
+
+    #[test]
+    fn extra_coalesced_quote_ids_excludes_latest_and_dedupes() {
+        let messages = [("n1", Some("q1")), ("n2", Some("q2")), ("n3", Some("q2"))];
+        let ids =
+            extra_coalesced_quote_ids(messages.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["q1"]);
+
+        // 重複する quote は1つにまとめ、最新 id を引用している場合も除外する
+        let dup = [("n1", Some("q1")), ("n2", Some("q1")), ("n3", Some("n3"))];
+        let ids = extra_coalesced_quote_ids(dup.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["q1"]);
+
+        // 最新メッセージの quote_id と一致する先行 quote は除外する
+        let same = [("n1", Some("q2")), ("n2", None), ("n3", Some("q2"))];
+        let ids = extra_coalesced_quote_ids(same.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn pending_confirmation_command_matches_only_exact_text() {
+        assert!(is_pending_confirmation_command(Some("実行")));
+        assert!(is_pending_confirmation_command(Some("キャンセル")));
+        assert!(is_pending_confirmation_command(Some("  実行  ")));
+        assert!(is_pending_confirmation_command(Some("@bot 実行")));
+        assert!(!is_pending_confirmation_command(Some("実行して")));
+        assert!(!is_pending_confirmation_command(Some("キャンセルします")));
+        assert!(!is_pending_confirmation_command(Some("")));
+        assert!(!is_pending_confirmation_command(None));
     }
 
     #[test]

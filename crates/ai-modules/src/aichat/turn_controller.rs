@@ -108,6 +108,10 @@ struct SessionTurnSlot {
     generation_epoch: u64,
     /// 現在の生成ターンを開始したユーザー。別ユーザーによる中断を防ぐ
     owner_user_id: Option<String>,
+    /// 現在の生成ターンのキャンセルトークン。所有者・フェーズ・中断回数と
+    /// 同じ `slots` ロックの下で中断する (ロックを分けると世代が入れ替わった
+    /// 直後に別ユーザーの新しいターンを中断してしまう)
+    cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 fn now_ms() -> i64 {
@@ -119,7 +123,6 @@ fn now_ms() -> i64 {
 /// メッセージは mpsc で流す tokio パターンで実装する
 pub struct SessionTurnController {
     slots: Arc<Mutex<HashMap<String, SessionTurnSlot>>>,
-    cancel_tokens: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
 }
 
 impl Default for SessionTurnController {
@@ -132,7 +135,6 @@ impl SessionTurnController {
     pub fn new() -> Self {
         Self {
             slots: Arc::new(Mutex::new(HashMap::new())),
-            cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -164,11 +166,9 @@ impl SessionTurnController {
         if slot.abort_count >= max_abort_retries {
             return false;
         }
-        slot.abort_count += 1;
-        drop(slots);
-        let tokens = self.cancel_tokens.lock().await;
-        if let Some(token) = tokens.get(session_key) {
+        if let Some(token) = &slot.cancel_token {
             token.cancel();
+            slot.abort_count += 1;
             true
         } else {
             false
@@ -191,10 +191,6 @@ impl SessionTurnController {
         owner_user_id: &str,
     ) -> tokio_util::sync::CancellationToken {
         let token = tokio_util::sync::CancellationToken::new();
-        self.cancel_tokens
-            .lock()
-            .await
-            .insert(session_key.to_string(), token.clone());
         let mut slots = self.slots.lock().await;
         let slot = slots
             .entry(session_key.to_string())
@@ -205,10 +201,12 @@ impl SessionTurnController {
                 abort_count: 0,
                 generation_epoch: 0,
                 owner_user_id: None,
+                cancel_token: None,
             });
         slot.generation_phase = TurnPhase::Generating;
         slot.generation_epoch += 1;
         slot.owner_user_id = Some(owner_user_id.to_string());
+        slot.cancel_token = Some(token.clone());
         token
     }
 
@@ -221,9 +219,8 @@ impl SessionTurnController {
             slots.remove(session_key);
         } else if let Some(slot) = slots.get_mut(session_key) {
             slot.generation_phase = TurnPhase::Idle;
+            slot.cancel_token = None;
         }
-        drop(slots);
-        self.cancel_tokens.lock().await.remove(session_key);
     }
 
     /// 連投合流 (TS collectOrCoalesce parity)。
@@ -379,6 +376,48 @@ mod tests {
         assert!(!token.is_cancelled());
         assert!(controller.try_abort_generating("session", 3, "u-1").await);
         assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn abort_cancels_current_token_atomically_and_respects_retry_limit() {
+        let controller = SessionTurnController::new();
+        let first = controller.begin_generation("session", "u-1").await;
+        assert!(controller.try_abort_generating("session", 1, "u-1").await);
+        assert!(first.is_cancelled());
+        // max_abort_retries=1 なので2回目は拒否
+        assert!(!controller.try_abort_generating("session", 1, "u-1").await);
+
+        // 新しい生成世代の開始後は、旧世代のトークンではなく新しいトークンが中断される
+        let second = controller.begin_generation("session", "u-2").await;
+        assert!(!second.is_cancelled());
+        assert!(
+            !controller.try_abort_generating("session", 3, "u-1").await,
+            "旧所有者は新しい世代を中断できない"
+        );
+        assert!(!second.is_cancelled());
+        assert!(controller.try_abort_generating("session", 3, "u-2").await);
+        assert!(second.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn finish_generation_clears_token_and_blocks_abort() {
+        let controller = SessionTurnController::new();
+        let token = controller.begin_generation("session", "u-1").await;
+        controller.finish_generation("session", true).await;
+        assert!(
+            !controller.try_abort_generating("session", 3, "u-1").await,
+            "完了後はスロットが消えているため中断できない"
+        );
+        assert!(!token.is_cancelled());
+
+        let token2 = controller.begin_generation("session", "u-1").await;
+        controller.finish_generation("session", false).await;
+        assert_eq!(controller.get_phase("session").await, TurnPhase::Idle);
+        assert!(
+            !controller.try_abort_generating("session", 3, "u-1").await,
+            "Idle では中断できない"
+        );
+        assert!(!token2.is_cancelled());
     }
 
     #[tokio::test]
