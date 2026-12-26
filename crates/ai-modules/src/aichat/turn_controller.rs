@@ -2,8 +2,52 @@
 //! TS の setTimeout+resolver パターンを tokio の oneshot/sleep で再構成。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
+
+/// 合流エントリの世代番号。エントリ削除・再作成をまたいでも一意になるよう
+/// プロセス全体で単調増加させる (エントリ毎のリセットだと、旧エントリの
+/// 残存タイマーが新エントリの同じ世代番号に一致して早く起きてしまう)。
+static NEXT_COALESCE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_coalesce_generation() -> u64 {
+    NEXT_COALESCE_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// デバウンス完了後の取り出し。待機中に別のメッセージが世代を進めていたら
+/// 古い waiter は何も取らずに降りる (新しい waiter がエントリを引き継ぐ)。
+async fn take_coalesced_batch<T: CoalesceMessage>(
+    state: &Arc<CoalesceState<T>>,
+    session_key: &str,
+    expected_generation: u64,
+) -> Option<MergedTurnBatch<T>> {
+    let mut inner = state.inner.lock().await;
+    let entry = inner.get(session_key)?;
+    if entry.generation != expected_generation {
+        return None;
+    }
+    let entry = inner.remove(session_key)?;
+    if entry.messages.is_empty() {
+        return None;
+    }
+    let latest = entry.messages.last().cloned()?;
+    let was_coalesced = entry.messages.len() > 1;
+    let merged_text = entry
+        .messages
+        .iter()
+        .map(|m| m.text().trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(MergedTurnBatch {
+        latest_message: latest,
+        messages: entry.messages,
+        was_superseded: false,
+        was_coalesced,
+        merged_text,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnPhase {
@@ -186,7 +230,7 @@ impl SessionTurnController {
         }
 
         let (tx, rx) = oneshot::channel::<bool>();
-        let delay = {
+        let waiter_generation = {
             let mut inner = state.inner.lock().await;
             let entry = inner
                 .entry(session_key.to_string())
@@ -196,8 +240,8 @@ impl SessionTurnController {
                     supersede_tx: Vec::new(),
                     generation: 0,
                 });
-            entry.generation += 1;
-            let generation = entry.generation;
+            let generation = next_coalesce_generation();
+            entry.generation = generation;
             // 前の waiter を supersede (TS parity — 新着は古い待機を null で解消)
             for prev in entry.supersede_tx.drain(..) {
                 let _ = prev.send(true);
@@ -226,35 +270,12 @@ impl SessionTurnController {
                     }
                 }
             });
-            d
+            generation
         };
-        let _ = delay;
 
         match rx.await {
             Ok(true) | Err(_) => None, // superseded or dropped
-            Ok(false) => {
-                let mut inner = state.inner.lock().await;
-                let entry = inner.remove(session_key)?;
-                if entry.messages.is_empty() {
-                    return None;
-                }
-                let latest = entry.messages.last().cloned()?;
-                let was_coalesced = entry.messages.len() > 1;
-                let merged_text = entry
-                    .messages
-                    .iter()
-                    .map(|m| m.text().trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Some(MergedTurnBatch {
-                    latest_message: latest,
-                    messages: entry.messages,
-                    was_superseded: false,
-                    was_coalesced,
-                    merged_text,
-                })
-            }
+            Ok(false) => take_coalesced_batch(state, session_key, waiter_generation).await,
         }
     }
 }
@@ -281,5 +302,74 @@ impl<T> Default for CoalesceState<T> {
 impl CoalesceMessage for ai_core::Message {
     fn text(&self) -> String {
         self.text.clone().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[derive(Clone)]
+    struct TestMessage(&'static str);
+
+    impl CoalesceMessage for TestMessage {
+        fn text(&self) -> String {
+            self.0.to_string()
+        }
+    }
+
+    #[test]
+    fn next_coalesce_generation_is_strictly_increasing() {
+        let gens: HashSet<u64> = (0..16).map(|_| next_coalesce_generation()).collect();
+        assert_eq!(gens.len(), 16, "世代番号は一意であること");
+        let first = next_coalesce_generation();
+        let second = next_coalesce_generation();
+        assert!(second > first, "世代番号は単調増加すること");
+    }
+
+    #[tokio::test]
+    async fn take_coalesced_batch_with_stale_generation_returns_none_and_keeps_entry() {
+        let state: Arc<CoalesceState<TestMessage>> = Arc::new(CoalesceState::default());
+        let current = next_coalesce_generation();
+        let stale = next_coalesce_generation();
+        state.inner.lock().await.insert(
+            "key".to_string(),
+            PendingCoalesce {
+                messages: vec![TestMessage("hello")],
+                first_enqueued_at: 0,
+                supersede_tx: Vec::new(),
+                generation: current,
+            },
+        );
+        let batch = take_coalesced_batch(&state, "key", stale).await;
+        assert!(batch.is_none());
+        let inner = state.inner.lock().await;
+        let entry = inner.get("key").expect("stale waiter はエントリを消さない");
+        assert_eq!(entry.messages.len(), 1);
+        assert_eq!(entry.generation, current);
+    }
+
+    #[tokio::test]
+    async fn take_coalesced_batch_with_current_generation_returns_batch_and_removes_entry() {
+        let state: Arc<CoalesceState<TestMessage>> = Arc::new(CoalesceState::default());
+        let current = next_coalesce_generation();
+        state.inner.lock().await.insert(
+            "key".to_string(),
+            PendingCoalesce {
+                messages: vec![TestMessage("first"), TestMessage("second")],
+                first_enqueued_at: 0,
+                supersede_tx: Vec::new(),
+                generation: current,
+            },
+        );
+        let batch = take_coalesced_batch(&state, "key", current)
+            .await
+            .expect("現世代の waiter はバッチを取得できる");
+        assert_eq!(batch.messages.len(), 2);
+        assert_eq!(batch.latest_message.0, "second");
+        assert!(batch.was_coalesced);
+        assert_eq!(batch.merged_text, "first\nsecond");
+        assert!(state.inner.lock().await.get("key").is_none());
     }
 }

@@ -421,6 +421,42 @@ fn detect_memory_reference_and_third_party_context(
     (has_explicit_memory_reference, has_third_party_context)
 }
 
+/// 事前解決したセッションの生成中ターンを中断してよいかの判定。
+/// セッションロックはセッション共有だが、中断できるのはそのセッションの
+/// 所有者 (DM の相手 `chat_user_id` を含む) 本人の送信に限る。
+/// 別ユーザーの返信が所有者の生成を止めてしまわないようにする。
+fn can_abort_active_turn(
+    owner_user_id: Option<&str>,
+    chat_user_id: Option<&str>,
+    user_id: &str,
+) -> bool {
+    owner_user_id == Some(user_id) || chat_user_id == Some(user_id)
+}
+
+/// 連投合流バッチのうち、最新メッセージ (id / quote_id) 以外のファイル取得対象
+/// ID を集める。各メッセージの `id` と `quote_id` を集め、最新メッセージの id と
+/// 最新の quote_id は既に呼び出し側が取得するため除外する。ソート・重複排除済み。
+fn extra_coalesced_file_ids<'a>(
+    messages: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    latest_id: &str,
+    latest_quote_id: Option<&str>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for (id, quote_id) in messages {
+        if id != latest_id {
+            ids.push(id.to_string());
+        }
+        if let Some(q) = quote_id {
+            if q != latest_id && latest_quote_id != Some(q) {
+                ids.push(q.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// 連投 coalesce のセッションキー。送信者・返信先・宛先 (可視性+受信者) が
 /// すべて一致するメッセージだけを合流させる。送信者を含めないと、同じノートへの
 /// 別ユーザーの返信が合流して `latest_message` の user_id が権限判定・履歴を
@@ -468,6 +504,9 @@ impl AichatModule {
             .unwrap_or(true)
             && coalesce_window_check > 0;
         let mut msg_owned = msg.clone();
+        // 合流バッチのうち最新メッセージ以外の添付/引用ファイル取得対象 ID。
+        // 後のファイル取得ブロックで使うため coalesce ブロックの外へ持ち出す
+        let mut coalesced_extra_file_ids: Vec<String> = Vec::new();
         if coalesce_enabled {
             let coalesce_cfg = super::turn_controller::CoalesceConfig {
                 // TS parity — デフォルトは 0 (無効)。aichat.turnCoalesce.windowMs 相当
@@ -553,6 +592,16 @@ impl AichatModule {
                         msg_owned.quote_id = Some(q);
                     }
                 }
+                // 合流内の先行メッセージの添付画像・引用元も生成へ渡す。
+                // 最新メッセージの id と quote_id (上で確定済み) は呼び出し側が取得する
+                coalesced_extra_file_ids = extra_coalesced_file_ids(
+                    batch
+                        .messages
+                        .iter()
+                        .map(|m| (m.id.as_str(), m.quote_id.as_deref())),
+                    &msg_owned.id,
+                    msg_owned.quote_id.as_deref(),
+                );
             }
         }
         let msg = &msg_owned;
@@ -572,7 +621,9 @@ impl AichatModule {
                 None
             }
         };
-        let result = self.process_chat_turn(ctx, msg, now_ms).await;
+        let result = self
+            .process_chat_turn(ctx, msg, now_ms, &coalesced_extra_file_ids)
+            .await;
         drop(in_flight_guard);
         result
     }
@@ -1103,6 +1154,7 @@ impl AichatModule {
         ctx: &ModuleContext,
         msg: &Message,
         now_ms: i64,
+        coalesced_extra_file_ids: &[String],
     ) -> anyhow::Result<MentionResult> {
         // セッションロック (TS parity — 同一セッションの並行ターンを直列化し、
         // history の read-modify-write 競合を防ぐ)。
@@ -1166,7 +1218,16 @@ impl AichatModule {
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && abort_gate_window > 0;
-        if interrupted_by_active_turn && abort_gate_enabled {
+        // 中断できるのは事前解決したセッションの所有者本人だけ。
+        // 別ユーザーはロック待ち/分岐へ進むが、所有者の生成は止めない
+        let abort_owner_matches = pre_session.as_ref().is_some_and(|s| {
+            can_abort_active_turn(
+                s.owner_user_id.as_deref(),
+                s.chat_user_id.as_deref(),
+                &msg.user_id,
+            )
+        });
+        if interrupted_by_active_turn && abort_gate_enabled && abort_owner_matches {
             let max_abort_retries = ctx
                 .runtime
                 .config
@@ -1663,6 +1724,15 @@ impl AichatModule {
                 files.append(&mut quoted);
             }
         }
+        // 合流バッチ内の先行メッセージの添付画像・引用元も添付する
+        // (チャットは対象外、取得失敗は画像なしで続行)
+        if !msg.is_chat {
+            for extra_id in coalesced_extra_file_ids {
+                let mut extra =
+                    super::media::fetch_note_files(&ctx.runtime.api, extra_id, true).await;
+                files.append(&mut extra);
+            }
+        }
 
         let executors = self
             .build_turn_executors(
@@ -2007,7 +2077,8 @@ impl AichatModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        coalesce_session_key, detect_memory_reference_and_third_party_context, QuoteContext,
+        can_abort_active_turn, coalesce_session_key,
+        detect_memory_reference_and_third_party_context, extra_coalesced_file_ids, QuoteContext,
     };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
@@ -2102,5 +2173,28 @@ mod tests {
         let c = coalesce_session_key("u-1", Some("note-1"), Some("public"), &["u-2".to_string()]);
         let d = coalesce_session_key("u-1", Some("note-1"), Some("public"), &[]);
         assert_ne!(c, d);
+    }
+
+    #[test]
+    fn can_abort_active_turn_only_for_session_owner_or_chat_user() {
+        assert!(can_abort_active_turn(Some("u-1"), None, "u-1"));
+        assert!(can_abort_active_turn(None, Some("u-1"), "u-1"));
+        assert!(can_abort_active_turn(Some("u-1"), Some("u-2"), "u-1"));
+        assert!(!can_abort_active_turn(Some("u-1"), None, "u-2"));
+        assert!(!can_abort_active_turn(None, None, "u-1"));
+        assert!(!can_abort_active_turn(Some("u-1"), Some("u-2"), "u-3"));
+    }
+
+    #[test]
+    fn extra_coalesced_file_ids_excludes_latest_and_dedupes() {
+        let messages = [("n1", None), ("n2", Some("q1")), ("n3", Some("q2"))];
+        let ids =
+            extra_coalesced_file_ids(messages.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["n1", "n2", "q1"]);
+
+        // 同じ id / quote の重複は1つにまとめ、最新 id を quote に持つ場合も除外する
+        let dup = [("n1", None), ("n1", Some("n3")), ("n2", Some("q1"))];
+        let ids = extra_coalesced_file_ids(dup.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["n1", "n2", "q1"]);
     }
 }
