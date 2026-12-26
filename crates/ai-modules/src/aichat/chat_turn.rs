@@ -2295,7 +2295,7 @@ mod tests {
         // 最新メッセージの quote_id と一致する先行 quote は除外する
         let same = [("n1", Some("q2")), ("n2", None), ("n3", Some("q2"))];
         let ids = extra_coalesced_quote_ids(same.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
-        assert!(ids.is_empty());
+        assert_eq!(ids, Vec::<String>::new());
     }
 
     #[test]
