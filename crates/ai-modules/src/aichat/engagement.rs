@@ -8,7 +8,8 @@ pub const CHAT_END_COMMANDS: [&str; 4] =
 pub const OPT_OUT_COMMANDS: [&str; 3] = ["aichatオプトアウト", "aichat拒否", "aichatミュート"];
 pub const OPT_IN_COMMANDS: [&str; 2] = ["aichatオプトイン", "aichat再開"];
 
-/// ブロック対象ユーザーか (config.aichat.engagement.blockedUsers)
+/// ブロック対象ユーザーか。`aichat.engagement.blockedUsers` は削除済みで、
+/// 呼び出し側は現在常に空リストを渡す。
 pub fn is_blocked_aichat_user(
     user_id: &str,
     username: &str,

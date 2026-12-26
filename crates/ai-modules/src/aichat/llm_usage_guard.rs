@@ -204,42 +204,6 @@ impl LlmUsageGuard {
             })
             .await;
     }
-
-    /// 運用ダイジェスト用の日次 LLM 使用状況スナップショット（T0 数値のみ）。
-    pub async fn snapshot(&self) -> LlmUsageSnapshot {
-        let state = self
-            .store
-            .load()
-            .await
-            .unwrap_or_else(|_| create_default_usage_state());
-        let today = today_key();
-        let calls_today = if state.day == today { state.calls } else { 0 };
-        let active_users_today = if state.day == today {
-            state.user_daily.len()
-        } else {
-            0
-        };
-        let now_ms = Self::now_ms();
-        LlmUsageSnapshot {
-            day: today,
-            calls_today,
-            max_calls_per_day: self.max_calls_per_day,
-            active_users_today,
-            consecutive_errors: state.consecutive_errors,
-            in_backoff: state.backoff_until > now_ms,
-        }
-    }
-}
-
-/// 運用ダイジェスト用の LLM 利用状況サマリ。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LlmUsageSnapshot {
-    pub day: String,
-    pub calls_today: i64,
-    pub max_calls_per_day: i64,
-    pub active_users_today: usize,
-    pub consecutive_errors: i64,
-    pub in_backoff: bool,
 }
 
 /// 呼び出し結果の記録レコーダー (TS acquireLlmCallBudget の戻り値 parity)

@@ -129,7 +129,6 @@ pub async fn audit_interaction(
         max_tokens: AUDITOR_MAX_TOKENS,
         timeout_ms: Some(10_000),
         temperature: Some(0.1),
-        json_mode: None,
     };
 
     let Some(result) = call_structured_json(ctx, guard, &options).await else {
