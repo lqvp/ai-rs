@@ -443,7 +443,7 @@ fn extra_coalesced_file_ids<'a>(
 ) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for (id, quote_id) in messages {
-        if id != latest_id {
+        if id != latest_id && latest_quote_id != Some(id) {
             ids.push(id.to_string());
         }
         if let Some(q) = quote_id {
@@ -1238,7 +1238,7 @@ impl AichatModule {
                 == super::turn_controller::TurnPhase::Generating
             {
                 self.turn_controller
-                    .try_abort_generating(&turn_key, max_abort_retries)
+                    .try_abort_generating(&turn_key, max_abort_retries, &msg.user_id)
                     .await;
             }
         }
@@ -1756,7 +1756,10 @@ impl AichatModule {
         }
 
         // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
-        let cancel_token = self.turn_controller.begin_generation(&turn_key).await;
+        let cancel_token = self
+            .turn_controller
+            .begin_generation(&turn_key, &msg.user_id)
+            .await;
         let gen_future = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
@@ -2196,5 +2199,11 @@ mod tests {
         let dup = [("n1", None), ("n1", Some("n3")), ("n2", Some("q1"))];
         let ids = extra_coalesced_file_ids(dup.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
         assert_eq!(ids, vec!["n1", "n2", "q1"]);
+
+        // 先行メッセージの id が最新メッセージの quote_id と一致する場合も除外する
+        let quoted = [("q2", None), ("n1", None), ("n3", Some("q2"))];
+        let ids =
+            extra_coalesced_file_ids(quoted.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["n1"]);
     }
 }

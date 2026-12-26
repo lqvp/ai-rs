@@ -106,6 +106,8 @@ struct SessionTurnSlot {
     first_enqueued_at: i64,
     abort_count: u32,
     generation_epoch: u64,
+    /// 現在の生成ターンを開始したユーザー。別ユーザーによる中断を防ぐ
+    owner_user_id: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -141,13 +143,22 @@ impl SessionTurnController {
             .map_or(TurnPhase::Idle, |s| s.generation_phase)
     }
 
-    /// GENERATING 中のセッションを中断する (TS tryAbortGenerating parity)
-    pub async fn try_abort_generating(&self, session_key: &str, max_abort_retries: u32) -> bool {
+    /// GENERATING 中のセッションを中断する (TS tryAbortGenerating parity)。
+    /// 中断できるのはそのターンを開始したユーザー本人だけ
+    pub async fn try_abort_generating(
+        &self,
+        session_key: &str,
+        max_abort_retries: u32,
+        requester_user_id: &str,
+    ) -> bool {
         let mut slots = self.slots.lock().await;
         let Some(slot) = slots.get_mut(session_key) else {
             return false;
         };
         if slot.generation_phase != TurnPhase::Generating {
+            return false;
+        }
+        if slot.owner_user_id.as_deref() != Some(requester_user_id) {
             return false;
         }
         if slot.abort_count >= max_abort_retries {
@@ -174,7 +185,11 @@ impl SessionTurnController {
     }
 
     /// 生成フェーズの開始。キャンセルトークンを返す
-    pub async fn begin_generation(&self, session_key: &str) -> tokio_util::sync::CancellationToken {
+    pub async fn begin_generation(
+        &self,
+        session_key: &str,
+        owner_user_id: &str,
+    ) -> tokio_util::sync::CancellationToken {
         let token = tokio_util::sync::CancellationToken::new();
         self.cancel_tokens
             .lock()
@@ -189,9 +204,11 @@ impl SessionTurnController {
                 first_enqueued_at: now_ms(),
                 abort_count: 0,
                 generation_epoch: 0,
+                owner_user_id: None,
             });
         slot.generation_phase = TurnPhase::Generating;
         slot.generation_epoch += 1;
+        slot.owner_user_id = Some(owner_user_id.to_string());
         token
     }
 
@@ -348,6 +365,20 @@ mod tests {
         let entry = inner.get("key").expect("stale waiter はエントリを消さない");
         assert_eq!(entry.messages.len(), 1);
         assert_eq!(entry.generation, current);
+    }
+
+    #[tokio::test]
+    async fn abort_only_by_turn_owner() {
+        let controller = SessionTurnController::new();
+        let token = controller.begin_generation("session", "u-1").await;
+
+        assert!(
+            !controller.try_abort_generating("session", 3, "u-2").await,
+            "別ユーザーは中断できない"
+        );
+        assert!(!token.is_cancelled());
+        assert!(controller.try_abort_generating("session", 3, "u-1").await);
+        assert!(token.is_cancelled());
     }
 
     #[tokio::test]
