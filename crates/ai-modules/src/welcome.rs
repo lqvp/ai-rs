@@ -2,6 +2,7 @@
 //! localTimeline で初投稿 (isFirstNote) を検出し、リノート + リアクションで歓迎する。
 
 use ai_core::{InstallOutcome, Module, ModuleContext};
+use ai_misskey::types::CreateNote;
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -58,11 +59,10 @@ impl Module for WelcomeModule {
                     let renote_id = renote_id.clone();
                     async move {
                         if let Err(e) = api
-                            .api::<serde_json::Value>(
-                                "notes/create",
-                                &serde_json::json!({"renoteId": renote_id}),
-                                false,
-                            )
+                            .create_note(CreateNote {
+                                renote_id: Some(renote_id),
+                                ..Default::default()
+                            })
                             .await
                         {
                             tracing::warn!(error = %e, "welcome renote failed");
