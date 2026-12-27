@@ -3,6 +3,7 @@
 
 use super::chat_handler::{apply_post_reply_update, prepare_chat_turn, sanitize_display_text};
 use super::constants::{TIMEOUT_TIME_MS, TYPE_AICHAT};
+use super::history_repository::AiChatHist;
 use super::providers::openai::gen_text_by_openai_detailed;
 use super::session_lifecycle::{
     find_context_session, resolve_reply_session, MessageRef, ReplySessionResolution,
@@ -14,6 +15,18 @@ use std::sync::Arc;
 use super::module::{
     check_is_master, is_verified_master_user_id, AichatModule, ToolExecBox, MODULE_KEY,
 };
+
+fn previous_reply_in_session(session: &AiChatHist) -> Option<&str> {
+    let id = session
+        .latest_post_id
+        .as_deref()
+        .unwrap_or(&session.post_id);
+    session
+        .history_snapshots
+        .as_ref()
+        .filter(|snapshots| snapshots.contains_key(id))
+        .map(|_| id)
+}
 
 async fn delete_previous_own_note(ctx: &ModuleContext, note_id: &str) -> Result<(), String> {
     let note = ctx
@@ -790,6 +803,8 @@ impl AichatModule {
         has_untrusted_mcp_context: bool,
     ) -> TurnExecutors {
         let allow_reaction_exec = allow_reaction;
+        let external_content_seen_for_misskey = external_content_seen.clone();
+        let direct_user_text = Arc::<str>::from(msg.text.as_deref().unwrap_or_default());
         // misskey ツール executor — api クライアントを包む (TS parity)。
         // 入力を即座にクローンするため future は 'static
         let api_for_exec = ctx.runtime.api.clone();
@@ -820,6 +835,8 @@ impl AichatModule {
             let note_id2 = note_id_for_exec.clone();
             let api2 = api_for_presence.clone();
             let server_host = server_host_for_exec.clone();
+            let external_content_seen = external_content_seen_for_misskey.clone();
+            let direct_user_text = direct_user_text.clone();
             let fut = async move {
                 // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
                 presence
@@ -835,7 +852,10 @@ impl AichatModule {
                 let result = super::misskey_tools::execute_misskey_tool_call(
                     &name,
                     &arguments,
-                    allow_reaction_exec,
+                    allow_reaction_exec.then_some(super::misskey_tools::LegacyReactionPolicy {
+                        external_content_seen: &external_content_seen,
+                        direct_user_text: &direct_user_text,
+                    }),
                     Some(server_host.as_str()),
                     move |endpoint: String, params: serde_json::Value| {
                         let api = api.clone();
@@ -930,53 +950,10 @@ impl AichatModule {
                                 arguments: arguments.clone(),
                             },
                         };
-                        // user参照解決 — 引数JSONから user を読み取り affinity で解決
-                        let user_ref_str = serde_json::from_str::<serde_json::Value>(&arguments)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("user")
-                                    .and_then(|u| u.as_str())
-                                    .map(std::string::ToString::to_string)
-                            })
-                            .unwrap_or_default();
-                        let affinity2 = affinity.clone();
-                        let resolve_fut = async move {
-                            affinity2.resolve_user_reference(&user_ref_str).await.map(
-                                |(user_id, acct)| {
-                                    super::memory::memory_tools::MemoryToolUserResolution {
-                                        user_id,
-                                        acct: Some(acct),
-                                    }
-                                },
-                            )
-                        };
-                        let store2 = store.clone();
-                        let user_id_for_optout =
-                            serde_json::from_str::<serde_json::Value>(&arguments)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("user")
-                                        .and_then(|u| u.as_str())
-                                        .map(std::string::ToString::to_string)
-                                })
-                                .unwrap_or_default();
-                        let affinity3 = affinity.clone();
-                        let optout_fut = async move {
-                            // userId 解決が必要 — 解決できなければ opted-out 扱いしない
-                            if let Some((uid, _)) =
-                                affinity3.resolve_user_reference(&user_id_for_optout).await
-                            {
-                                store2.is_memory_opted_out(&uid).await
-                                    || affinity3.is_user_opted_out(&uid).await
-                            } else {
-                                false
-                            }
-                        };
                         let result = super::memory::memory_tools::execute_memory_tool_call(
                             &call,
                             &store,
-                            resolve_fut,
-                            optout_fut,
+                            &affinity,
                             move |private_contents: Vec<String>| {
                                 // 同期コールバック — std Mutex で確実に記録する。
                                 // クリティカルセクションは Vec の extend のみで await を
@@ -1304,14 +1281,20 @@ impl AichatModule {
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && abort_gate_window > 0;
-        // 中断できるのは事前解決したセッションの所有者本人だけ。
-        // 別ユーザーはロック待ち/分岐へ進むが、所有者の生成は止めない
+        let msg_ref = MessageRef {
+            user_id: msg.user_id.clone(),
+            audience: reply_history_audience(msg),
+            is_chat: msg.is_chat,
+            reply_id: msg.reply_id.clone(),
+        };
+        // 中断できるのは事前解決したセッションの所有者本人かつ履歴を引き継げる場合だけ。
+        // 別ユーザーや別 audience はロック待ち/Fresh へ進むが、元ターンの生成は止めない
         let abort_owner_matches = pre_session.as_ref().is_some_and(|s| {
             can_abort_active_turn(
                 s.owner_user_id.as_deref(),
                 s.chat_user_id.as_deref(),
                 &msg.user_id,
-            )
+            ) && msg_ref.can_reuse_history(s)
         });
         if interrupted_by_active_turn && abort_gate_enabled && abort_owner_matches {
             let max_abort_retries = ctx
@@ -1342,12 +1325,6 @@ impl AichatModule {
         let playbook_text = guard.as_ref().unwrap().playbook_loader.load();
         drop(guard);
 
-        let msg_ref = MessageRef {
-            user_id: msg.user_id.clone(),
-            audience: reply_history_audience(msg),
-            is_chat: msg.is_chat,
-            reply_id: msg.reply_id.clone(),
-        };
         let (mut exist, thread_reply_notice, turn_key, _turn_guard) = resolve_and_lock_session(
             session_locks.as_ref(),
             &history_repo,
@@ -1662,7 +1639,12 @@ impl AichatModule {
         let extra_system_sections = {
             // フォールバック URL 情報 (TS collectUrlInfo parity —
             // web ツール有効時にURLプレビューを参考データとして注入)
-            let mut sections: Vec<_> = growth.into_iter().collect();
+            let mut sections = Vec::new();
+            if let Some(growth) = growth {
+                // 成長メモは第三者の会話や記憶に由来しうる。
+                external_content_seen.store(true, Ordering::SeqCst);
+                sections.push(growth);
+            }
             if web_tools_enabled {
                 let preview = super::url_context::collect_url_info(
                     &prep.ai_chat,
@@ -2029,13 +2011,9 @@ impl AichatModule {
             return Ok(MentionResult::handled());
         }
         if retract_previous {
-            let previous_id = exist
-                .latest_post_id
-                .clone()
-                .or_else(|| Some(exist.post_id.clone()))
-                .filter(|id| id != &msg.id);
+            let previous_id = previous_reply_in_session(&exist).filter(|id| *id != msg.id);
             if let Some(previous_id) = previous_id {
-                if let Err(error) = delete_previous_own_note(ctx, &previous_id).await {
+                if let Err(error) = delete_previous_own_note(ctx, previous_id).await {
                     tracing::warn!(note_id = %previous_id, error = %error, "failed to retract previous reply");
                 }
             }
@@ -2337,13 +2315,75 @@ mod tests {
     use crate::aichat::types::ChatHistoryItem;
 
     #[test]
+    fn retraction_target_requires_a_reply_recorded_in_the_branch() {
+        use super::{apply_post_reply_update, previous_reply_in_session, AiChatHist};
+        use crate::aichat::session_lifecycle::{
+            resolve_reply_session, MessageRef, ReplySessionResolution,
+        };
+
+        let parent: AiChatHist = serde_json::from_value(serde_json::json!({
+            "postId": "parent-latest",
+            "latestPostId": "parent-latest",
+            "postIds": ["parent-earlier", "parent-latest"],
+            "createdAt": 0,
+            "type": "aichat",
+            "fromMention": true,
+            "ownerUserId": "parent-owner",
+            "replyHistoryAudience": "public",
+            "historySnapshots": {"parent-earlier": [], "parent-latest": []}
+        }))
+        .unwrap();
+        let message = MessageRef {
+            user_id: "parent-owner".into(),
+            audience: Some(crate::aichat::history_repository::ReplyHistoryAudience::Public),
+            is_chat: false,
+            reply_id: Some("parent-earlier".into()),
+        };
+        let ReplySessionResolution::Ok {
+            session: mut branch,
+            is_branch: true,
+            ..
+        } = resolve_reply_session(&parent, &message, false)
+        else {
+            panic!("expected a separate branch");
+        };
+
+        assert_eq!(previous_reply_in_session(&parent), Some("parent-latest"));
+        assert!(branch.latest_post_id.is_none());
+        assert_eq!(previous_reply_in_session(&branch), None);
+
+        // 旧版が初回返信前に保存した分岐には、親の latestPostId が残り得る。
+        branch.latest_post_id.clone_from(&parent.latest_post_id);
+        assert_eq!(previous_reply_in_session(&branch), None);
+
+        let updated = apply_post_reply_update(
+            &branch,
+            "question",
+            "reply",
+            "branch-reply",
+            &message.user_id,
+            false,
+            false,
+            false,
+            None,
+            1,
+            "test",
+        );
+        assert_eq!(
+            previous_reply_in_session(&updated.session),
+            Some("branch-reply")
+        );
+    }
+
+    #[test]
     fn model_history_preserves_provenance_and_treats_legacy_as_unknown() {
         let history: Vec<ChatHistoryItem> = serde_json::from_value(serde_json::json!([
             {"role": "user", "content": "direct request"},
             {"role": "model", "content": "clean reply", "externalContentSeen": false},
             {"role": "model", "content": "reply based on tool results", "externalContentSeen": true},
             {"role": "assistant", "content": "legacy reply"}
-        ])).unwrap();
+        ]))
+        .unwrap();
         let persisted = serde_json::to_value(&history).unwrap();
         let restored: Vec<ChatHistoryItem> = serde_json::from_value(persisted).unwrap();
         assert!(!super::has_untrusted_model_history(&restored[..2]));
@@ -2723,8 +2763,10 @@ mod tests {
 
         let repo_2 = repo.clone();
         let locks_2 = locks.clone();
+        let m2_started = Arc::new(Notify::new());
+        let m2_started_tx = m2_started.clone();
         // Turn 2: M1 の生成中に同じユーザー・同じ audience で M1 に返信
-        let task2 = tokio::spawn(async move {
+        let mut task2 = tokio::spawn(async move {
             let msg_ref = MessageRef {
                 user_id: m2.user_id.clone(),
                 audience: reply_history_audience(&m2),
@@ -2734,6 +2776,7 @@ mod tests {
             // 保存前検索で miss したケース (initial_key = m2.id) も含めて検証
             let initial_key = m2.id.clone();
             let initial_guard = Some(locks_2.get_lock(&initial_key).await.lock_owned().await);
+            m2_started_tx.notify_one();
             let (mut session, _, lock_key, _guard) = resolve_and_lock_session(
                 Some(&locks_2),
                 &repo_2,
@@ -2763,8 +2806,14 @@ mod tests {
             lock_key
         });
 
-        // M2 がロック待ちに入る時間を与えてから M1 を完了させる
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // M2 が resolve_and_lock_session に入った後も、M1 が T のロックを保持している間は完了しないことを確認
+        m2_started.notified().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut task2)
+                .await
+                .is_err(),
+            "task2 must stay blocked on session T's lock until task1 finishes"
+        );
         allow_m1_finish.notify_one();
 
         let key1 = task1.await.expect("task1");

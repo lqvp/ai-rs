@@ -5,6 +5,12 @@ use crate::aichat::note_context::visibility_allows_source_for_target;
 use crate::aichat::types::{OpenaiFunctionTool, OpenaiFunctionToolDef};
 use crate::misskey_action_capabilities::{normalize_user_target, UserTarget};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct LegacyReactionPolicy<'a> {
+    pub external_content_seen: &'a AtomicBool,
+    pub direct_user_text: &'a str,
+}
 
 pub const MISSKEY_TOOL_SEARCH_NOTES: &str = "misskey_search_notes";
 pub const MISSKEY_TOOL_SHOW_NOTE: &str = "misskey_show_note";
@@ -377,7 +383,7 @@ fn user_matches(username: &str, host: Option<&str>, user: &Value) -> bool {
 pub async fn execute_misskey_tool_call<F, Fut>(
     name: &str,
     arguments: &str,
-    allow_reaction: bool,
+    reaction_policy: Option<LegacyReactionPolicy<'_>>,
     server_host: Option<&str>,
     api: F,
 ) -> String
@@ -586,9 +592,9 @@ where
             }
         }
         MISSKEY_TOOL_CREATE_REACTION => {
-            if !allow_reaction {
+            let Some(policy) = reaction_policy else {
                 return format!("Error: {name} is not allowed in this context.");
-            }
+            };
             let note_id = match require_string("noteId") {
                 Ok(q) => q,
                 Err(e) => return e,
@@ -602,6 +608,17 @@ where
             // LLM コンテキストへ流れる
             if emoji.chars().count() > 100 {
                 return "Error: emoji is too long (max 100 characters).".to_string();
+            }
+            if policy.external_content_seen.load(Ordering::SeqCst)
+                && (!note_id.bytes().all(|b| b.is_ascii_alphanumeric())
+                    || !crate::misskey_action_capabilities::reaction_is_t1_grounded(
+                        policy.direct_user_text,
+                        &note_id,
+                        &emoji,
+                        server_host,
+                    ))
+            {
+                return "Error: External content was used. Ask the master to explicitly specify the note and emoji before reacting.".to_string();
             }
             // TS parity — 絵文字は正規化せずそのまま渡す
             call!(
@@ -863,7 +880,7 @@ mod tests {
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_USER_NOTES,
             &json!({"acct": "@alice@remote.example", "limit": 5}).to_string(),
-            false,
+            None,
             Some("https://example.com"),
             api,
         )
@@ -917,7 +934,7 @@ mod tests {
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_USER_NOTES,
             &json!({"acct": "@alice@remote.example"}).to_string(),
-            false,
+            None,
             Some("https://example.com"),
             api,
         )
@@ -951,7 +968,7 @@ mod tests {
         execute_misskey_tool_call(
             MISSKEY_TOOL_USER_NOTES,
             &json!({"acct": "@alice@remote.example"}).to_string(),
-            false,
+            None,
             Some("https://example.com"),
             api,
         )
@@ -1006,7 +1023,7 @@ mod tests {
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_USER_NOTES,
             &json!({"userId": "u9"}).to_string(),
-            false,
+            None,
             Some("https://example.com"),
             api,
         )
@@ -1022,13 +1039,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_reaction_checks_live_provenance_and_binds_both_arguments() {
+        let external_content_seen = AtomicBool::new(false);
+        let calls = Mutex::new(Vec::new());
+        let request = "React to https://example.com/notes/n1 with 👍🏽";
+        for (external_seen, allowed, text, target, emoji, dispatched) in [
+            (false, true, "Find some notes", "n1", "👍", true),
+            (true, true, request, "n1", "👍", false),
+            (true, true, request, "n2", "👍🏽", false),
+            (true, true, request, "n1", "👍🏽", true),
+            (true, false, request, "n1", "👍🏽", false),
+            (true, true, "React to n1 with :wave:", "n1", ":wave:", true),
+            (true, true, "Look up n1 and :wave:", "n1", ":wave:", false),
+            (
+                true,
+                true,
+                "React to https://remote.example/notes/n1 with 👍🏽",
+                "n1",
+                "👍🏽",
+                false,
+            ),
+        ] {
+            let policy = allowed.then_some(LegacyReactionPolicy {
+                external_content_seen: &external_content_seen,
+                direct_user_text: text,
+            });
+            external_content_seen.store(external_seen, Ordering::SeqCst);
+            let result = execute_misskey_tool_call(
+                MISSKEY_TOOL_CREATE_REACTION,
+                &json!({"noteId": target, "emoji": emoji}).to_string(),
+                policy,
+                Some("https://example.com"),
+                |endpoint, args| {
+                    calls.lock().expect("lock").push((endpoint, args));
+                    async { Ok(Value::Null) }
+                },
+            )
+            .await;
+            let mut recorded = calls.lock().expect("lock");
+            if dispatched {
+                assert_eq!(result, "null");
+                assert_eq!(
+                    recorded.as_slice(),
+                    &[(
+                        "notes/reactions/create".to_string(),
+                        json!({"noteId": target, "reaction": emoji})
+                    )]
+                );
+            } else {
+                assert!(result.starts_with("Error:"));
+                assert!(recorded.is_empty());
+            }
+            recorded.clear();
+        }
+    }
+
+    #[tokio::test]
     async fn show_note_projects_dto_and_hides_restricted() {
         let public_api =
             move |_endpoint: String, _params: Value| async move { Ok(note("n1", "public")) };
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_SHOW_NOTE,
             &json!({"noteId": "n1"}).to_string(),
-            false,
+            None,
             Some("example.com"),
             public_api,
         )
@@ -1043,7 +1116,7 @@ mod tests {
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_SHOW_NOTE,
             &json!({"noteId": "n2"}).to_string(),
-            false,
+            None,
             Some("example.com"),
             restricted_api,
         )
@@ -1059,7 +1132,7 @@ mod tests {
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_SEARCH_NOTES,
             &json!({"query": "text"}).to_string(),
-            false,
+            None,
             Some("example.com"),
             api,
         )
@@ -1085,7 +1158,7 @@ mod tests {
         let out = execute_misskey_tool_call(
             MISSKEY_TOOL_SEARCH_USERS,
             &json!({"query": "alice"}).to_string(),
-            false,
+            None,
             Some("example.com"),
             api,
         )
