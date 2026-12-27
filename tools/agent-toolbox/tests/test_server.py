@@ -1106,6 +1106,34 @@ class HttpServerTest(unittest.TestCase):
         self.assertEqual(response.status, 404)
         self.assertEqual(response.getheader("Connection"), "close")
 
+    def test_mcp_request_headers(self) -> None:
+        host, port = self.server.server_address[:2]
+        for headers, expected_status in (
+            ({"Content-Type": "text/plain"}, 415),
+            ({}, 415),
+            ({"Content-Type": "application/json", "Origin": "https://example.test"}, 403),
+            ({"Content-Type": "application/json", "Origin": "null"}, 403),
+            ({"Content-Type": "Application/JSON; charset=utf-8"}, 200),
+        ):
+            with self.subTest(headers=headers):
+                connection = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    connection.request(
+                        "POST",
+                        "/mcp",
+                        body=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+                        headers=headers,
+                    )
+                    response = connection.getresponse()
+                    body = json.loads(response.read())
+                    self.assertEqual(response.status, expected_status)
+                    if expected_status == 200:
+                        self.assertEqual(body["result"]["serverInfo"]["name"], "agent-toolbox")
+                    else:
+                        self.assertEqual(response.getheader("Connection"), "close")
+                finally:
+                    connection.close()
+
     def test_jsonrpc_initialize_list_and_call_flow(self) -> None:
         status, init = self._post_json(
             {

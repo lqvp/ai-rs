@@ -1191,6 +1191,19 @@ class ToolboxHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
             return
 
+        # ブラウザからの呼び出しはサポートしない。null Origin も拒否する。
+        if "Origin" in self.headers:
+            self._send_json(403, {"error": "Origin is not allowed"})
+            return
+
+        content_types = self.headers.get_all("Content-Type", [])
+        if (
+            len(content_types) != 1
+            or content_types[0].split(";", 1)[0].strip().lower() != "application/json"
+        ):
+            self._send_json(415, {"error": "Content-Type must be application/json"})
+            return
+
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
