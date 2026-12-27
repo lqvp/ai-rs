@@ -142,7 +142,15 @@ impl ApiClient {
         self.force_non_public
     }
 
+    /// `extra` に投稿ポリシーが参照する `visibility` / `replyId` は指定できない。
     pub async fn create_note(&self, param: CreateNote) -> Result<Note, ApiError> {
+        for key in ["visibility", "replyId"] {
+            if param.extra.contains_key(key) {
+                return Err(ApiError::Other(format!(
+                    "notes/create: use the typed field for {key}, not extra"
+                )));
+            }
+        }
         let mut param = param;
         // リプライは元投稿の公開範囲を継承するため visibility を上書きしない (TS 版互換)
         if param.reply_id.is_none() && self.force_non_public {
@@ -329,4 +337,81 @@ fn backoff(attempt: u32, retry_after: Option<u64>) -> Duration {
     let base = 2u64.pow(attempt.min(5));
     let jitter = rand::random::<u64>() % 1000;
     Duration::from_millis(base * 500 + jitter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn create_note_rejects_policy_fields_in_extra_before_sending() {
+        let server = MockServer::start().await;
+        let api = ApiClient::new(&server.uri(), SecretString::from("test-token"), None)
+            .unwrap()
+            .with_posting_policy(true, None);
+        for key in ["visibility", "replyId"] {
+            let mut note = CreateNote::default();
+            note.extra.insert(key.to_string(), serde_json::Value::Null);
+            let result = api.create_note(note).await;
+            assert!(matches!(result, Err(ApiError::Other(message)) if message.contains(key)));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_note_preserves_posting_policy_and_extensions_on_the_wire() {
+        let server = MockServer::start().await;
+        let api = ApiClient::new(&server.uri(), SecretString::from("test-token"), None)
+            .unwrap()
+            .with_posting_policy(true, Some("followers".to_string()));
+
+        for (note, expected) in [
+            (
+                CreateNote {
+                    visibility: Some("public".to_string()),
+                    ..Default::default()
+                },
+                json!({"i": "test-token", "visibility": "home"}),
+            ),
+            (
+                CreateNote {
+                    reply_id: Some("parent".to_string()),
+                    visibility: Some("public".to_string()),
+                    ..Default::default()
+                },
+                json!({"i": "test-token", "replyId": "parent", "visibility": "public"}),
+            ),
+            (
+                CreateNote {
+                    reply_id: Some("parent".to_string()),
+                    ..Default::default()
+                },
+                json!({"i": "test-token", "replyId": "parent", "visibility": "followers"}),
+            ),
+            (
+                CreateNote {
+                    visibility: Some("specified".to_string()),
+                    extra: [("visibleUserIds".to_string(), json!(["recipient"]))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                json!({"i": "test-token", "visibility": "specified", "visibleUserIds": ["recipient"]}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/notes/create"))
+                .and(body_json(expected))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "createdNote": {"id": "new-note"}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(api.create_note(note).await.unwrap().id, "new-note");
+        }
+    }
 }
