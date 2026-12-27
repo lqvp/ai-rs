@@ -179,6 +179,7 @@ pub fn apply_post_reply_update(
     user_id: &str,
     is_chat: bool,
     is_empty_mention_invocation: bool,
+    external_content_seen: bool,
     system_note: Option<String>,
     now_ms: i64,
     api_url: &str,
@@ -195,6 +196,7 @@ pub fn apply_post_reply_update(
         },
         system_note,
         at: Some(now_ms),
+        external_content_seen: None,
     });
     history_items.push(ChatHistoryItem {
         role: "model".to_string(),
@@ -203,6 +205,7 @@ pub fn apply_post_reply_update(
         context_only: None,
         system_note: None,
         at: Some(now_ms),
+        external_content_seen: Some(external_content_seen),
     });
     while history_items.len() > DEFAULT_MAX_HISTORY_LENGTH {
         history_items.remove(0);

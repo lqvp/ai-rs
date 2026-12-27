@@ -400,6 +400,7 @@ pub(super) async fn run_wander_tick(
                 (false, true) => "follower",
                 (false, false) => "stranger",
             };
+            // タイムラインの note には isFavorited が含まれないため、
             // 既に行動したノートは acted_note_ids 側で除外する
             let can_renote = enable_renotes;
             let can_follow = enable_follows && !is_following;
@@ -1268,6 +1269,7 @@ pub(super) async fn run_wander_tick(
                                     context_only: None,
                                     at: Some(now_ms),
                                     system_note: None,
+                                    external_content_seen: None,
                                 },
                                 super::types::ChatHistoryItem {
                                     role: "model".to_string(),
@@ -1276,6 +1278,7 @@ pub(super) async fn run_wander_tick(
                                     context_only: None,
                                     at: Some(now_ms),
                                     system_note: None,
+                                    external_content_seen: None,
                                 },
                             ];
                             let mut snapshots = std::collections::HashMap::new();

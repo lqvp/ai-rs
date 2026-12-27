@@ -271,6 +271,7 @@ pub async fn fetch_quoted_note_context(
         context_only: Some(true),
         at: None,
         system_note: None,
+        external_content_seen: None,
     })
 }
 
