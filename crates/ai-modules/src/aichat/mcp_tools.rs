@@ -6,6 +6,7 @@
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -187,6 +188,7 @@ pub struct ConnectedMcpTool {
     pub input_schema: serde_json::Value,
     /// 1ターンあたりの呼び出し上限。`None` は無制限。
     pub max_calls_per_turn: Option<usize>,
+    allow_in_third_party_context: bool,
 }
 
 fn build_tool_description(
@@ -981,6 +983,7 @@ impl McpClientManager {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({})),
+                allow_in_third_party_context: config.allow_in_third_party_context == Some(true),
                 // 0 は無制限。未設定は従来の既定 4 回/ターン
                 max_calls_per_turn: match config.max_calls_per_turn {
                     Some(0) => None,
@@ -1036,6 +1039,7 @@ pub struct ConnectedMcpToolRuntime {
     pub tools: Vec<ConnectedMcpTool>,
     pub manager: Arc<McpClientManager>,
     calls_per_server: Mutex<HashMap<String, usize>>,
+    external_content_seen: Arc<AtomicBool>,
 }
 
 /// 成功後にツール一覧の再検出が必要な MCP ツールか
@@ -1044,9 +1048,14 @@ fn invalidates_discovery_after_call(original_name: &str) -> bool {
 }
 
 impl ConnectedMcpToolRuntime {
+    fn allows_current_context(&self, tool: &ConnectedMcpTool) -> bool {
+        tool.allow_in_third_party_context || !self.external_content_seen.load(Ordering::SeqCst)
+    }
+
     pub fn get_tool_specs(&self) -> Vec<OpenaiFunctionTool> {
         self.tools
             .iter()
+            .filter(|tool| self.allows_current_context(tool))
             .map(|tool| OpenaiFunctionTool {
                 r#type: "function".to_string(),
                 function: OpenaiFunctionToolDef {
@@ -1097,6 +1106,12 @@ impl ConnectedMcpToolRuntime {
 
         let call_count = {
             let mut counts = self.calls_per_server.lock().await;
+            if !self.allows_current_context(tool) {
+                return text_error(format!(
+                    "Error: MCP server \"{}\" is disabled in third-party context.",
+                    tool.server_name
+                ));
+            }
             let count = counts.entry(tool.server_name.clone()).or_insert(0);
             *count += 1;
             *count
@@ -1134,13 +1149,19 @@ pub async fn create_mcp_runtime(
     servers_config: &BTreeMap<String, McpServerConfig>,
     policy: &McpToolRuntimePolicy,
     manager: &Arc<McpClientManager>,
+    external_content_seen: Arc<AtomicBool>,
 ) -> ConnectedMcpToolRuntime {
+    let policy = McpToolRuntimePolicy {
+        is_master: policy.is_master,
+        has_third_party_context: policy.has_third_party_context
+            || external_content_seen.load(Ordering::SeqCst),
+    };
     let mut all_tools = Vec::new();
     for (name, config) in servers_config {
         if config.enabled == Some(false) {
             continue;
         }
-        if !server_allowed_for_policy(config, policy) {
+        if !server_allowed_for_policy(config, &policy) {
             continue;
         }
         match manager.discover(name, config).await {
@@ -1157,6 +1178,7 @@ pub async fn create_mcp_runtime(
         tools: all_tools,
         manager: manager.clone(),
         calls_per_server: Mutex::new(HashMap::new()),
+        external_content_seen,
     }
 }
 
@@ -1281,6 +1303,76 @@ mod tests {
         assert!(server_allowed_for_policy(&cfg, &master));
         assert!(!server_allowed_for_policy(&cfg, &non_master));
         assert!(!server_allowed_for_policy(&cfg, &third_party));
+    }
+
+    #[tokio::test]
+    async fn dispatch_honors_context_changes_after_discovery() {
+        let manager = Arc::new(McpClientManager::new());
+        let command = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    result = {
+        "initialize": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "test", "version": "0"}},
+        "tools/list": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]},
+        "tools/call": {"content": [{"type": "text", "text": "dispatched"}]},
+    }[req["method"]]
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"#;
+        let config = McpServerConfig {
+            transport_type: Some("stdio".to_string()),
+            command: Some("python3".to_string()),
+            args: Some(vec!["-c".to_string(), command.to_string()]),
+            ..Default::default()
+        };
+        let servers = BTreeMap::from([
+            ("restricted".to_string(), config.clone()),
+            (
+                "opted_in".to_string(),
+                McpServerConfig {
+                    allow_in_third_party_context: Some(true),
+                    ..config
+                },
+            ),
+        ]);
+        let provenance = Arc::new(AtomicBool::new(false));
+        let policy = McpToolRuntimePolicy {
+            is_master: true,
+            has_third_party_context: false,
+        };
+        let runtime = create_mcp_runtime(&servers, &policy, &manager, provenance.clone()).await;
+        let call_for = |server: &str| OpenaiToolCall {
+            id: "test".to_string(),
+            r#type: "function".to_string(),
+            function: super::super::types::OpenaiToolCallFunction {
+                name: expose_mcp_tool_name(server, "echo", &|_| false),
+                arguments: "{}".to_string(),
+            },
+        };
+        let restricted = call_for("restricted");
+        assert_eq!(runtime.get_tool_specs().len(), 2);
+        assert!(runtime
+            .execute(&restricted)
+            .await
+            .text
+            .contains("dispatched"));
+
+        provenance.store(true, Ordering::SeqCst);
+
+        assert!(runtime
+            .execute(&restricted)
+            .await
+            .text
+            .contains("disabled in third-party context"));
+        assert!(runtime
+            .execute(&call_for("opted_in"))
+            .await
+            .text
+            .contains("dispatched"));
+        let inherited = create_mcp_runtime(&servers, &policy, &manager, provenance).await;
+        assert!(!inherited.has_tool(&restricted.function.name));
+        assert_eq!(inherited.get_tool_specs().len(), 1);
     }
 
     #[test]

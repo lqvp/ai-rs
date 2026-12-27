@@ -62,6 +62,35 @@ const TITLES: &[&str] = &[
     "ｾﾝｾｲ",
 ];
 
+fn opponent_profile_link(display_name: Option<&str>, username: &str, server_host: &str) -> String {
+    // Misskey のユーザー名形式 (リモートでは途中の . と - も可)。
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !username.starts_with(is_word)
+        || !username.ends_with(is_word)
+        || !username
+            .chars()
+            .all(|c| is_word(c) || matches!(c, '.' | '-'))
+    {
+        return "対戦相手".to_string();
+    }
+
+    // MFM リンクのラベルを閉じたり、後続の構文を取り込んだりする名前は使わない。
+    let name = display_name
+        .filter(|name| {
+            !name.is_empty()
+                && !name.contains(['$', '<', '*', '[', ']', '`', '\\'])
+                && !name.contains("~~")
+                && !name.chars().any(char::is_control)
+        })
+        .unwrap_or(username);
+    let suffix = if TITLES.iter().any(|t| name.ends_with(t)) {
+        ""
+    } else {
+        "さん"
+    };
+    format!("?[{name}]({server_host}/@{username}){suffix}")
+}
+
 struct Session {
     game: Option<ReversiGame>,
     strength: i64,
@@ -89,16 +118,7 @@ impl Session {
 
     fn user_name(&self, server_host: &str) -> String {
         let user = self.user();
-        let mut name = user.name.clone().unwrap_or_else(|| user.username.clone());
-        if name.contains('$') || name.contains('<') || name.contains('*') {
-            name = user.username.clone();
-        }
-        let suffix = if TITLES.iter().any(|t| name.ends_with(t)) {
-            ""
-        } else {
-            "さん"
-        };
-        format!("?[{name}]({server_host}/@{}){suffix}", user.username)
+        opponent_profile_link(user.name.as_deref(), &user.username, server_host)
     }
 
     fn is_settai(&self) -> bool {
@@ -627,7 +647,30 @@ async fn post_note(
 #[cfg(test)]
 mod tests {
     use super::super::engine::{Game, Options, BLACK};
-    use super::{compute_sumi, compute_sumi_near, Session};
+    use super::{compute_sumi, compute_sumi_near, opponent_profile_link, Session};
+
+    #[test]
+    fn profile_link_falls_back_for_unsafe_labels() {
+        let host = "https://misskey.example";
+        for name in [Some("対局者]"), Some("[対局者"), Some("対局者\nさん"), None] {
+            assert_eq!(
+                opponent_profile_link(name, "player_1", host),
+                "?[player_1](https://misskey.example/@player_1)さん"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_link_preserves_safe_display_names_and_rejects_unsafe_usernames() {
+        let host = "https://misskey.example";
+        assert_eq!(
+            opponent_profile_link(Some("対局者 (白)さん"), "player-1.test", host),
+            "?[対局者 (白)さん](https://misskey.example/@player-1.test)"
+        );
+        for username in ["", "player)", "player/name", "player."] {
+            assert_eq!(opponent_profile_link(None, username, host), "対戦相手");
+        }
+    }
 
     fn std_game() -> Game {
         let map = vec![

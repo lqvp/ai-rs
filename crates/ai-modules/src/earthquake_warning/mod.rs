@@ -3021,10 +3021,7 @@ async fn run_shake_detection_loop(ctx: ModuleContext) {
     use kyoshin_detect::ShakeDetectionEngine;
 
     let mut engine = ShakeDetectionEngine::new();
-    let client = match ai_misskey::bundled_roots_client_builder()
-        .timeout(std::time::Duration::from_millis(2500))
-        .build()
-    {
+    let client = match kyoshin::ObservationClient::new() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "shake-detect: http client init failed");
@@ -3045,7 +3042,7 @@ async fn run_shake_detection_loop(ctx: ModuleContext) {
         if frame_key == last_frame_key {
             continue;
         }
-        let Some(frame) = kyoshin::fetch_intensity_map_at(&client, t).await else {
+        let Some(frame) = client.fetch_intensity_map_at(t).await else {
             continue;
         };
         last_frame_key = frame_key;

@@ -405,17 +405,28 @@ impl AffinityStore {
         AffinityEntry { score, ..base }
     }
 
-    pub async fn is_user_opted_out(&self, user_id: &str) -> bool {
-        let Ok(file) = self.store.load().await else {
-            return false;
-        };
-        file.users
-            .values()
-            .any(|e| e.user_id.as_deref() == Some(user_id) && e.opted_out == Some(true))
+    /// 同じスナップショットから対象 ID とその応答停止状態を取得する。
+    pub(super) async fn resolve_memory_subject(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(String, String, bool)>, String> {
+        let file = self
+            .store
+            .load_checked(|raw| Ok(normalize_affinity_file(raw)))
+            .await?;
+        Ok(
+            Self::resolve_user_reference_in(&file, reference).map(|(user_id, acct)| {
+                let opted_out = file.users.values().any(|entry| {
+                    entry.user_id.as_deref() == Some(user_id.as_str())
+                        && entry.opted_out == Some(true)
+                });
+                (user_id, acct, opted_out)
+            }),
+        )
     }
 
     /// acct/ID/ユーザー参照の解決 (TS resolveUserReference parity)
-    pub async fn resolve_user_reference(&self, reference: &str) -> Option<(String, String)> {
+    fn resolve_user_reference_in(file: &AffinityFile, reference: &str) -> Option<(String, String)> {
         let cleaned = reference
             .trim()
             .trim_matches('`')
@@ -424,8 +435,6 @@ impl AffinityStore {
         if cleaned.is_empty() {
             return None;
         }
-        let file = self.store.load().await.ok()?;
-
         let direct_id = cleaned.strip_prefix("id:").unwrap_or(&cleaned);
         let id_re = regex::Regex::new(r"^[a-z0-9][a-z0-9_-]{5,}$").unwrap();
         if id_re.is_match(direct_id) {
