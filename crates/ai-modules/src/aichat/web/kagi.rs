@@ -30,6 +30,14 @@ fn clamp_extract_count(value: Option<usize>) -> usize {
     value.unwrap_or(0).min(5)
 }
 
+/// TS `clientTimeoutMs(serverTimeoutSeconds)` の秒版:
+/// `min(max(ceil(server + 5) * 1000, 30000), 130000)`。
+/// Kagi API に渡す timeout より HTTP クライアント側を長く取り、応答待ちで
+/// 早めに切れないようにする。
+fn client_timeout_secs(server_timeout_seconds: Option<u64>) -> u64 {
+    server_timeout_seconds.map_or(KAGI_TIMEOUT_SECS, |s| (s + 5).clamp(30, 130))
+}
+
 fn truncate(value: &str, max: usize) -> String {
     if value.chars().count() > max {
         format!("{}...", crate::util::truncate_chars(value, max))
@@ -102,8 +110,7 @@ pub struct KagiSearchOptions {
 /// 検索 (TS kagiSearch parity — workflow別コレクション+interesting finds/news)
 pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
     let Some(api_key) = &options.api_key else {
-        return "Error: kagi search requires an apiKey (configure [integrations.kagi].apiKey)."
-            .to_string();
+        return "Error: kagi search requires an apiKey (configure [llm.kagi].apiKey).".to_string();
     };
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -150,9 +157,10 @@ pub async fn kagi_search(query: &str, options: &KagiSearchOptions) -> String {
         body["extract"] = extract;
     }
 
-    let timeout_secs = (options.timeout_seconds.unwrap_or(KAGI_TIMEOUT_SECS)
+    // TS parity: 検索+統合抽出のクライアント timeout は 130s 上限
+    let timeout_secs = (client_timeout_secs(options.timeout_seconds)
         + if extract_count > 0 {
-            options.extract_timeout_seconds.unwrap_or(KAGI_TIMEOUT_SECS)
+            client_timeout_secs(options.extract_timeout_seconds)
         } else {
             0
         })
@@ -329,8 +337,7 @@ pub struct KagiExtractOptions {
 /// 本文抽出 (TS kagiExtract parity — 複数URLのページ分割)
 pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> String {
     let Some(api_key) = &options.api_key else {
-        return "Error: kagi extract requires an apiKey (configure [integrations.kagi].apiKey)."
-            .to_string();
+        return "Error: kagi extract requires an apiKey (configure [llm.kagi].apiKey).".to_string();
     };
     if urls.is_empty() {
         return "Error: kagi extract requires at least one URL.".to_string();
@@ -354,7 +361,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
         body["timeout"] = serde_json::json!(timeout);
     }
 
-    let result = client(options.timeout_seconds.unwrap_or(KAGI_TIMEOUT_SECS) + 10)
+    let result = client(client_timeout_secs(options.timeout_seconds))
         .post(format!("{KAGI_V1_ENDPOINT}/extract"))
         .headers(v1_headers())
         .header("Authorization", v1_auth_header(api_key))
@@ -422,8 +429,7 @@ pub async fn kagi_extract(urls: &[String], options: &KagiExtractOptions) -> Stri
 /// legacy v0 FastGPT (TS parity — Kagi側が検索+回答生成)
 pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) -> String {
     let Some(api_key) = api_key else {
-        return "Error: kagi fastgpt requires an apiKey (configure [integrations.kagi].apiKey)."
-            .to_string();
+        return "Error: kagi fastgpt requires an apiKey (configure [llm.kagi].apiKey).".to_string();
     };
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -493,7 +499,7 @@ pub async fn kagi_fastgpt(query: &str, api_key: &Option<String>, cache: bool) ->
 /// 要約 (TS kagiSummarize parity)
 pub async fn kagi_summarize(url: &str, api_key: &Option<String>) -> String {
     let Some(api_key) = api_key else {
-        return "Error: kagi summarize requires an apiKey (configure [integrations.kagi].apiKey)."
+        return "Error: kagi summarize requires an apiKey (configure [llm.kagi].apiKey)."
             .to_string();
     };
     if !is_allowed_public_url(url) {
@@ -576,5 +582,13 @@ mod review_tests {
     fn response_error_ignores_empty_errors() {
         assert!(response_error(&serde_json::json!({"errors": []}), "search failed").is_none());
         assert!(response_error(&serde_json::json!({"errors": null}), "search failed").is_none());
+    }
+
+    #[test]
+    fn client_timeout_secs_matches_ts() {
+        assert_eq!(client_timeout_secs(None), 30);
+        assert_eq!(client_timeout_secs(Some(4)), 30);
+        assert_eq!(client_timeout_secs(Some(30)), 35);
+        assert_eq!(client_timeout_secs(Some(200)), 130);
     }
 }

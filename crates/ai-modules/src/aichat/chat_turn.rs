@@ -347,6 +347,9 @@ async fn build_capability_state(
 struct QuoteContext<'a> {
     present: bool,
     author: Option<&'a str>,
+    /// 合流バッチ内の先行メッセージの引用元に第三者のものが含まれるか。
+    /// 引用元の取得失敗や著者不明も第三者扱い (fail-closed) で true になる
+    extra_third_party: bool,
 }
 
 fn detect_memory_reference_and_third_party_context(
@@ -402,8 +405,10 @@ fn detect_memory_reference_and_third_party_context(
         .is_some_and(|author| is_own_or_user(Some(author)));
     // 今回の引用元の著者が取れなかった場合も第三者扱いのままにする (fail-closed)。
     // 履歴内の own 引用の有無で今回の引用の判定を打ち消さない。
-    let has_quoted_context =
-        has_third_party_quoted_context || (quote.present && !current_quote_is_own);
+    // 合流バッチ内の先行メッセージの引用元も同じ判定対象に含める
+    let has_quoted_context = has_third_party_quoted_context
+        || (quote.present && !current_quote_is_own)
+        || quote.extra_third_party;
     let has_third_party_history = history_items.iter().any(|item| {
         if item.role != "user" || item.context_only == Some(true) {
             return false;
@@ -419,6 +424,89 @@ fn detect_memory_reference_and_third_party_context(
     let has_third_party_context =
         has_third_party_reply_chain || has_quoted_context || has_third_party_history;
     (has_explicit_memory_reference, has_third_party_context)
+}
+
+/// 事前解決したセッションの生成中ターンを中断してよいかの判定。
+/// セッションロックはセッション共有だが、中断できるのはそのセッションの
+/// 所有者 (DM の相手 `chat_user_id` を含む) 本人の送信に限る。
+/// 別ユーザーの返信が所有者の生成を止めてしまわないようにする。
+fn can_abort_active_turn(
+    owner_user_id: Option<&str>,
+    chat_user_id: Option<&str>,
+    user_id: &str,
+) -> bool {
+    owner_user_id == Some(user_id) || chat_user_id == Some(user_id)
+}
+
+/// 連投合流バッチの直接入力から、最新メッセージ以外の id を集める。
+/// ソート・重複排除済み。
+fn extra_coalesced_message_ids<'a>(
+    message_ids: impl Iterator<Item = &'a str>,
+    latest_id: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = message_ids
+        .filter(|&id| id != latest_id)
+        .map(str::to_owned)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// 合流バッチ内の先行メッセージが引用している quote_id だけを集める。
+/// 最新メッセージの id と、既に第三者判定済みの最新 quote_id
+/// (`latest_quote_id`) は除外する。ソート・重複排除済み。
+/// 画像取得 (`fetch_quoted_note_files`) と著者判定 (第三者コンテキスト検出) の
+/// 両方に使う。
+fn extra_coalesced_quote_ids<'a>(
+    messages: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    latest_id: &str,
+    latest_quote_id: Option<&str>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for (_id, quote_id) in messages {
+        if let Some(q) = quote_id {
+            if q != latest_id && latest_quote_id != Some(q) {
+                ids.push(q.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// 連投 coalesce のセッションキー。送信者・返信先・宛先 (可視性+受信者) が
+/// すべて一致するメッセージだけを合流させる。送信者を含めないと、同じノートへの
+/// 別ユーザーの返信が合流して `latest_message` の user_id が権限判定・履歴を
+/// 誤って所有してしまう。
+fn coalesce_session_key(
+    user_id: &str,
+    reply_id: Option<&str>,
+    visibility: Option<&str>,
+    visible_user_ids: &[String],
+) -> String {
+    // 宛先はソートして正規化 — 順序差だけで別バッチにならないように
+    let mut ids: Vec<&str> = visible_user_ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let audience_key = format!("{}:{}", visibility.unwrap_or("dm"), ids.join(","));
+    format!(
+        "{}|{}|{}",
+        user_id,
+        reply_id.unwrap_or_default(),
+        audience_key
+    )
+}
+
+/// 確認待ち Misskey 操作の「実行」/「キャンセル」コマンドか。
+/// `consume_pending_confirmation` は trim 後の本文の完全一致で判定するため、
+/// 合流で本文が連結されるとコマンドとして認識されなくなる。
+/// この2語だけは合流させず即時に処理する。
+fn is_pending_confirmation_command(text: Option<&str>) -> bool {
+    let normalized = crate::util::extracted_text(text.unwrap_or(""));
+    let trimmed = normalized.trim();
+    trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
+        || trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
 }
 
 impl AichatModule {
@@ -444,11 +532,17 @@ impl AichatModule {
             .aichat_turn_coalesce()
             .and_then(|s| s.enabled)
             .unwrap_or(true)
-            && coalesce_window_check > 0;
+            && coalesce_window_check > 0
+            && !is_pending_confirmation_command(msg.text.as_deref());
         let mut msg_owned = msg.clone();
+        // 合流バッチのうち最新メッセージ以外の先行メッセージ id。
+        // 後のファイル取得ブロックで使うため coalesce ブロックの外へ持ち出す
+        let mut coalesced_extra_message_ids: Vec<String> = Vec::new();
+        // 合流バッチ内の先行メッセージの引用元 ID (第三者コンテキスト検出用)
+        let mut coalesced_extra_quote_ids: Vec<String> = Vec::new();
         if coalesce_enabled {
             let coalesce_cfg = super::turn_controller::CoalesceConfig {
-                // TS parity — デフォルトは 0 (無効)。config.aichat.conversation.coalesceWindowMs 相当
+                // TS parity — デフォルトは 0 (無効)。aichat.turnCoalesce.windowMs 相当
                 coalesce_window_ms: ctx
                     .runtime
                     .config
@@ -468,22 +562,14 @@ impl AichatModule {
                     .and_then(|s| s.max_abort_retries)
                     .unwrap_or(3) as u32,
             };
-            // 可視性/宛先が異なるメッセージは合流しない (SEC hardening —
-            // 宛先の異なるノートが混ざると内容が受信者外へ漏れる)
-            let audience_key = {
-                // 宛先はソートして正規化 — 順序差だけで別バッチにならないように
-                let mut ids = msg.visible_user_ids.clone();
-                ids.sort();
-                format!(
-                    "{}:{}",
-                    msg.visibility.as_deref().unwrap_or("dm"),
-                    ids.join(",")
-                )
-            };
-            let session_key = format!(
-                "{}|{}",
-                msg.reply_id.clone().unwrap_or_else(|| msg.user_id.clone()),
-                audience_key
+            // 可視性/宛先/送信者が異なるメッセージは合流しない (SEC hardening —
+            // 宛先の異なるノートが混ざると内容が受信者外へ漏れ、別ユーザーの返信が
+            // 混ざると latest_message の user_id が他人の権限で処理してしまう)
+            let session_key = coalesce_session_key(
+                &msg.user_id,
+                msg.reply_id.as_deref(),
+                msg.visibility.as_deref(),
+                &msg.visible_user_ids,
             );
             let batch = self
                 .turn_controller
@@ -539,6 +625,20 @@ impl AichatModule {
                         msg_owned.quote_id = Some(q);
                     }
                 }
+                // 先行メッセージの引用元も著者判定へ渡す (最新の引用だけを
+                // 見ると、別の人のノートを引用した先行発言が検出されない)
+                coalesced_extra_quote_ids = extra_coalesced_quote_ids(
+                    batch
+                        .messages
+                        .iter()
+                        .map(|m| (m.id.as_str(), m.quote_id.as_deref())),
+                    &msg_owned.id,
+                    msg_owned.quote_id.as_deref(),
+                );
+                coalesced_extra_message_ids = extra_coalesced_message_ids(
+                    batch.messages.iter().map(|m| m.id.as_str()),
+                    &msg_owned.id,
+                );
             }
         }
         let msg = &msg_owned;
@@ -558,7 +658,15 @@ impl AichatModule {
                 None
             }
         };
-        let result = self.process_chat_turn(ctx, msg, now_ms).await;
+        let result = self
+            .process_chat_turn(
+                ctx,
+                msg,
+                now_ms,
+                &coalesced_extra_message_ids,
+                &coalesced_extra_quote_ids,
+            )
+            .await;
         drop(in_flight_guard);
         result
     }
@@ -659,8 +767,6 @@ impl AichatModule {
         let note_id_for_exec = msg.id.clone();
         let is_chat_for_exec = msg.is_chat;
         let api_for_presence = ctx.runtime.api.clone();
-        let tool_gap_state_for_misskey = self.state.clone();
-        let tool_gap_config_for_misskey = ctx.runtime.config.clone();
         let misskey_exec = move |name: &str, arguments: &str| {
             let api = api_for_exec.clone();
             let name = name.to_string();
@@ -676,8 +782,6 @@ impl AichatModule {
             let note_id2 = note_id_for_exec.clone();
             let api2 = api_for_presence.clone();
             let server_host = server_host_for_exec.clone();
-            let tool_gap_state = tool_gap_state_for_misskey.clone();
-            let tool_gap_config = tool_gap_config_for_misskey.clone();
             let fut = async move {
                 // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
                 presence
@@ -742,13 +846,6 @@ impl AichatModule {
                             .await;
                     }
                 }
-                super::tool_gap_rfc::record_tool_gap(
-                    &tool_gap_state,
-                    &tool_gap_config,
-                    &name,
-                    &result,
-                )
-                .await;
                 result
             };
             Box::pin(fut)
@@ -778,14 +875,10 @@ impl AichatModule {
                 let store = store.clone();
                 let affinity = affinity.clone();
                 let sink = private_memory_sink.clone();
-                let tool_gap_state = self.state.clone();
-                let tool_gap_config = ctx.runtime.config.clone();
                 let closure_inner = move |name: &str, arguments: &str| {
                     let store = store.clone();
                     let affinity = affinity.clone();
                     let sink = sink.clone();
-                    let tool_gap_state = tool_gap_state.clone();
-                    let tool_gap_config = tool_gap_config.clone();
                     let name = name.to_string();
                     let arguments = arguments.to_string();
                     let fut = async move {
@@ -858,13 +951,6 @@ impl AichatModule {
                             now,
                         )
                         .await;
-                        super::tool_gap_rfc::record_tool_gap(
-                            &tool_gap_state,
-                            &tool_gap_config,
-                            &name,
-                            &result,
-                        )
-                        .await;
                         result
                     };
                     Box::pin(fut)
@@ -886,13 +972,11 @@ impl AichatModule {
         let subagent_ctx = ctx.clone();
         let subagent_msg = msg.clone();
         let subagent_state = self.state.clone();
-        let tool_gap_config_for_capability = ctx.runtime.config.clone();
         let capability_exec: Option<Box<CapExec>> = capability_state.as_ref().map(|rt| {
             let rt = rt.clone();
             let subagent_ctx = subagent_ctx.clone();
             let subagent_msg = subagent_msg.clone();
             let subagent_state = subagent_state.clone();
-            let tool_gap_config = tool_gap_config_for_capability.clone();
             Box::new(move |name: &str, args: &str| {
                 let rt = rt.clone();
                 let name = name.to_string();
@@ -900,7 +984,6 @@ impl AichatModule {
                 let subagent_ctx = subagent_ctx.clone();
                 let subagent_msg = subagent_msg.clone();
                 let subagent_state = subagent_state.clone();
-                let tool_gap_config = tool_gap_config.clone();
                 Box::pin(async move {
                     let result = if name == super::subagent::SUBAGENT_TOOL_START {
                         super::subagent::start_subagent(
@@ -913,13 +996,6 @@ impl AichatModule {
                     } else {
                         rt.execute(&name, &args).await
                     };
-                    super::tool_gap_rfc::record_tool_gap(
-                        &subagent_state,
-                        &tool_gap_config,
-                        &name,
-                        &result,
-                    )
-                    .await;
                     result
                 })
                     as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'static>>
@@ -1121,6 +1197,8 @@ impl AichatModule {
         ctx: &ModuleContext,
         msg: &Message,
         now_ms: i64,
+        coalesced_extra_message_ids: &[String],
+        coalesced_extra_quote_ids: &[String],
     ) -> anyhow::Result<MentionResult> {
         // セッションロック (TS parity — 同一セッションの並行ターンを直列化し、
         // history の read-modify-write 競合を防ぐ)。
@@ -1184,7 +1262,16 @@ impl AichatModule {
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && abort_gate_window > 0;
-        if interrupted_by_active_turn && abort_gate_enabled {
+        // 中断できるのは事前解決したセッションの所有者本人だけ。
+        // 別ユーザーはロック待ち/分岐へ進むが、所有者の生成は止めない
+        let abort_owner_matches = pre_session.as_ref().is_some_and(|s| {
+            can_abort_active_turn(
+                s.owner_user_id.as_deref(),
+                s.chat_user_id.as_deref(),
+                &msg.user_id,
+            )
+        });
+        if interrupted_by_active_turn && abort_gate_enabled && abort_owner_matches {
             let max_abort_retries = ctx
                 .runtime
                 .config
@@ -1195,7 +1282,7 @@ impl AichatModule {
                 == super::turn_controller::TurnPhase::Generating
             {
                 self.turn_controller
-                    .try_abort_generating(&turn_key, max_abort_retries)
+                    .try_abort_generating(&turn_key, max_abort_retries, &msg.user_id)
                     .await;
             }
         }
@@ -1491,6 +1578,23 @@ impl AichatModule {
         // 第三者コンテキスト判定 (TS hasThirdPartyContext parity) —
         // 引用/返信チェーン/履歴に他人の発言が混ざる場合は攻撃面になるため
         // memory ツールとリアクションツールを無効化する
+        // 合流バッチ内の先行メッセージの引用元は履歴には入れず、著者だけを
+        // 第三者判定に使う (画像は coalesced_extra_quote_ids 経由で取得する)。
+        // 取得失敗や著者不明は第三者扱い (fail-closed)。
+        let mut coalesced_extra_third_party = false;
+        for quote_id in coalesced_extra_quote_ids {
+            let author = super::note_context::fetch_quoted_note_context(&ctx.runtime.api, quote_id)
+                .await
+                .and_then(|item| item.speaker_user_id);
+            let is_self =
+                ctx.runtime.self_user_id.as_deref().is_some_and(|self_id| {
+                    !self_id.is_empty() && author.as_deref() == Some(self_id)
+                });
+            if !is_self && author.as_deref() != Some(msg.user_id.as_str()) {
+                coalesced_extra_third_party = true;
+                break;
+            }
+        }
         let (has_explicit_memory_reference, has_third_party_context) =
             detect_memory_reference_and_third_party_context(
                 prep.ai_chat.history.as_deref().unwrap_or(&[]),
@@ -1501,6 +1605,7 @@ impl AichatModule {
                 QuoteContext {
                     present: msg.quote_id.is_some(),
                     author: current_quote_author.as_deref(),
+                    extra_third_party: coalesced_extra_third_party,
                 },
                 ctx.runtime.self_user_id.as_deref().unwrap_or(""),
             );
@@ -1600,17 +1705,11 @@ impl AichatModule {
             mcp_runtime: {
                 // MCP ランタイム構築 (TS parity — サーバー設定がある場合のみ。
                 // discovery はマネージャでキャッシュされる)
-                let servers: Option<
-                    std::collections::HashMap<String, super::mcp_tools::McpServerConfig>,
-                > = ctx
+                let servers = ctx
                     .runtime
                     .config
                     .aichat_tools()
-                    .and_then(|s| s.mcp_servers.clone())
-                    .and_then(|v| {
-                        let j = serde_json::to_value(v).ok()?;
-                        serde_json::from_value(j).ok()
-                    });
+                    .and_then(|s| s.mcp_servers.clone());
                 match servers {
                     Some(map) if !map.is_empty() => {
                         let policy = super::mcp_tools::McpToolRuntimePolicy {
@@ -1679,12 +1778,49 @@ impl AichatModule {
         } else {
             super::media::fetch_note_files(&ctx.runtime.api, &msg.id, true).await
         };
-        // 引用元の画像も添付 (TS quotedFiles parity)
+        // バッチ内の直接入力は引用と重なっても直接入力として一度だけ取得する。
+        let is_prior_input = |id: &String| coalesced_extra_message_ids.binary_search(id).is_ok();
         if let Some(quote_id) = &msg.quote_id {
-            if quote_id != &msg.id {
+            if quote_id != &msg.id && !is_prior_input(quote_id) {
                 let mut quoted =
-                    super::media::fetch_note_files(&ctx.runtime.api, quote_id, true).await;
+                    super::media::fetch_quoted_note_files(&ctx.runtime.api, quote_id, true).await;
                 files.append(&mut quoted);
+            }
+        }
+        // 先行メッセージとその引用元で、追加画像の枠を共有する。
+        if !msg.is_chat {
+            const MAX_COALESCED_EXTRA_FILES: usize = 8;
+            let mut remaining = MAX_COALESCED_EXTRA_FILES;
+            for extra_id in coalesced_extra_message_ids {
+                if remaining == 0 {
+                    break;
+                }
+                let mut extra = super::media::fetch_note_files_with_limit(
+                    &ctx.runtime.api,
+                    extra_id,
+                    true,
+                    remaining,
+                )
+                .await;
+                remaining -= extra.len();
+                files.append(&mut extra);
+            }
+            for quote_id in coalesced_extra_quote_ids
+                .iter()
+                .filter(|id| !is_prior_input(id))
+            {
+                if remaining == 0 {
+                    break;
+                }
+                let mut extra = super::media::fetch_quoted_note_files_with_limit(
+                    &ctx.runtime.api,
+                    quote_id,
+                    true,
+                    remaining,
+                )
+                .await;
+                remaining -= extra.len();
+                files.append(&mut extra);
             }
         }
 
@@ -1710,7 +1846,10 @@ impl AichatModule {
         }
 
         // 生成フェーズ開始 (TS parity — 中断可能にするためキャンセルトークンを発行)
-        let cancel_token = self.turn_controller.begin_generation(&turn_key).await;
+        let cancel_token = self
+            .turn_controller
+            .begin_generation(&turn_key, &msg.user_id)
+            .await;
         let gen_future = gen_text_by_openai_detailed(
             ctx,
             &prep.ai_chat,
@@ -1741,6 +1880,15 @@ impl AichatModule {
             self.turn_controller
                 .finish_generation(&turn_key, false)
                 .await;
+            // 生成中に登録された確認待ち操作は、確認ノートを投稿できず
+            // 未紐付けのまま残ると後続の操作登録も拒否するため破棄する
+            let pending_store = {
+                let guard = self.state.lock().await;
+                guard.as_ref().map(|st| st.pending_confirmations.clone())
+            };
+            if let Some(store) = pending_store {
+                store.remove_unbound_for_source(&msg.user_id, &msg.id).await;
+            }
             let call = super::step2_audit::build_presence_api_call(ctx.runtime.api.clone());
             presence_signaler
                 .clear_presence_reaction(&msg.id, &call)
@@ -2030,7 +2178,11 @@ impl AichatModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_memory_reference_and_third_party_context, QuoteContext};
+    use super::{
+        can_abort_active_turn, coalesce_session_key,
+        detect_memory_reference_and_third_party_context, extra_coalesced_message_ids,
+        extra_coalesced_quote_ids, is_pending_confirmation_command, QuoteContext,
+    };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
 
@@ -2055,6 +2207,29 @@ mod tests {
             QuoteContext {
                 present: quote_present,
                 author: quote_author,
+                extra_third_party: false,
+            },
+            "bot-1",
+        )
+        .1
+    }
+
+    fn detect_with_extra(
+        items: &[ChatHistoryItem],
+        quote_present: bool,
+        quote_author: Option<&str>,
+        extra_third_party: bool,
+    ) -> bool {
+        detect_memory_reference_and_third_party_context(
+            items,
+            "これできた？",
+            None,
+            "user-1",
+            false,
+            QuoteContext {
+                present: quote_present,
+                author: quote_author,
+                extra_third_party,
             },
             "bot-1",
         )
@@ -2093,5 +2268,114 @@ mod tests {
             true,
             Some("other-user")
         ));
+    }
+
+    #[test]
+    fn extra_third_party_quote_sets_third_party_context() {
+        // 最新の引用は自分のものでも、合流バッチ内の先行メッセージが
+        // 第三者のノートを引用していれば第三者コンテキストとして検出する
+        assert!(detect_with_extra(&[], true, Some("bot-1"), true));
+        assert!(detect_with_extra(&[], false, None, true));
+        assert!(!detect_with_extra(&[], true, Some("bot-1"), false));
+        assert!(!detect_with_extra(&[], false, None, false));
+    }
+
+    #[test]
+    fn extra_quotes_owned_by_self_or_bot_are_not_third_party() {
+        // 追加引用の著者がすべて自分自身 / bot なら extra_third_party は false
+        let authors = [Some("user-1".to_string()), Some("bot-1".to_string())];
+        let extra_third_party = authors.iter().any(|author| {
+            !author
+                .as_deref()
+                .is_some_and(|a| a == "user-1" || a == "bot-1")
+        });
+        assert!(!extra_third_party);
+        assert!(!detect_with_extra(&[], false, None, extra_third_party));
+        // 第三者の著者が1つでも混ざれば true
+        let authors = [Some("user-1".to_string()), Some("other-user".to_string())];
+        let extra_third_party = authors.iter().any(|author| {
+            !author
+                .as_deref()
+                .is_some_and(|a| a == "user-1" || a == "bot-1")
+        });
+        assert!(extra_third_party);
+        assert!(detect_with_extra(&[], false, None, extra_third_party));
+    }
+
+    #[test]
+    fn extra_coalesced_quote_ids_excludes_latest_and_dedupes() {
+        let messages = [("n1", Some("q1")), ("n2", Some("q2")), ("n3", Some("q2"))];
+        let ids =
+            extra_coalesced_quote_ids(messages.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["q1"]);
+
+        // 重複する quote は1つにまとめ、最新 id を引用している場合も除外する
+        let dup = [("n1", Some("q1")), ("n2", Some("q1")), ("n3", Some("n3"))];
+        let ids = extra_coalesced_quote_ids(dup.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, vec!["q1"]);
+
+        // 最新メッセージの quote_id と一致する先行 quote は除外する
+        let same = [("n1", Some("q2")), ("n2", None), ("n3", Some("q2"))];
+        let ids = extra_coalesced_quote_ids(same.iter().map(|(id, q)| (*id, *q)), "n3", Some("q2"));
+        assert_eq!(ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn pending_confirmation_command_matches_only_exact_text() {
+        assert!(is_pending_confirmation_command(Some("実行")));
+        assert!(is_pending_confirmation_command(Some("キャンセル")));
+        assert!(is_pending_confirmation_command(Some("  実行  ")));
+        assert!(is_pending_confirmation_command(Some("@bot 実行")));
+        assert!(!is_pending_confirmation_command(Some("実行して")));
+        assert!(!is_pending_confirmation_command(Some("キャンセルします")));
+        assert!(!is_pending_confirmation_command(Some("")));
+        assert!(!is_pending_confirmation_command(None));
+    }
+
+    #[test]
+    fn coalesce_key_same_user_same_reply_and_audience_is_equal() {
+        let ids = vec!["u-2".to_string(), "u-3".to_string()];
+        let a = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &ids);
+        let b = coalesce_session_key(
+            "u-1",
+            Some("note-1"),
+            Some("specified"),
+            &["u-3".to_string(), "u-2".to_string()],
+        );
+        assert_eq!(a, b, "宛先の順序差だけでは別キーにしない");
+    }
+
+    #[test]
+    fn coalesce_key_different_users_with_same_reply_and_audience_differ() {
+        let ids = vec!["u-2".to_string()];
+        let a = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &ids);
+        let b = coalesce_session_key("u-2", Some("note-1"), Some("specified"), &ids);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn coalesce_key_same_user_different_audience_differs() {
+        let a = coalesce_session_key("u-1", Some("note-1"), Some("public"), &[]);
+        let b = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &[]);
+        assert_ne!(a, b);
+        let c = coalesce_session_key("u-1", Some("note-1"), Some("public"), &["u-2".to_string()]);
+        let d = coalesce_session_key("u-1", Some("note-1"), Some("public"), &[]);
+        assert_ne!(c, d);
+    }
+
+    #[test]
+    fn can_abort_active_turn_only_for_session_owner_or_chat_user() {
+        assert!(can_abort_active_turn(Some("u-1"), None, "u-1"));
+        assert!(can_abort_active_turn(None, Some("u-1"), "u-1"));
+        assert!(can_abort_active_turn(Some("u-1"), Some("u-2"), "u-1"));
+        assert!(!can_abort_active_turn(Some("u-1"), None, "u-2"));
+        assert!(!can_abort_active_turn(None, None, "u-1"));
+        assert!(!can_abort_active_turn(Some("u-1"), Some("u-2"), "u-3"));
+    }
+
+    #[test]
+    fn extra_coalesced_message_ids_excludes_latest_and_dedupes() {
+        let ids = extra_coalesced_message_ids(["n2", "n1", "n2", "n3"].into_iter(), "n3");
+        assert_eq!(ids, vec!["n1", "n2"]);
     }
 }

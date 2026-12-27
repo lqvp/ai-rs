@@ -1,6 +1,6 @@
 //! tools.ts の移植。LLM ツールの spec 構築と実行ディスパッチ。
-//! config の integrations セクションは段階的厳格化のため toml::Value から読む
-//! (TS config.integrations.exa/kagi parity)。
+//! config の integrations セクションは `llm.exa` / `llm.kagi` の型付き
+//! セクションから読む (TS config.integrations.exa/kagi parity)。
 
 use super::constants::{
     EXA_TOOL_READ, EXA_TOOL_SEARCH, KAGI_TOOL_FASTGPT, KAGI_TOOL_READ, KAGI_TOOL_SEARCH,
@@ -40,30 +40,6 @@ fn object_tool(
     }
 }
 
-fn bool_at(value: &toml::Value, keys: &[&str]) -> Option<bool> {
-    let mut cur = value;
-    for key in keys {
-        cur = cur.get(*key)?;
-    }
-    cur.as_bool()
-}
-
-fn string_at(value: &toml::Value, keys: &[&str]) -> Option<String> {
-    let mut cur = value;
-    for key in keys {
-        cur = cur.get(*key)?;
-    }
-    cur.as_str().map(std::string::ToString::to_string)
-}
-
-fn int_at(value: &toml::Value, keys: &[&str]) -> Option<i64> {
-    let mut cur = value;
-    for key in keys {
-        cur = cur.get(*key)?;
-    }
-    cur.as_integer()
-}
-
 pub struct IntegrationConfig {
     pub exa_enabled: bool,
     pub exa_api_key: Option<String>,
@@ -79,49 +55,79 @@ pub struct IntegrationConfig {
     pub kagi_summarizer_enabled: bool,
     pub kagi_fastgpt_cache: bool,
     pub kagi_search_max_results: Option<usize>,
+    pub kagi_search_workflow: Option<String>,
+    pub kagi_search_extract_count: Option<usize>,
+    pub kagi_search_extract_max_characters: Option<usize>,
+    pub kagi_search_timeout_seconds: Option<u64>,
+    pub kagi_search_extract_timeout_seconds: Option<u64>,
     pub kagi_read_max_characters: Option<usize>,
     pub kagi_read_max_total_characters: Option<usize>,
     pub kagi_read_timeout_seconds: Option<u64>,
 }
 
 impl IntegrationConfig {
-    /// config.integrations (toml::Value) から読む (TS parity — enabled 既定値の扱いまで同一)
-    /// 型付き LlmSection からの構築 — extra flatten のキー (exa/kagi) を
-    /// 含めてシリアライズし直すため従来と同じ探索ができる
+    /// 型付き `llm.exa` / `llm.kagi` セクションから構築する
+    /// (TS parity — enabled 既定値の扱いまで同一)
     pub fn from_llm_section(section: Option<&ai_config::LlmSection>) -> Self {
-        let value = section.and_then(|s| toml::Value::try_from(s.clone()).ok());
-        Self::from_toml(value.as_ref())
-    }
-
-    pub fn from_toml(integrations: Option<&toml::Value>) -> Self {
-        let empty = toml::Value::Table(toml::map::Map::new());
-        let root = integrations.unwrap_or(&empty);
+        let exa = section.and_then(|s| s.exa.as_ref());
+        let kagi = section.and_then(|s| s.kagi.as_ref());
+        let exa_search = exa.and_then(|e| e.search.as_ref());
+        let exa_read = exa.and_then(|e| e.read.as_ref());
+        let kagi_search = kagi.and_then(|k| k.search.as_ref());
+        let kagi_read = kagi.and_then(|k| k.read.as_ref());
+        let kagi_fastgpt = kagi.and_then(|k| k.fastgpt.as_ref());
+        let kagi_summarizer = kagi.and_then(|k| k.summarizer.as_ref());
         Self {
-            exa_enabled: bool_at(root, &["exa", "enabled"]).unwrap_or(false),
-            exa_api_key: string_at(root, &["exa", "apiKey"]),
-            exa_search_enabled: bool_at(root, &["exa", "search", "enabled"]).unwrap_or(true),
-            exa_read_enabled: bool_at(root, &["exa", "read", "enabled"]).unwrap_or(true),
-            exa_search_max_results: int_at(root, &["exa", "search", "maxResults"])
-                .map(|v| v as usize),
-            exa_read_max_characters: int_at(root, &["exa", "read", "maxCharacters"])
-                .map(|v| v as usize),
-            kagi_enabled: bool_at(root, &["kagi", "enabled"]).unwrap_or(false),
-            kagi_api_key: string_at(root, &["kagi", "apiKey"]),
-            kagi_search_enabled: bool_at(root, &["kagi", "search", "enabled"]).unwrap_or(true),
-            kagi_read_enabled: bool_at(root, &["kagi", "read", "enabled"]).unwrap_or(true),
-            kagi_fastgpt_enabled: bool_at(root, &["kagi", "fastgpt", "enabled"]).unwrap_or(false),
-            kagi_summarizer_enabled: bool_at(root, &["kagi", "summarizer", "enabled"])
-                .unwrap_or(false),
-            kagi_fastgpt_cache: bool_at(root, &["kagi", "fastgpt", "cache"]).unwrap_or(true),
-            kagi_search_max_results: int_at(root, &["kagi", "search", "maxResults"])
-                .map(|v| v as usize),
-            kagi_read_max_characters: int_at(root, &["kagi", "read", "maxCharacters"])
-                .map(|v| v as usize),
-            kagi_read_max_total_characters: int_at(root, &["kagi", "read", "maxTotalCharacters"])
-                .map(|v| v as usize),
-            kagi_read_timeout_seconds: int_at(root, &["kagi", "read", "timeoutSeconds"])
-                .map(|v| v as u64),
+            exa_enabled: exa.and_then(|e| e.enabled).unwrap_or(false),
+            exa_api_key: exa.and_then(|e| e.api_key.clone()),
+            exa_search_enabled: exa_search.and_then(|s| s.enabled).unwrap_or(true),
+            exa_read_enabled: exa_read.and_then(|r| r.enabled).unwrap_or(true),
+            exa_search_max_results: exa_search.and_then(|s| s.max_results),
+            exa_read_max_characters: exa_read.and_then(|r| r.max_characters),
+            kagi_enabled: kagi.and_then(|k| k.enabled).unwrap_or(false),
+            kagi_api_key: kagi.and_then(|k| k.api_key.clone()),
+            kagi_search_enabled: kagi_search.and_then(|s| s.enabled).unwrap_or(true),
+            kagi_read_enabled: kagi_read.and_then(|r| r.enabled).unwrap_or(true),
+            kagi_fastgpt_enabled: kagi_fastgpt.and_then(|f| f.enabled).unwrap_or(false),
+            kagi_summarizer_enabled: kagi_summarizer.and_then(|s| s.enabled).unwrap_or(false),
+            kagi_fastgpt_cache: kagi_fastgpt.and_then(|f| f.cache).unwrap_or(true),
+            kagi_search_max_results: kagi_search.and_then(|s| s.max_results),
+            kagi_search_workflow: kagi_search
+                .and_then(|s| s.workflow)
+                .map(|w| w.as_str().to_string()),
+            kagi_search_extract_count: kagi_search.and_then(|s| s.extract_count),
+            kagi_search_extract_max_characters: kagi_search.and_then(|s| s.extract_max_characters),
+            kagi_search_timeout_seconds: kagi_search.and_then(|s| s.timeout_seconds),
+            kagi_search_extract_timeout_seconds: kagi_search
+                .and_then(|s| s.extract_timeout_seconds),
+            kagi_read_max_characters: kagi_read.and_then(|r| r.max_characters),
+            kagi_read_max_total_characters: kagi_read.and_then(|r| r.max_total_characters),
+            kagi_read_timeout_seconds: kagi_read.and_then(|r| r.timeout_seconds),
         }
+    }
+}
+
+/// kagi_search のオプションを config とツール引数から組み立てる。
+/// `extractCount` 引数があれば config の extractCount を上書きする。
+fn kagi_search_options(
+    integrations: &IntegrationConfig,
+    args: &serde_json::Value,
+) -> KagiSearchOptions {
+    KagiSearchOptions {
+        api_key: integrations.kagi_api_key.clone(),
+        max_results: integrations.kagi_search_max_results,
+        workflow: integrations.kagi_search_workflow.clone(),
+        lens_id: None,
+        region: None,
+        safe_search: None,
+        extract_count: args
+            .get("extractCount")
+            .and_then(serde_json::Value::as_u64)
+            .map(|c| c as usize)
+            .or(integrations.kagi_search_extract_count),
+        extract_max_characters: integrations.kagi_search_extract_max_characters,
+        timeout_seconds: integrations.kagi_search_timeout_seconds,
+        extract_timeout_seconds: integrations.kagi_search_extract_timeout_seconds,
     }
 }
 
@@ -315,8 +321,7 @@ pub async fn execute_web_tool_call(
                 return "Error: exa_search requires a non-empty \"query\" string.".to_string();
             }
             if integrations.exa_api_key.is_none() {
-                return "Error: exa apiKey is not configured (set [integrations.exa].apiKey)."
-                    .to_string();
+                return "Error: exa apiKey is not configured (set [llm.exa].apiKey).".to_string();
             }
             exa_search(
                 query,
@@ -335,8 +340,7 @@ pub async fn execute_web_tool_call(
                 return "Error: exa_read requires a non-empty \"url\" string.".to_string();
             }
             if integrations.exa_api_key.is_none() {
-                return "Error: exa apiKey is not configured (set [integrations.exa].apiKey)."
-                    .to_string();
+                return "Error: exa apiKey is not configured (set [llm.exa].apiKey).".to_string();
             }
             // webContext 利用時は全文キャッシュのため大きく取る (TS parity — 100_000)
             let max_chars = if web_context.is_some() {
@@ -356,28 +360,9 @@ pub async fn execute_web_tool_call(
                 return "Error: kagi_search requires a non-empty \"query\" string.".to_string();
             }
             if integrations.kagi_api_key.is_none() {
-                return "Error: kagi apiKey is not configured (set [integrations.kagi].apiKey)."
-                    .to_string();
+                return "Error: kagi apiKey is not configured (set [llm.kagi].apiKey).".to_string();
             }
-            kagi_search(
-                query,
-                &KagiSearchOptions {
-                    api_key: integrations.kagi_api_key.clone(),
-                    max_results: integrations.kagi_search_max_results,
-                    workflow: None,
-                    lens_id: None,
-                    region: None,
-                    safe_search: None,
-                    extract_count: args
-                        .get("extractCount")
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|c| c as usize),
-                    extract_max_characters: None,
-                    timeout_seconds: None,
-                    extract_timeout_seconds: None,
-                },
-            )
-            .await
+            kagi_search(query, &kagi_search_options(integrations, &args)).await
         }
         KAGI_TOOL_READ => {
             let mut urls: Vec<String> = Vec::new();
@@ -396,8 +381,7 @@ pub async fn execute_web_tool_call(
                     .to_string();
             }
             if integrations.kagi_api_key.is_none() {
-                return "Error: kagi apiKey is not configured (set [integrations.kagi].apiKey)."
-                    .to_string();
+                return "Error: kagi apiKey is not configured (set [llm.kagi].apiKey).".to_string();
             }
             if !integrations.kagi_read_enabled {
                 return "Error: kagi read is disabled by configuration.".to_string();
@@ -479,4 +463,53 @@ pub fn is_misskey_tool(name: &str) -> bool {
 
 pub fn is_memory_tool(name: &str) -> bool {
     name == MEMORY_TOOL_SEARCH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_integrations() -> IntegrationConfig {
+        IntegrationConfig {
+            exa_enabled: false,
+            exa_api_key: None,
+            exa_search_enabled: true,
+            exa_read_enabled: true,
+            exa_search_max_results: None,
+            exa_read_max_characters: None,
+            kagi_enabled: true,
+            kagi_api_key: Some("kagi-key".to_string()),
+            kagi_search_enabled: true,
+            kagi_read_enabled: true,
+            kagi_fastgpt_enabled: false,
+            kagi_summarizer_enabled: false,
+            kagi_fastgpt_cache: true,
+            kagi_search_max_results: Some(10),
+            kagi_search_workflow: Some("search".to_string()),
+            kagi_search_extract_count: Some(3),
+            kagi_search_extract_max_characters: Some(4000),
+            kagi_search_timeout_seconds: Some(4),
+            kagi_search_extract_timeout_seconds: Some(4),
+            kagi_read_max_characters: None,
+            kagi_read_max_total_characters: None,
+            kagi_read_timeout_seconds: None,
+        }
+    }
+
+    #[test]
+    fn kagi_search_options_use_config_and_arg_override() {
+        let integrations = test_integrations();
+        let options = kagi_search_options(&integrations, &serde_json::json!({"query": "x"}));
+        assert_eq!(options.workflow.as_deref(), Some("search"));
+        assert_eq!(options.extract_count, Some(3));
+        assert_eq!(options.extract_max_characters, Some(4000));
+        assert_eq!(options.timeout_seconds, Some(4));
+        assert_eq!(options.extract_timeout_seconds, Some(4));
+
+        let options = kagi_search_options(
+            &integrations,
+            &serde_json::json!({"query": "x", "extractCount": 5}),
+        );
+        assert_eq!(options.extract_count, Some(5));
+    }
 }

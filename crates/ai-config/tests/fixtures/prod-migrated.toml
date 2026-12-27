@@ -1,0 +1,300 @@
+# 移行後の本番 config.toml 相当の fixture (テスト専用)。
+# 本番の config.toml の構造を保ちつつ、秘密値 (トークン・API キー・DSN) と
+# ${env:...} 参照はすべてダミー値に置き換えている (テストが環境変数に依存しないように)。
+# prod_migrated_config_parses が strict スキーマでパースできることを保証する。
+
+[server]
+host = "https://misskey.example.com"
+internalHost = "http://host.docker.internal:3123"
+
+[bot]
+token = "dummy-misskey-token"
+names = ["ツナ", "三須木"]
+master = "master-user"
+masterUserId = "dummy-master-user-id"
+memoryDir = "."
+
+[features]
+noting = false
+keyword = true
+chart = false
+reversi = true
+timeSignal = true
+serverMonitoring = true
+checkEmojis = true
+checkEmojisAtOnce = true
+maze = false
+poll = false
+
+[posting]
+forceNonPublic = false
+defaultVisibility = "public"
+
+[follow]
+allowedHosts = []
+excludeInstances = [
+  "feeels.example",
+  "hoto.example",
+  "*.rumiserver.example",
+  "submarin.example",
+  "*.kitazawa.example",
+  "*.n1l.example",
+  "misskey.example.net",
+  "best-friends.example",
+  "focalorus.example",
+  "misaki-chan.example",
+  "sushi.example",
+  "virtualsinger.example",
+  "*.ilnk.example",
+  "daepi.example",
+  "*.mkhost.example",
+  "misskey.example.org",
+  "lirisia.example",
+  "mkkey.example",
+  "*.c-cha.example",
+  "*.xsns.example",
+  "*.mashiro.example",
+  "*.copi.example",
+]
+
+[weather]
+place = "群馬県"
+postHour = 7
+
+[llm.openai]
+apiKey = "dummy-openai-api-key"
+baseUrl = "https://api.openai.example/v1"
+model = "gpt-4o-mini"
+temperature = 0.85
+maxTokens = 4096
+timeoutMs = 180000
+
+[llm.exa]
+enabled = false
+apiKey = "dummy-exa-api-key"
+
+  [llm.exa.search]
+  enabled = true
+  maxResults = 5
+
+  [llm.exa.read]
+  enabled = true
+  maxCharacters = 4000
+
+[llm.kagi]
+enabled = true
+apiKey = "dummy-kagi-api-key"
+
+  [llm.kagi.search]
+  enabled = true
+  maxResults = 10
+  workflow = "search"
+  timeoutSeconds = 4
+  extractCount = 3
+  extractTimeoutSeconds = 4
+  extractMaxCharacters = 4000
+
+  [llm.kagi.read]
+  enabled = true
+  maxCharacters = 4000
+  maxTotalCharacters = 8000
+  timeoutSeconds = 10
+
+[aichat]
+enabled = true
+followingOnly = true
+respondToAllMentions = true
+
+  [aichat.tools]
+  maxRounds = 0
+
+    [aichat.tools.misskey]
+    enabled = true
+    allowReaction = true
+
+    [aichat.tools.mcpServers.aio_sandbox]
+    url = "http://aio-sandbox:8080/mcp"
+    type = "streamable-http"
+    headers = { "Authorization" = "Bearer dummy-aio-sandbox-key" }
+    timeoutMs = 60000
+    allowTools = ["sandbox_execute_bash", "sandbox_execute_code", "sandbox_file_operations", "sandbox_str_replace_editor", "sandbox_get_context", "sandbox_get_packages", "sandbox_convert_to_markdown", "browser_navigate", "browser_get_markdown", "browser_get_text", "browser_read_links", "browser_screenshot", "browser_get_info", "browser_gui_screenshot", "browser_gui_execute_action", "browser_go_back", "browser_go_forward", "browser_form_input_fill", "browser_new_tab", "browser_tab_list", "browser_switch_tab", "browser_close_tab", "browser_evaluate", "browser_get_download_list", "browser_click", "browser_select", "browser_hover", "browser_get_clickable_elements", "browser_scroll", "browser_close", "browser_press_key"]
+    allowNonMaster = false
+    allowInThirdPartyContext = false
+    maxCallsPerTurn = 0
+    maxToolsPerServer = 32
+
+    [aichat.tools.mcpServers.instabox]
+    url = "https://api.instabox.example/mcp"
+    type = "streamable-http"
+    headers = { "X-API-Key" = "dummy-instabox-key" }
+    timeoutMs = 620000
+    allowTools = ["list_machines", "get_machine", "create_machine", "exec", "read_file", "write_file", "suspend_machine", "resume_machine", "delete_machine", "save_snapshot", "list_snapshots", "get_usage"]
+    allowNonMaster = false
+    allowInThirdPartyContext = false
+    maxCallsPerTurn = 0
+    maxToolsPerServer = 16
+
+  [aichat.orchestrator]
+  enabled = true
+  mode = "full"
+  maxActionsPerTurn = 0
+
+  [aichat.autoNote]
+  enabled = false
+  prompt = """
+あなたは Misskey サーバーに住む bot です。最近の出来事を短い独り言として語ってください。
+"""
+  probability = 0.5
+  intervalMinutes = 60
+  disableNightPosting = true
+
+    [aichat.autoNote.nightHours]
+    start = 23
+    end = 5
+
+  [aichat.randomTalk]
+  enabled = false
+
+  [aichat.chat]
+  webSearch = true
+
+  [aichat.audit]
+  enabled = true
+
+  [aichat.affinity]
+  enabled = true
+  ignoreThreshold = -30
+  decayIdleDays = 7
+  decayIntervalDays = 3
+
+  [aichat.emojis]
+  cacheTtlHours = 6
+  nsfwCategories = ["えち", "nsfw", "r18", "r-18"]
+
+  [aichat.wander]
+  enabled = true
+  timeline = "hybrid"
+  minGapMinutes = 5
+  minRunsPerHour = 6
+  maxRunsPerHour = 12
+  postCooldownMinutes = 20
+  maxReactionsPerRun = 5
+  postProbability = 0.9
+  replyMaxAgeMinutes = 360
+  reactionMaxAgeMinutes = 360
+  userReplyCooldownMinutes = 30
+  userReactionCooldownMinutes = 3
+  appendHashtag = false
+  allowPoll = false
+  maxPollsPerDay = 0
+  activeHoursStart = 6
+  activeHoursEnd = 23
+
+  [aichat.reactionFollowUp]
+  enabled = true
+  minAffinity = 10
+  probability = 0.85
+  delaySeconds = 5
+  userCooldownMinutes = 30
+  noteMaxAgeMinutes = 90
+
+  [aichat.turnCoalesce]
+  enabled = true
+  windowMs = 3000
+  maxWaitMs = 8000
+  maxAbortRetries = 2
+
+  [aichat.guardrails]
+  dryRun = false
+  maxAutonomousActionsPerHour = 120
+  maxAutonomousActionsPerDay = 480
+  maxAutonomousPerUserPerDay = 24
+  circuitBreakerTripCount = 30
+  circuitBreakerCooldownMinutes = 10
+
+    [aichat.guardrails.features]
+    wanderReply = true
+    wanderPost = true
+    wanderReaction = true
+    wanderPoll = false
+    reactionFollowUp = true
+    coalesceInterrupt = true
+    presenceReaction = true
+    eventFollowUp = true
+
+  [aichat.presenceReaction]
+  enabled = true
+  delayMs = 2200
+  thinkingEmoji = "👀"
+  searchingEmoji = "🔍"
+
+  [aichat.eventFollowUp]
+  enabled = true
+  userCooldownHours = 48
+  maxPerDay = 4
+  minAgeHours = 4
+  maxAgeDays = 7
+
+  [aichat.memory]
+  enabled = true
+  readEnabled = true
+  writeEnabled = true
+  maxInjectedUserEntries = 6
+  maxInjectedObservations = 4
+  extractionMinUserTurns = 2
+  extractionTurnInterval = 4
+  observationRetentionDays = 14
+
+  [aichat.selfImprovement]
+  enabled = true
+  intervalHours = 6
+  outputPath = "/workspace/GROWTH.md"
+  requestsPath = "/workspace/REQUESTS.md"
+  injectToPrompt = true
+  maxRecentSessions = 20
+  maxRecentMemories = 20
+
+  [aichat.subagent]
+  enabled = true
+  maxConcurrent = 3
+  timeoutSeconds = 300
+  maxRounds = 0
+
+  [aichat.llmGuard]
+  maxCallsPerDay = 1500
+  maxConsecutiveErrors = 5
+  errorBackoffMinutes = 10
+
+[earthquakeWarning]
+enabled = true
+minIntensityThreshold = 1
+websocketReconnectMaxAttempts = 10
+websocketReconnectDelay = 5000
+maxReconnectDelay = 300000
+heartbeatTimeoutMs = 120000
+heartbeatIntervalMs = 60000
+p2pWebSocketUrl = "wss://api.p2pquake.example/v2/ws"
+minMagnitudeForWeak = 1
+
+[kiatsu]
+enabled = true
+latitude = 36.3114012
+longitude = 139.1967195
+locationName = "伊勢崎市"
+requestTimeoutMs = 10000
+updateIntervalMs = 600000
+alertThresholdHpa = -2
+hysteresisHpa = 0.5
+maxPostsPerDay = 1
+maxErrorRetries = 5
+errorCooldownMs = 3600000
+
+[sentry]
+enabled = true
+dsn = "https://public-key@rustrak.example.com/1"
+environment = "production"
+
+[updateChecker]
+enabled = true
+repository = "lqvp/ai-rs"
+intervalMinutes = 60

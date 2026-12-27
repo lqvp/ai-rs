@@ -204,6 +204,20 @@ impl PendingConfirmations {
         map.get(user_id).cloned()
     }
 
+    /// 生成中断時に、確認ノートへ未紐付けの pending を破棄する。
+    /// 確認ノートを投稿できないまま残ると、別ソースの登録も拒否され続けるため。
+    pub async fn remove_unbound_for_source(&self, user_id: &str, source_message_id: &str) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        let should_remove = map.get(user_id).is_some_and(|pending| {
+            pending.source_message_id == source_message_id && pending.confirmation_note_id.is_none()
+        });
+        if should_remove {
+            map.remove(user_id);
+            self.persist_locked(&map);
+        }
+        should_remove
+    }
+
     /// 「実行」/「キャンセル」の消費 (TS consume parity)
     /// 登録元のメッセージ種別と確認文ノートへの返信を必ず一致させる。
     /// 未バインドの pending は安全側に倒して消費しない。
@@ -551,6 +565,21 @@ mod tests {
             store.bind_confirmation_note("u1", "m1", "note-1").await;
         }
         store
+    }
+
+    #[tokio::test]
+    async fn remove_unbound_for_source_removes_only_unbound_matching_source() {
+        let store = store_with_pending(false, false).await;
+        assert!(store.remove_unbound_for_source("u1", "m1").await);
+        assert!(store.get("u1").await.is_none());
+
+        let bound = store_with_pending(false, true).await;
+        assert!(!bound.remove_unbound_for_source("u1", "m1").await);
+        assert!(bound.get("u1").await.is_some());
+
+        let other_source = store_with_pending(false, false).await;
+        assert!(!other_source.remove_unbound_for_source("u1", "m2").await);
+        assert!(other_source.get("u1").await.is_some());
     }
 
     #[test]

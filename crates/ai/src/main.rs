@@ -1,5 +1,7 @@
 //! ai: バイナリ crate。bootstrap と graceful shutdown。
 
+mod observability;
+
 use ai_core::{Bot, Message, Runtime, Serifs};
 use ai_misskey::{ApiClient, StreamingClient};
 use ai_store::migrate;
@@ -11,20 +13,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+    // 設定読み込み (AI_CONFIG 環境変数対応)。Sentry 初期化のため subscriber より先に行う。
+    let config = ai_config::load().context("failed to load config")?;
+    let sentry = observability::init_sentry(&config);
+    // keep alive until main returns so the Sentry guard flushes on drop
+    let _sentry_guard = sentry.guard;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let sentry_error_layer = sentry.error_layer.then(|| {
+        // フィルタ無しの ErrorLayer は WARN/INFO も Sentry のエラーイベントにする。
+        sentry::integrations::tracing::ErrorLayer::new()
+            .with_filter(tracing_subscriber::filter::LevelFilter::ERROR)
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(sentry_error_layer)
         .init();
+
+    if let Some(warning) = sentry.warning {
+        warn!(%warning, "sentry disabled");
+    }
 
     info!("ai-rs starting...");
 
-    // 設定読み込み (AI_CONFIG 環境変数対応)
-    let config = ai_config::load().context("failed to load config")?;
     let config = Arc::new(config);
     info!(host = %config.server.host, "config loaded");
 
@@ -94,8 +111,12 @@ async fn main() -> Result<()> {
                 Err(e) => {
                     attempt += 1;
                     if attempt >= 5 {
+                        // process::exit はデストラクタを走らせず Sentry の非同期送信が
+                        // フラッシュされないため、main からエラーを返して _sentry_guard を drop させる。
                         tracing::error!(error = %e, "failed to fetch own account after retries; exiting");
-                        std::process::exit(1);
+                        return Err(anyhow::anyhow!(
+                            "failed to fetch own account after retries: {e}"
+                        ));
                     }
                     let delay = std::time::Duration::from_secs(2u64.pow(attempt));
                     warn!(error = %e, attempt, "failed to fetch own account; retrying");

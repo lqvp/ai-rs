@@ -293,7 +293,6 @@ impl AichatMemoryExtractor {
             max_tokens: 1400,
             timeout_ms: None,
             temperature: Some(0.1),
-            json_mode: None,
         };
         let Some(extracted) = call_structured_json(ctx, guard, &options).await else {
             return empty;
@@ -398,7 +397,6 @@ impl AichatMemoryExtractor {
             max_tokens: 500,
             timeout_ms: None,
             temperature: Some(0.1),
-            json_mode: None,
         };
         let Some(result) = call_structured_json(ctx, guard, &options).await else {
             return;

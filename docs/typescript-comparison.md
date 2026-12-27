@@ -42,19 +42,6 @@ TS 版 `src/modules/registry.ts` に登録されている 33 モジュールは�
 | `info` | 稼働情報・master 向け詳細診断 | Node 固有指標の代わりに RSS/ホストメモリ/load average/DB/モジュール状態を返す |
 | `update-checker` | 新リリース通知 | 監視対象は `lqvp/ai` ではなく `lqvp/ai-rs` のリリース系列 |
 
-### ai-rs 独自の自律行動 (ADR 0007)
-
-TypeScript 版に対応実装がない ai-rs 独自の追加として、8 モジュールの自律行動群を搭載している。いずれも既定 `enabled = false`、個別 feature flag、`dryRun`、`.stop` kill switch で制御する。
-
-- `profile_mood`: プロフィールのカスタムフィールド 1 枠だけを日次気分に連動して更新（名前・アイコン・バイオは不変）
-- `self_thread`: 独り言への自己リプを低確率・最大 1 階層で追加（元投稿の公開範囲を継承）
-- `tl_atmosphere`: 公開 TL の空気を検知して自動投稿を一時抑制
-- `ops_digest`: 数値のみの運用・安全ダイジェストを master へ通知
-- `memory_consolidation`: 成長メモを深夜に整理（ロック・原子的書き込み・差分ガード付き）
-- `inquiry_project`: 公開 TL の全体語彙カウントだけを週単位で観測
-- `tool_gap_rfc`: ツール失敗カテゴリからプラグイン試作 RFC を生成（自動適用なし）
-- `behavior_calibration`: 衛生指標から投稿クールダウン等をクランプ範囲内で週次調整
-
 ## 内部アーキテクチャの主な違い
 
 | 領域 | TypeScript 版 | Rust 版 |
@@ -71,7 +58,7 @@ TypeScript 版に対応実装がない ai-rs 独自の追加として、8 モジ
 | フォント | `font.ttf` を手動配置 | `./font.ttf` を優先しつつ、なければ BIZ UDPゴシックを `./fonts/` へ自動取得 |
 | せりふ | TypeScript のネストした関数 | 埋め込み TOML のフラットキー+テンプレート。`memoryDir/serifs.toml` でキー単位 override |
 | TLS | Node/OpenSSL 系の証明書解決 | rustls 統一。webpki root certs をバイナリに同梱し、distroless でもシステム証明書ストアへ依存しない |
-| 設定検証 | TypeScript schema | 不明なトップレベルセクションと既知キーの型違いは起動時エラー。拡張性の高い aichat 配下は既知キーを型付けしつつ未知キーを保持する |
+| 設定検証 | TypeScript schema | 全セクションを strict に検証し、未知のセクション・未知のキー・型違いは起動時エラー。`aichat` / `llm` のサブセクション（`llm.exa` / `llm.kagi` / `mcpServers` / `guardrails.features` / `sentry`）も型付き |
 
 ## Rust 側で追加・強化された機能
 
@@ -130,12 +117,12 @@ LokiJS では参照共有に依存していた friend/module data を、Rust 版
 - **MCP は streamable HTTP と stdio**: Rust 版の MCP client は素の JSON-RPC で streamable HTTP と stdio を実装している。legacy SSE は現状接続しない。distroless イメージにはシェルや子プロセス実行環境がないため、stdio MCP を使う場合は実行イメージ側の設計も必要。
 - **画像入力は JPEG/PNG/WebP/GIF まで**: aichat はメンション本体と引用元ノートの画像を base64 化して渡せるが、AVIF/HEIC や動画などは対象外 (TS 版と同じ対象範囲)。
 - **汎用 MFM パーサではない**: bot 内部で必要な生成・検出はあるが、`mfm-js` 相当の完全な AST API は公開していない。
-- **aichat 設定スキーマは TS 版 HEAD と一部異なる**: 例えば Rust 版の wander は単一 `timeline` とフラットな `activeHoursStart` / `activeHoursEnd` を使う。TS 版の新しい `timelines` 配列やネストした `activeHours` をそのままコピーしても読めない。設定は Rust 版の `example.config.toml` を基準にする。
+- **aichat 設定スキーマは TS 版 HEAD と一部異なる**: Rust 版の正規キーは `wander.timeline`（単一値）と `activeHoursStart` / `activeHoursEnd`（フラット）、`aichat.turnCoalesce`、`aichat.llmGuard` を使う。TS 版のキー（`wander.timelines` 配列、ネストした `activeHours`、`conversation.coalesce*`、`llm.budget`）は Rust 版には存在せず、strict スキーマで起動時エラーになる。設定は Rust 版の `example.config.toml` を基準にする。
 - **TS 版 HEAD への逐語追従ではない**: TS 版は source of truth だが、Rust 版は安全性・配布形態を優先して内部挙動を調整している。新しい TS 側設定キーを使う場合は `example.config.toml` と照合する。
 
 ## 移行時の注意
 
-1. `config.toml` のトップレベル構造は TS 版と近いが、Rust 版は不明なトップレベルキーを起動時に拒否する。まず `example.config.toml` を基準に合わせる。
+1. `config.toml` のトップレベル構造は TS 版と近いが、Rust 版は全セクションで未知のキーを起動時に拒否する。まず `example.config.toml` を基準に合わせる。TS 版のキー名（`llm.budget`、`aichat.conversation.coalesce*`、`wander.timelines`、`wander.activeHours` など）は Rust 版のキー（`aichat.llmGuard`、`aichat.turnCoalesce`、`wander.timeline`、`activeHoursStart/End`）へ置き換える。移行の記録は `docs/adr/0008-config-schema-cleanup.md` を参照。
 2. `memoryDir` に TS 版の `memory.json` がある場合、初回起動時に SQLite へ自動インポートされる。インポート後も `memory.json` は残るが、Rust 版は書き戻さない。
 3. `updateChecker.repository` は `lqvp/ai-rs` を指定する。TS 版の `lqvp/ai` を監視すると Rust 版と別系列の通知になる。
 4. 画像生成を使う公開 bot では `earthquakeWarning.kyoshinEnabled` を有効化しない。強震モニタ観測値の公開転載は NIED の利用条件に抵触する。

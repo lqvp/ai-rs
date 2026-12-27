@@ -182,12 +182,7 @@ async fn run_subagent(
     max_rounds: usize,
 ) -> Option<String> {
     let config = &ctx.runtime.config;
-    let servers: Option<std::collections::HashMap<String, super::mcp_tools::McpServerConfig>> =
-        config
-            .aichat_tools()
-            .and_then(|s| s.mcp_servers.clone())
-            .and_then(|v| serde_json::to_value(v).ok())
-            .and_then(|j| serde_json::from_value(j).ok());
+    let servers = config.aichat_tools().and_then(|s| s.mcp_servers.clone());
     let mcp_runtime = match servers {
         Some(map) if !map.is_empty() => {
             let policy = super::mcp_tools::McpToolRuntimePolicy {

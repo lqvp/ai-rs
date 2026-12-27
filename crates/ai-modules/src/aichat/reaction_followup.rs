@@ -339,7 +339,6 @@ async fn execute_follow_up_inner(
         max_tokens: 256,
         timeout_ms: Some(15_000),
         temperature: None,
-        json_mode: None,
     };
     let Some(json) = super::structured_llm::call_structured_json(ctx, llm_guard, &options).await
     else {

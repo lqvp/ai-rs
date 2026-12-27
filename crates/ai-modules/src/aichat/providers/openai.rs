@@ -586,6 +586,7 @@ pub async fn gen_text_by_openai_detailed(
     let mut messages = build_openai_messages(ai_chat, files, &system_instruction);
 
     let mut web_tool_context = WebToolContext::new();
+    web_tool_context.set_kagi_extract_count(provider.integrations.kagi_search_extract_count);
     let has_web_tool_runtime = tool_runtime
         .tools
         .iter()

@@ -50,8 +50,7 @@ pub async fn exa_contents(
         return "Error: private or local URLs are not allowed.".to_string();
     }
     let Some(api_key) = api_key else {
-        return "Error: exa contents requires an apiKey (configure [integrations.exa].apiKey)."
-            .to_string();
+        return "Error: exa contents requires an apiKey (configure [llm.exa].apiKey).".to_string();
     };
 
     let max_characters = clamp_read_max_characters(max_characters);
@@ -112,8 +111,7 @@ pub async fn exa_search(
     max_results: Option<usize>,
 ) -> String {
     let Some(api_key) = api_key else {
-        return "Error: exa search requires an apiKey (configure [integrations.exa].apiKey)."
-            .to_string();
+        return "Error: exa search requires an apiKey (configure [llm.exa].apiKey).".to_string();
     };
     let trimmed = query.trim();
     if trimmed.is_empty() {

@@ -34,7 +34,6 @@
 - 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成
 - バックグラウンドのサブエージェントで長い調査・計算を任せ、先に返信して結果を後から投稿
 - master 確認付きの高権限 Misskey 操作
-- 次世代の自律行動群（すべて既定 OFF・個別 feature flag / dryRun / `.stop` 対応）: プロフィールの気分フィールド更新、自己スレッドの余韻、TL の空気に応じた沈黙、成長メモの睡眠時整理、自由研究、Tool Gap の RFC 生成、衛生指標による自己校正、master 向け運用ダイジェスト（[ADR 0007](docs/adr/0007-autonomous-behaviors-v2.md)）
 
 ### ゲーム・ユーティリティ
 
@@ -120,7 +119,16 @@ timeoutSeconds = 300
 # maxRounds = 0              # 0 で無制限（未設定は既定 6）
 ```
 
-設定は起動時に検証される。不明なトップレベルセクションや既知キーの型違いはエラーになる。`aichat` / `llm` 内の未知キーは拡張用に保持される。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。
+設定は起動時に検証される。トップレベルの未知セクション、各セクションの未知キー、型違いはすべてエラーになり、bot は起動しない。TS 版のキー名をそのまま書くと起動エラーになるため、キー名は `example.config.toml` を基準にする（主な違いは [docs/typescript-comparison.md](docs/typescript-comparison.md) を参照）。`token = "${env:MISSKEY_TOKEN}"` のような環境変数参照も使える。
+
+エラー通知には `[sentry]` を使う。`enabled = true` と `dsn` を設定すると、Rustrak などの Sentry 互換エンドポイントへ ERROR レベルのイベントとパニックを送る（トレースは送らない）。`environment` は任意。DSN が欠落・不正な場合は警告して Sentry だけ無効化し、起動は継続する。
+
+```toml
+[sentry]
+enabled = true
+dsn = "https://public-key@rustrak.example.com/1"
+environment = "production"
+```
 
 ### 自然言語エージェント拡張 (aio_sandbox)
 

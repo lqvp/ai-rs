@@ -215,8 +215,6 @@ pub struct StructuredCallOptions {
     pub max_tokens: u32,
     pub timeout_ms: Option<u64>,
     pub temperature: Option<f64>,
-    /// config.llm.openai.jsonMode (json_object 指定時 response_format を送る)
-    pub json_mode: Option<String>,
 }
 
 /// 構造化 JSON 呼び出し (TS callStructuredJson parity)。
@@ -252,7 +250,7 @@ pub async fn call_structured_json(
             Some(parts) => serde_json::Value::Array(parts.clone()),
             None => serde_json::Value::String(options.user.clone()),
         };
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "model": settings.model,
             "messages": [
                 {"role": "system", "content": options.system},
@@ -261,9 +259,6 @@ pub async fn call_structured_json(
             "temperature": temperature,
             "max_tokens": options.max_tokens,
         });
-        if options.json_mode.as_deref() == Some("json_object") {
-            body["response_format"] = serde_json::json!({"type": "json_object"});
-        }
         body
     };
 
