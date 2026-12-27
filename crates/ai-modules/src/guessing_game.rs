@@ -141,6 +141,10 @@ impl Module for GuessingGameModule {
         msg: &Message,
         _data: Option<&serde_json::Value>,
     ) -> anyhow::Result<ContextResult> {
+        if key != Some(msg.user_id.as_str()) {
+            return Ok(ContextResult::Pass);
+        }
+
         let Some(text) = msg.text.clone() else {
             return Ok(ContextResult::Pass);
         };
@@ -253,5 +257,101 @@ impl Module for GuessingGameModule {
             Self::subscribe(ctx, msg, &reply.id).await;
         }
         Ok(ContextResult::handled())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_core::{Runtime, Serifs};
+    use ai_misskey::{ApiClient, StreamingClient};
+
+    #[tokio::test]
+    async fn only_the_owner_can_clean_up_guessing_game_subscriptions() {
+        let config = ai_config::load_str(include_str!("../../../example.config.toml")).unwrap();
+        let handle = ai_store::open_in_memory().unwrap();
+        let api =
+            ApiClient::new("http://127.0.0.1:0/api", "test".to_string().into(), None).unwrap();
+        let stream = StreamingClient::connect("ws://127.0.0.1:0", "test", None);
+        let serifs = Serifs::load(&config.bot.memory_dir);
+        let runtime = Runtime::new(
+            Arc::new(config),
+            handle.store.clone(),
+            api,
+            stream,
+            serifs,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let ctx = ModuleContext::new(runtime, MODULE_KEY);
+        let module = GuessingGameModule::new();
+        let owner = Message {
+            id: "reply".into(),
+            user_id: "owner".into(),
+            username: "player".into(),
+            host: None,
+            birthday: None,
+            text: Some("50".into()),
+            is_chat: false,
+            reply_id: Some("game-note".into()),
+            quote_id: None,
+            visibility: None,
+            visible_user_ids: vec![],
+            raw: serde_json::Value::Null,
+        };
+        let targets = ["game-note", "hint-note"];
+        for target in targets {
+            GuessingGameModule::subscribe(&ctx, &owner, target).await;
+        }
+        let matched = handle
+            .store
+            .find_contexts("game-note", false)
+            .await
+            .unwrap();
+        let key = matched[0].key.as_deref();
+        let mut other = owner.clone();
+        other.user_id = "other".into();
+        assert!(matches!(
+            module
+                .on_context_reply(&ctx, key, &other, None)
+                .await
+                .unwrap(),
+            ContextResult::Pass
+        ));
+        assert!(matches!(
+            module
+                .on_context_reply(&ctx, None, &owner, None)
+                .await
+                .unwrap(),
+            ContextResult::Pass
+        ));
+        for target in targets {
+            assert_eq!(
+                handle
+                    .store
+                    .find_contexts(target, false)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        // An owner can still clear every subscription for a stale game.
+        assert!(matches!(
+            module
+                .on_context_reply(&ctx, key, &owner, None)
+                .await
+                .unwrap(),
+            ContextResult::Handled { .. }
+        ));
+        for target in targets {
+            assert!(handle
+                .store
+                .find_contexts(target, false)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        handle.shutdown().await;
     }
 }

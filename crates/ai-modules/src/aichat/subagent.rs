@@ -88,6 +88,7 @@ pub async fn start_subagent(
     msg: &Message,
     arguments: &str,
     state_ref: &Arc<Mutex<Option<AichatState>>>,
+    inherited_external_content: bool,
 ) -> String {
     let Some(cfg) = ctx.runtime.config.aichat_subagent() else {
         return "Error: subagent is not configured.".to_string();
@@ -151,6 +152,7 @@ pub async fn start_subagent(
                 &llm_guard,
                 &mcp_manager,
                 max_rounds,
+                inherited_external_content,
             ),
         )
         .await;
@@ -180,17 +182,25 @@ async fn run_subagent(
     llm_guard: &Arc<super::llm_usage_guard::LlmUsageGuard>,
     mcp_manager: &Arc<super::mcp_tools::McpClientManager>,
     max_rounds: usize,
+    inherited_external_content: bool,
 ) -> Option<String> {
     let config = &ctx.runtime.config;
+    let external_content_seen = Arc::new(AtomicBool::new(inherited_external_content));
     let servers = config.aichat_tools().and_then(|s| s.mcp_servers.clone());
     let mcp_runtime = match servers {
         Some(map) if !map.is_empty() => {
             let policy = super::mcp_tools::McpToolRuntimePolicy {
                 is_master: true,
-                has_third_party_context: false,
+                has_third_party_context: inherited_external_content,
             };
             Some(Arc::new(
-                super::mcp_tools::create_mcp_runtime(&map, &policy, mcp_manager).await,
+                super::mcp_tools::create_mcp_runtime(
+                    &map,
+                    &policy,
+                    mcp_manager,
+                    external_content_seen.clone(),
+                )
+                .await,
             ))
         }
         _ => None,
@@ -241,7 +251,7 @@ async fn run_subagent(
         include_memory_tools: false,
         mcp_runtime,
         extra_system_sections: Vec::new(),
-        external_content_seen: Arc::new(AtomicBool::new(false)),
+        external_content_seen,
         misskey_api: None,
     };
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

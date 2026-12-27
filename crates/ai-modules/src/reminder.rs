@@ -18,8 +18,73 @@ struct Remind {
     thing: Option<String>,
     quote_id: Option<String>,
     #[serde(default)]
+    audience: Option<ReminderAudience>,
+    #[serde(default)]
     times: u32,
     created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReminderAudience {
+    visibility: String,
+    visible_user_ids: Vec<String>,
+    local_only: bool,
+}
+
+impl ReminderAudience {
+    fn from_message(msg: &Message) -> Option<Self> {
+        let visibility = msg.visibility.as_deref()?;
+        if msg.is_chat || !matches!(visibility, "public" | "home" | "specified") {
+            return None;
+        }
+        Some(Self {
+            visibility: visibility.to_owned(),
+            visible_user_ids: msg.visible_user_ids.clone(),
+            local_only: msg.raw["localOnly"].as_bool().unwrap_or(true),
+        })
+    }
+}
+
+impl Remind {
+    fn notification_visibility(&self) -> &str {
+        // 旧データの公開範囲は復元できないため、依頼者のみに送る。
+        self.audience
+            .as_ref()
+            .map_or("specified", |audience| audience.visibility.as_str())
+    }
+
+    fn notification_note(&self, text: String) -> ai_misskey::CreateNote {
+        let visibility = self.notification_visibility();
+        let local_only = self
+            .audience
+            .as_ref()
+            .is_none_or(|audience| audience.local_only);
+        let mut note = ai_misskey::CreateNote {
+            text: Some(text),
+            // public の場合は従来どおり bot の投稿設定に従う。
+            visibility: (visibility != "public").then(|| visibility.to_owned()),
+            local_only: Some(local_only),
+            ..Default::default()
+        };
+        if visibility == "specified" {
+            let mut ids = self
+                .audience
+                .as_ref()
+                .map_or_else(Vec::new, |audience| audience.visible_user_ids.clone());
+            ids.push(self.user_id.clone());
+            ids.sort_unstable();
+            ids.dedup();
+            note.extra
+                .insert("visibleUserIds".to_owned(), serde_json::json!(ids));
+            // 引用元のリモート投稿者にも配送されるため、依頼への返信にする。
+            note.reply_id = Some(self.id.clone());
+        } else if let Some(quote_id) = self.quote_id.as_ref().filter(|_| self.thing.is_none()) {
+            note.renote_id = Some(quote_id.clone());
+        } else {
+            note.renote_id = Some(self.id.clone());
+        }
+        note
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -171,6 +236,7 @@ impl Module for ReminderModule {
             is_chat: msg.is_chat,
             thing: if thing.is_empty() { None } else { Some(thing) },
             quote_id: msg.quote_id.clone(),
+            audience: ReminderAudience::from_message(msg),
             times: 0,
             created_at: chrono::Utc::now().timestamp_millis(),
         };
@@ -343,12 +409,10 @@ impl Module for ReminderModule {
                 .await?;
             reply_target_id = remind.user_id.clone();
         } else {
-            let renote_id = if remind.thing.is_none() && remind.quote_id.is_some() {
-                remind.quote_id.clone()
+            let text = if remind.notification_visibility() == "specified" {
+                // 追加のメンションによるリモート配送を避ける。
+                Self::notify_serif(ctx, None, None)
             } else {
-                Some(remind.id.clone())
-            };
-            let acct = {
                 let doc = ctx
                     .runtime
                     .store
@@ -356,42 +420,31 @@ impl Module for ReminderModule {
                     .await
                     .ok()
                     .flatten();
-                match doc {
+                let acct = match doc {
                     Some(f) => match &f.user.host {
                         Some(host) => format!("@{}@{}", f.user.username, host),
                         None => format!("@{}", f.user.username),
                     },
                     None => String::new(),
-                }
+                };
+                format!(
+                    "{} {}",
+                    acct,
+                    Self::notify_serif(ctx, None, name.as_deref())
+                )
             };
-            let text = format!(
-                "{} {}",
-                acct,
-                Self::notify_serif(ctx, None, name.as_deref())
-            );
             let note_result = ctx
                 .runtime
                 .api
-                .create_note(ai_misskey::CreateNote {
-                    text: Some(text),
-                    renote_id,
-                    ..Default::default()
-                })
+                .create_note(remind.notification_note(text))
                 .await;
             match note_result {
                 Ok(note) => {
                     reply_target_id = note.id;
                 }
                 Err(ai_misskey::ApiError::Api { status: 400, .. }) => {
-                    // renote 対象が消されていたらリマインダー解除 (TS parity)
-                    let key = if remind.is_chat {
-                        remind.user_id.clone()
-                    } else if remind.thing.is_none() && remind.quote_id.is_some() {
-                        remind.quote_id.clone().unwrap_or_default()
-                    } else {
-                        remind.id.clone()
-                    };
-                    Self::unsubscribe(ctx, &key).await;
+                    // 返信・引用先が消されていたらリマインダー解除。
+                    Self::unsubscribe(ctx, &remind.id).await;
                     let id_owned2 = id.to_string();
                     let _ = ctx
                         .update_data::<ReminderData, (), _>(move |cur| {
@@ -422,5 +475,92 @@ impl Module for ReminderModule {
             )
             .await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pending_reminder() -> Remind {
+        serde_json::from_value(json!({
+            "id": "request",
+            "user_id": "requester",
+            "is_chat": false,
+            "thing": null,
+            "quote_id": "public-target",
+            "created_at": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn specified_quote_reminder_keeps_its_audience_after_reload() {
+        let msg = Message {
+            id: "request".into(),
+            user_id: "requester".into(),
+            username: "requester".into(),
+            host: None,
+            birthday: None,
+            text: Some("remind".into()),
+            is_chat: false,
+            reply_id: None,
+            quote_id: Some("public-target".into()),
+            visibility: Some("specified".into()),
+            visible_user_ids: vec!["bot".into(), "recipient".into()],
+            raw: json!({ "localOnly": false }),
+        };
+        let mut remind = pending_reminder();
+        remind.audience = ReminderAudience::from_message(&msg);
+        let restored: Remind =
+            serde_json::from_value(serde_json::to_value(remind).unwrap()).unwrap();
+        let note = serde_json::to_value(restored.notification_note("Reminder".into())).unwrap();
+        assert_eq!(
+            note,
+            json!({
+                "text": "Reminder",
+                "visibility": "specified",
+                "visibleUserIds": ["bot", "recipient", "requester"],
+                "localOnly": false,
+                "replyId": "request"
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_quote_reminder_is_local_and_requester_only() {
+        let note =
+            serde_json::to_value(pending_reminder().notification_note("Reminder".into())).unwrap();
+        assert_eq!(
+            note,
+            json!({
+                "text": "Reminder",
+                "visibility": "specified",
+                "visibleUserIds": ["requester"],
+                "localOnly": true,
+                "replyId": "request"
+            })
+        );
+    }
+
+    #[test]
+    fn home_reminder_can_quote_without_widening_visibility_or_federating() {
+        let mut remind = pending_reminder();
+        remind.audience = Some(ReminderAudience {
+            visibility: "home".into(),
+            visible_user_ids: vec![],
+            local_only: true,
+        });
+        let note = serde_json::to_value(remind.notification_note("Reminder".into())).unwrap();
+        assert_eq!(
+            note,
+            json!({
+                "text": "Reminder",
+                "visibility": "home",
+                "localOnly": true,
+                "renoteId": "public-target"
+            })
+        );
     }
 }
