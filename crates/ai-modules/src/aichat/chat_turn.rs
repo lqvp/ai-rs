@@ -3,6 +3,7 @@
 
 use super::chat_handler::{apply_post_reply_update, prepare_chat_turn, sanitize_display_text};
 use super::constants::{TIMEOUT_TIME_MS, TYPE_AICHAT};
+use super::history_repository::AiChatHist;
 use super::providers::openai::gen_text_by_openai_detailed;
 use super::session_lifecycle::{
     find_context_session, resolve_reply_session, MessageRef, ReplySessionResolution,
@@ -14,6 +15,18 @@ use std::sync::Arc;
 use super::module::{
     check_is_master, is_verified_master_user_id, AichatModule, ToolExecBox, MODULE_KEY,
 };
+
+fn previous_reply_in_session(session: &AiChatHist) -> Option<&str> {
+    let id = session
+        .latest_post_id
+        .as_deref()
+        .unwrap_or(&session.post_id);
+    session
+        .history_snapshots
+        .as_ref()
+        .filter(|snapshots| snapshots.contains_key(id))
+        .map(|_| id)
+}
 
 async fn delete_previous_own_note(ctx: &ModuleContext, note_id: &str) -> Result<(), String> {
     let note = ctx
@@ -1351,7 +1364,10 @@ impl AichatModule {
                         }
                         session
                     }
-                    ReplySessionResolution::SnapshotMissing { .. } => e,
+                    ReplySessionResolution::SnapshotMissing { reply_target_id } => {
+                        tracing::debug!(%reply_target_id, "skipping branch without a history snapshot");
+                        return Ok(MentionResult::handled());
+                    }
                 }
             }
             None => {
@@ -2049,13 +2065,9 @@ impl AichatModule {
             return Ok(MentionResult::handled());
         }
         if retract_previous {
-            let previous_id = exist
-                .latest_post_id
-                .clone()
-                .or_else(|| Some(exist.post_id.clone()))
-                .filter(|id| id != &msg.id);
+            let previous_id = previous_reply_in_session(&exist).filter(|id| *id != msg.id);
             if let Some(previous_id) = previous_id {
-                if let Err(error) = delete_previous_own_note(ctx, &previous_id).await {
+                if let Err(error) = delete_previous_own_note(ctx, previous_id).await {
                     tracing::warn!(note_id = %previous_id, error = %error, "failed to retract previous reply");
                 }
             }
@@ -2185,6 +2197,66 @@ mod tests {
     };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
+
+    #[test]
+    fn retraction_target_requires_a_reply_recorded_in_the_branch() {
+        use super::{apply_post_reply_update, previous_reply_in_session, AiChatHist};
+        use crate::aichat::session_lifecycle::{
+            resolve_reply_session, MessageRef, ReplySessionResolution,
+        };
+
+        let parent: AiChatHist = serde_json::from_value(serde_json::json!({
+            "postId": "parent-latest",
+            "latestPostId": "parent-latest",
+            "postIds": ["parent-earlier", "parent-latest"],
+            "createdAt": 0,
+            "type": "aichat",
+            "fromMention": true,
+            "ownerUserId": "parent-owner",
+            "historySnapshots": {"parent-earlier": [], "parent-latest": []}
+        }))
+        .unwrap();
+        let message = MessageRef {
+            user_id: "branch-owner".into(),
+            username: "branch-owner".into(),
+            host: None,
+            is_chat: false,
+            reply_id: Some("parent-earlier".into()),
+        };
+        let ReplySessionResolution::Ok {
+            session: mut branch,
+            is_branch: true,
+            ..
+        } = resolve_reply_session(&parent, &message, false)
+        else {
+            panic!("expected a separate branch");
+        };
+
+        assert_eq!(previous_reply_in_session(&parent), Some("parent-latest"));
+        assert!(branch.latest_post_id.is_none());
+        assert_eq!(previous_reply_in_session(&branch), None);
+
+        // 旧版が初回返信前に保存した分岐には、親の latestPostId が残り得る。
+        branch.latest_post_id.clone_from(&parent.latest_post_id);
+        assert_eq!(previous_reply_in_session(&branch), None);
+
+        let updated = apply_post_reply_update(
+            &branch,
+            "question",
+            "reply",
+            "branch-reply",
+            &message.user_id,
+            false,
+            false,
+            None,
+            1,
+            "test",
+        );
+        assert_eq!(
+            previous_reply_in_session(&updated.session),
+            Some("branch-reply")
+        );
+    }
 
     fn quoted_item(author: Option<&str>) -> ChatHistoryItem {
         ChatHistoryItem {
