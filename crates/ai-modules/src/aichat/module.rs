@@ -166,6 +166,56 @@ pub(super) fn check_is_master(ctx: &ModuleContext, msg: &Message) -> bool {
     }
 }
 
+async fn reject_unfollowed_sender(ctx: &ModuleContext, msg: &Message) -> anyhow::Result<bool> {
+    let require_following = ctx
+        .runtime
+        .config
+        .aichat
+        .as_ref()
+        .and_then(|s| s.following_only)
+        .unwrap_or(true);
+    if !require_following
+        || check_is_master(ctx, msg)
+        || ctx.runtime.self_user_id.as_deref() == Some(msg.user_id.as_str())
+    {
+        return Ok(false);
+    }
+
+    let relation = ctx
+        .runtime
+        .api
+        .api::<serde_json::Value>(
+            "users/relation",
+            &serde_json::json!({ "userId": msg.user_id }),
+            true,
+        )
+        .await;
+    let is_following = relation.is_ok_and(|value| {
+        // users/relation は単一 userId でも配列を返すことがある。
+        let relation = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&value);
+        relation
+            .get("isFollowing")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    if is_following {
+        return Ok(false);
+    }
+
+    tracing::info!(user = %msg.user_id, "following-only policy denied aichat");
+    crate::util::reply_note(
+        ctx,
+        msg,
+        "あなたはaichatを実行する権限がありません。".to_string(),
+        None,
+    )
+    .await?;
+    Ok(true)
+}
+
 impl AichatModule {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -848,54 +898,8 @@ impl Module for AichatModule {
             }
         }
 
-        // followingOnly ゲート (TS parity — フォローしていないユーザーは拒否)
-        {
-            let require_following = ctx
-                .runtime
-                .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.following_only)
-                .unwrap_or(true);
-            if require_following && !check_is_master(ctx, msg) {
-                let bot_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
-                let is_following = if msg.user_id == bot_id {
-                    true
-                } else {
-                    ctx.runtime
-                        .api
-                        .api::<serde_json::Value>(
-                            "users/relation",
-                            &serde_json::json!({ "userId": msg.user_id }),
-                            true,
-                        )
-                        .await
-                        .ok()
-                        .map(|v| {
-                            // TS parity — users/relation は配列で返る場合がある
-                            // (tempura は単一 userId でも配列)。アンラップしないと
-                            // isFollowing が読めず全ユーザーが拒否される
-                            if let Some(first) = v.as_array().and_then(|a| a.first()) {
-                                first.clone()
-                            } else {
-                                v
-                            }
-                        })
-                        .and_then(|v| v.get("isFollowing").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false)
-                };
-                if !is_following {
-                    tracing::info!(user = %msg.user_id, "user is not following; aichat rejected");
-                    crate::util::reply_note(
-                        ctx,
-                        msg,
-                        "あなたはaichatを実行する権限がありません。".to_string(),
-                        None,
-                    )
-                    .await?;
-                    return Ok(MentionResult::handled());
-                }
-            }
+        if reject_unfollowed_sender(ctx, msg).await? {
+            return Ok(MentionResult::handled());
         }
 
         // 無視判定 (TS shouldIgnoreBeforeLlm parity)
@@ -985,56 +989,10 @@ impl Module for AichatModule {
                 }
             }
         }
-        // followingOnly ゲート (TS parity — startNewConversation は fallback 経路でも
-        // フォローしていないユーザーを拒否する)
-        {
-            let require_following = ctx
-                .runtime
-                .config
-                .aichat
-                .as_ref()
-                .and_then(|s| s.following_only)
-                .unwrap_or(true);
-            if require_following && !check_is_master(ctx, msg) {
-                let bot_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
-                let is_following = if msg.user_id == bot_id {
-                    true
-                } else {
-                    ctx.runtime
-                        .api
-                        .api::<serde_json::Value>(
-                            "users/relation",
-                            &serde_json::json!({ "userId": msg.user_id }),
-                            true,
-                        )
-                        .await
-                        .ok()
-                        .map(|v| {
-                            // TS parity — users/relation は配列で返る場合がある
-                            // (tempura は単一 userId でも配列)。アンラップしないと
-                            // isFollowing が読めず全ユーザーが拒否される
-                            if let Some(first) = v.as_array().and_then(|a| a.first()) {
-                                first.clone()
-                            } else {
-                                v
-                            }
-                        })
-                        .and_then(|v| v.get("isFollowing").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false)
-                };
-                if !is_following {
-                    tracing::info!(user = %msg.user_id, "user is not following; fallback aichat rejected");
-                    crate::util::reply_note(
-                        ctx,
-                        msg,
-                        "あなたはaichatを実行する権限がありません。".to_string(),
-                        None,
-                    )
-                    .await?;
-                    return Ok(MentionResult::handled());
-                }
-            }
+        if reject_unfollowed_sender(ctx, msg).await? {
+            return Ok(MentionResult::handled());
         }
+
         self.handle_chat_message(ctx, msg).await
     }
 
@@ -1239,6 +1197,10 @@ impl Module for AichatModule {
                     return Ok(ContextResult::handled());
                 }
             }
+        }
+
+        if reject_unfollowed_sender(ctx, msg).await? {
+            return Ok(ContextResult::handled());
         }
 
         // mention と同じパイプラインで処理 (セッションは replyId から解決される)

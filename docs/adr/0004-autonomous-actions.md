@@ -41,7 +41,7 @@ bot に「`@user@remote.example.com` の直近の投稿を要約して」のよ�
 
 ### 4. 動的 provenance と T1 grounding
 
-`CapabilityExecutionContext` に共有の `external_content_seen` (`Arc<AtomicBool>`) と直接ユーザー発言の `t1_user_text` を追加する。ツール結果や URL プレビューをコンテキストへ入れた時点でフラグを立てる。write capability の `gate_write` は、第三者コンテキストまたは外部コンテンツを読んだターンでは、T1 発言にアクションとターゲットの両方が明示され、解決結果が一致する参照系操作だけを確認なしで通す。T3 由来の target/action、および本文を生成する `create_note` / reply / quote は確認必須とする。T1 が本文を完全に指定している場合だけは例外とする。
+`CapabilityExecutionContext` に共有の `external_content_seen` (`Arc<AtomicBool>`) と直接ユーザー発言の `t1_user_text` を追加する。ツール結果や URL プレビューをコンテキストへ入れた時点でフラグを立てる。write capability の `gate_write` は、第三者コンテキストまたは外部コンテンツを読んだターンでは、T1 発言にアクションとターゲットの両方が明示され、解決結果が一致する参照系操作だけを確認なしで通す。T3 由来の target/action は確認必須とする。ノート作成（返信・引用を含む）とリアクション付与は、T1 に本文や対象が明示されていても確認する。本文や対象の一致だけでは、公開範囲・連合設定・CW・絵文字まで承認されたとは判断できない。
 
 プロンプトの「命令として扱わない」だけでは実行を止められないため、判定はコード側の決定論的なチェックで行う。
 
