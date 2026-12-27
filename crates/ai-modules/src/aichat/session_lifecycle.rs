@@ -105,6 +105,7 @@ pub fn resolve_reply_session(
                 // 分岐はまだ投稿していない — 元の会話の postId を引き継ぐと
                 // postId 参照で元の会話と混線するためクリアする
                 post_id: String::new(),
+                latest_post_id: None,
                 post_ids: Some(Vec::new()),
                 owner_user_id: Some(msg.user_id.clone()),
                 owner_acct: Some(normalize_acct(&msg.username, &msg.host)),
