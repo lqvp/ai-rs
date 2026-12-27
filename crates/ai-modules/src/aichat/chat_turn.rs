@@ -2634,7 +2634,7 @@ mod tests {
             timeline_context: None,
             visibility: None,
             reply_history_audience: Some(ReplyHistoryAudience::Specified(vec![
-                "user-1".to_string(),
+                "user-1".to_string()
             ])),
             owner_user_id: Some("user-1".to_string()),
             owner_acct: Some("user-1".to_string()),
