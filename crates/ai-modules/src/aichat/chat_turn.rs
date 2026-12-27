@@ -761,6 +761,8 @@ impl AichatModule {
         has_untrusted_mcp_context: bool,
     ) -> TurnExecutors {
         let allow_reaction_exec = allow_reaction;
+        let external_content_seen_for_misskey = external_content_seen.clone();
+        let direct_user_text = Arc::<str>::from(msg.text.as_deref().unwrap_or_default());
         // misskey ツール executor — api クライアントを包む (TS parity)。
         // 入力を即座にクローンするため future は 'static
         let api_for_exec = ctx.runtime.api.clone();
@@ -791,6 +793,8 @@ impl AichatModule {
             let note_id2 = note_id_for_exec.clone();
             let api2 = api_for_presence.clone();
             let server_host = server_host_for_exec.clone();
+            let external_content_seen = external_content_seen_for_misskey.clone();
+            let direct_user_text = direct_user_text.clone();
             let fut = async move {
                 // 調査系ツール開始で presence を 🔍 へ (TS onToolCallStart parity)
                 presence
@@ -806,7 +810,10 @@ impl AichatModule {
                 let result = super::misskey_tools::execute_misskey_tool_call(
                     &name,
                     &arguments,
-                    allow_reaction_exec,
+                    allow_reaction_exec.then_some(super::misskey_tools::LegacyReactionPolicy {
+                        external_content_seen: &external_content_seen,
+                        direct_user_text: &direct_user_text,
+                    }),
                     Some(server_host.as_str()),
                     move |endpoint: String, params: serde_json::Value| {
                         let api = api.clone();
