@@ -18,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLBOX_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLBOX_DIR) not in sys.path:
@@ -521,6 +522,33 @@ def run(arguments, workspace):
         self.assertLess(len(text), 9000)
         self.assertNotIn("exit_code", text)
         self.assertNotIn("traceback", text)
+
+    def test_plugin_parent_rejects_oversized_result(self) -> None:
+        self._write_plugin(
+            "plugin_large_file.py",
+            '''\
+TOOL_NAME = "plugin_large_file"
+DESCRIPTION = "Return a string."
+INPUT_SCHEMA = {"type": "object"}
+
+def run(arguments, workspace):
+    return "result"
+''',
+        )
+        server.call_tool("reload_tools", {}, workspace=self.workspace)
+
+        def finish_with_oversized_result(code, *, timeout_seconds, workspace, pass_fds):
+            (fd,) = pass_fds
+            self.assertEqual(os.fstat(fd).st_nlink, 0)
+            # Model an oversized result independently of the child's RLIMIT.
+            os.ftruncate(fd, server.PYTHON_FILE_SIZE_LIMIT_BYTES + 1)
+            return "exit_code: 0\n--- output ---\n(no output)"
+
+        with patch.object(server, "run_python", side_effect=finish_with_oversized_result):
+            result = server.call_tool("plugin_large_file", {}, workspace=self.workspace)
+
+        self.assertTrue(result["isError"])
+        self.assertIn("result exceeds the byte limit", result["content"][0]["text"])
 
     def test_plugin_source_snapshot_is_used_until_reload(self) -> None:
         self._write_plugin(
