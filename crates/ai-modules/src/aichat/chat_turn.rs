@@ -901,53 +901,10 @@ impl AichatModule {
                                 arguments: arguments.clone(),
                             },
                         };
-                        // user参照解決 — 引数JSONから user を読み取り affinity で解決
-                        let user_ref_str = serde_json::from_str::<serde_json::Value>(&arguments)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("user")
-                                    .and_then(|u| u.as_str())
-                                    .map(std::string::ToString::to_string)
-                            })
-                            .unwrap_or_default();
-                        let affinity2 = affinity.clone();
-                        let resolve_fut = async move {
-                            affinity2.resolve_user_reference(&user_ref_str).await.map(
-                                |(user_id, acct)| {
-                                    super::memory::memory_tools::MemoryToolUserResolution {
-                                        user_id,
-                                        acct: Some(acct),
-                                    }
-                                },
-                            )
-                        };
-                        let store2 = store.clone();
-                        let user_id_for_optout =
-                            serde_json::from_str::<serde_json::Value>(&arguments)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("user")
-                                        .and_then(|u| u.as_str())
-                                        .map(std::string::ToString::to_string)
-                                })
-                                .unwrap_or_default();
-                        let affinity3 = affinity.clone();
-                        let optout_fut = async move {
-                            // userId 解決が必要 — 解決できなければ opted-out 扱いしない
-                            if let Some((uid, _)) =
-                                affinity3.resolve_user_reference(&user_id_for_optout).await
-                            {
-                                store2.is_memory_opted_out(&uid).await
-                                    || affinity3.is_user_opted_out(&uid).await
-                            } else {
-                                false
-                            }
-                        };
                         let result = super::memory::memory_tools::execute_memory_tool_call(
                             &call,
                             &store,
-                            resolve_fut,
-                            optout_fut,
+                            &affinity,
                             move |private_contents: Vec<String>| {
                                 // 同期コールバック — std Mutex で確実に記録する。
                                 // クリティカルセクションは Vec の extend のみで await を
