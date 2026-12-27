@@ -1,7 +1,9 @@
 //! チャットターン処理パイプライン (module.rs から分離)。
 //! セッション解決 → 生成 → 返信投稿 → 履歴更新 + step2監査/memory抽出 spawn。
 
-use super::chat_handler::{apply_post_reply_update, prepare_chat_turn, sanitize_display_text};
+use super::chat_handler::{
+    apply_post_reply_update, prepare_chat_turn, record_aborted_user_turn, sanitize_display_text,
+};
 use super::constants::{TIMEOUT_TIME_MS, TYPE_AICHAT};
 use super::history_repository::AiChatHist;
 use super::providers::openai::gen_text_by_openai_detailed;
@@ -496,6 +498,34 @@ fn extra_coalesced_quote_ids<'a>(
     ids
 }
 
+fn reply_history_audience(
+    msg: &Message,
+) -> Option<super::history_repository::ReplyHistoryAudience> {
+    use super::history_repository::ReplyHistoryAudience;
+
+    if msg.is_chat
+        || msg
+            .raw
+            .get("localOnly")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return None;
+    }
+    match msg.visibility.as_deref()? {
+        "public" => Some(ReplyHistoryAudience::Public),
+        "home" => Some(ReplyHistoryAudience::Home),
+        "specified" if !msg.visible_user_ids.is_empty() => {
+            let mut ids = msg.visible_user_ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            Some(ReplyHistoryAudience::Specified(ids))
+        }
+        // フォロワーの範囲は投稿者ごとに異なる。
+        _ => None,
+    }
+}
+
 /// 連投 coalesce のセッションキー。送信者・返信先・宛先 (可視性+受信者) が
 /// すべて一致するメッセージだけを合流させる。送信者を含めないと、同じノートへの
 /// 別ユーザーの返信が合流して `latest_message` の user_id が権限判定・履歴を
@@ -553,6 +583,7 @@ impl AichatModule {
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && coalesce_window_check > 0
+            && (msg.is_chat || reply_history_audience(msg).is_some())
             && !is_pending_confirmation_command(msg.text.as_deref());
         let mut msg_owned = msg.clone();
         // 合流バッチのうち最新メッセージ以外の先行メッセージ id。
@@ -1252,14 +1283,20 @@ impl AichatModule {
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && abort_gate_window > 0;
-        // 中断できるのは事前解決したセッションの所有者本人だけ。
-        // 別ユーザーはロック待ち/分岐へ進むが、所有者の生成は止めない
+        let msg_ref = MessageRef {
+            user_id: msg.user_id.clone(),
+            audience: reply_history_audience(msg),
+            is_chat: msg.is_chat,
+            reply_id: msg.reply_id.clone(),
+        };
+        // 中断できるのは事前解決したセッションの所有者本人かつ履歴を引き継げる場合だけ。
+        // 別ユーザーや別 audience はロック待ち/Fresh へ進むが、元ターンの生成は止めない
         let abort_owner_matches = pre_session.as_ref().is_some_and(|s| {
             can_abort_active_turn(
                 s.owner_user_id.as_deref(),
                 s.chat_user_id.as_deref(),
                 &msg.user_id,
-            )
+            ) && msg_ref.can_reuse_history(s)
         });
         if interrupted_by_active_turn && abort_gate_enabled && abort_owner_matches {
             let max_abort_retries = ctx
@@ -1276,13 +1313,9 @@ impl AichatModule {
                     .await;
             }
         }
-        let lock_arc = if let Some((locks, key)) = session_lock {
-            Some(locks.get_lock(&key).await)
-        } else {
-            None
-        };
-        let _turn_guard = match &lock_arc {
-            Some(lock) => Some(lock.lock().await),
+        let session_locks = session_lock.as_ref().map(|(locks, _)| locks.clone());
+        let initial_turn_guard = match &session_locks {
+            Some(locks) => Some(locks.get_lock(&lock_key).await.lock_owned().await),
             None => None,
         };
 
@@ -1294,95 +1327,16 @@ impl AichatModule {
         let playbook_text = guard.as_ref().unwrap().playbook_loader.load();
         drop(guard);
 
-        let mut thread_reply_notice = false;
-        // セッション検索 (TS findContextSession parity)
-        let exist = find_context_session(
+        let (mut exist, thread_reply_notice, turn_key, _turn_guard) = resolve_and_lock_session(
+            session_locks.as_ref(),
             &history_repo,
-            None,
-            msg.is_chat,
-            &msg.user_id,
-            msg.reply_id.as_deref(),
+            msg,
+            &msg_ref,
+            now_ms,
+            lock_key,
+            initial_turn_guard,
         )
         .await;
-
-        let mut exist = match exist {
-            Some(e) => {
-                // 分岐解決 (TS resolveReplySession parity)
-                let msg_ref = MessageRef {
-                    user_id: msg.user_id.clone(),
-                    username: msg.username.clone(),
-                    host: msg.host.clone(),
-                    is_chat: msg.is_chat,
-                    reply_id: msg.reply_id.clone(),
-                };
-                match resolve_reply_session(&e, &msg_ref, false) {
-                    ReplySessionResolution::Ok {
-                        session,
-                        is_branch,
-                        is_user_note_reply,
-                        is_old_turn_reply,
-                        ..
-                    } => {
-                        thread_reply_notice =
-                            thread_reply_notice || is_user_note_reply || is_old_turn_reply;
-                        // 分岐時は timeline context を再取得 (TS parity —
-                        // 元の会話相手の投稿を別人の文脈として引き継がない)
-                        let mut session = session;
-                        if is_branch {
-                            session.timeline_context =
-                                super::note_context::fetch_initial_timeline_context(
-                                    &ctx.runtime.api,
-                                    msg.is_chat,
-                                    msg.reply_id.as_deref(),
-                                    &msg.user_id,
-                                    &msg.id,
-                                )
-                                .await;
-                        }
-                        session
-                    }
-                    ReplySessionResolution::SnapshotMissing { reply_target_id } => {
-                        tracing::debug!(%reply_target_id, "skipping branch without a history snapshot");
-                        return Ok(MentionResult::handled());
-                    }
-                }
-            }
-            None => {
-                // 新規セッション (TS parity)
-                super::history_repository::AiChatHist {
-                    post_id: msg.id.clone(),
-                    latest_post_id: None,
-                    session_id: Some(uuid::Uuid::new_v4().to_string()),
-                    created_at: now_ms,
-                    updated_at: Some(now_ms),
-                    expires_at: Some(now_ms + TIMEOUT_TIME_MS),
-                    r#type: TYPE_AICHAT.to_string(),
-                    from_mention: true,
-                    is_fallback_mention: Some(false),
-                    is_chat: Some(msg.is_chat),
-                    chat_user_id: if msg.is_chat {
-                        Some(msg.user_id.clone())
-                    } else {
-                        None
-                    },
-                    original_note_id: Some(msg.id.clone()),
-                    post_ids: Some(vec![msg.id.clone()]),
-                    api: None,
-                    history: Some(Vec::new()),
-                    history_entry_count: Some(0),
-                    history_snapshots: None,
-                    youtube_urls: None,
-                    grounding: Some(false),
-                    timeline_context: None,
-                    visibility: None,
-                    owner_user_id: Some(msg.user_id.clone()),
-                    owner_acct: Some(msg.acct()),
-                    owner_responded: Some(false),
-                    follow_up_used: Some(false),
-                    friend_name: None,
-                }
-            }
-        };
 
         // タイムラインコンテキスト + 引用ノートの取得 (TS parity —
         // 新規/分岐セッションで返信チェーンと相手の最近ノートを注入)
@@ -1853,8 +1807,7 @@ impl AichatModule {
             .await;
 
         // 生成前にセッションを永続化 (TS parity — 初回生成中の割り込みも
-        // 同じセッションへ乗せるため、応答完了を待たずに保存する。
-        // 中断された場合でもユーザー発言が履歴に残り、後続ターンがそれを踏まえて再生成する)
+        // 同じセッションへ乗せるため、応答完了を待たずに保存する)
         if exist.session_id.is_some() {
             history_repo.update(&exist).await;
         } else {
@@ -1891,8 +1844,16 @@ impl AichatModule {
         };
         let Some(result) = gen_result else {
             // 中断された (TS TurnSupersededError parity) —
-            // ユーザー入力は既に履歴へ記録済みなので、後続ターンが
-            // それを踏まえて再生成する。投稿せず静かに終了する
+            // 中断されたターンのユーザー入力を履歴へ保存してからロックを解放し、
+            // 後続ターンがそれを踏まえて再生成できるようにする。投稿せず静かに終了する
+            let aborted_session = record_aborted_user_turn(
+                &exist,
+                &prep.model_question,
+                &msg.user_id,
+                prep.is_empty_mention_invocation,
+                now_ms,
+            );
+            history_repo.update(&aborted_session).await;
             self.turn_controller
                 .finish_generation(&turn_key, false)
                 .await;
@@ -2189,12 +2150,181 @@ impl AichatModule {
     }
 }
 
+/// セッションの検索・解決と排他ロックの対象を一致させる。
+///
+/// - 事前解決後に別セッションが見つかった場合は、古いロックを解放して正しいセッションのロックを取得し再検索する。
+/// - Fresh / 分岐で新規 session_id を発行する場合は、履歴に保存して検索可能にする前に新 session_id のロックを取得する。
+async fn resolve_and_lock_session(
+    session_locks: Option<&std::sync::Arc<super::session_lifecycle::SessionLocks>>,
+    history_repo: &super::history_repository::ChatHistoryRepository,
+    msg: &Message,
+    msg_ref: &MessageRef,
+    now_ms: i64,
+    mut lock_key: String,
+    mut turn_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> (
+    super::history_repository::AiChatHist,
+    bool,
+    String,
+    Option<tokio::sync::OwnedMutexGuard<()>>,
+) {
+    let default_fallback_key = || {
+        if msg.is_chat {
+            format!("chat:{}", msg.user_id)
+        } else {
+            msg.id.clone()
+        }
+    };
+
+    for _ in 0..4 {
+        let found = find_context_session(
+            history_repo,
+            None,
+            msg.is_chat,
+            &msg.user_id,
+            msg.reply_id.as_deref(),
+        )
+        .await;
+
+        if let Some(ref found_session) = found {
+            let target_key = found_session
+                .session_id
+                .clone()
+                .unwrap_or_else(&default_fallback_key);
+            if target_key != lock_key {
+                if let Some(locks) = session_locks {
+                    drop(turn_guard);
+                    lock_key = target_key;
+                    turn_guard = Some(locks.get_lock(&lock_key).await.lock_owned().await);
+                    continue;
+                }
+            }
+        }
+
+        let resolution = found.map_or(ReplySessionResolution::Fresh, |session| {
+            resolve_reply_session(&session, msg_ref, false)
+        });
+
+        match resolution {
+            ReplySessionResolution::Ok {
+                mut session,
+                is_branch,
+                is_user_note_reply,
+                is_old_turn_reply,
+            } => {
+                let thread_reply_notice = is_user_note_reply || is_old_turn_reply;
+                if is_branch {
+                    session.timeline_context = None;
+                    if let Some(branch_session_id) = session.session_id.clone() {
+                        if branch_session_id != lock_key {
+                            if let Some(locks) = session_locks {
+                                drop(turn_guard);
+                                lock_key = branch_session_id;
+                                turn_guard =
+                                    Some(locks.get_lock(&lock_key).await.lock_owned().await);
+                            }
+                        }
+                    }
+                }
+                return (session, thread_reply_notice, lock_key, turn_guard);
+            }
+            ReplySessionResolution::Fresh => {
+                let new_session_id = uuid::Uuid::new_v4().to_string();
+                if new_session_id != lock_key {
+                    if let Some(locks) = session_locks {
+                        drop(turn_guard);
+                        lock_key = new_session_id.clone();
+                        turn_guard = Some(locks.get_lock(&lock_key).await.lock_owned().await);
+                    }
+                }
+                let session = super::history_repository::AiChatHist {
+                    post_id: msg.id.clone(),
+                    latest_post_id: None,
+                    session_id: Some(new_session_id),
+                    created_at: now_ms,
+                    updated_at: Some(now_ms),
+                    expires_at: Some(now_ms + TIMEOUT_TIME_MS),
+                    r#type: TYPE_AICHAT.to_string(),
+                    from_mention: true,
+                    is_fallback_mention: Some(false),
+                    is_chat: Some(msg.is_chat),
+                    chat_user_id: if msg.is_chat {
+                        Some(msg.user_id.clone())
+                    } else {
+                        None
+                    },
+                    original_note_id: Some(msg.id.clone()),
+                    post_ids: Some(vec![msg.id.clone()]),
+                    api: None,
+                    history: Some(Vec::new()),
+                    history_entry_count: Some(0),
+                    history_snapshots: None,
+                    youtube_urls: None,
+                    grounding: Some(false),
+                    timeline_context: None,
+                    visibility: None,
+                    reply_history_audience: msg_ref.audience.clone(),
+                    owner_user_id: Some(msg.user_id.clone()),
+                    owner_acct: Some(msg.acct()),
+                    owner_responded: Some(false),
+                    follow_up_used: Some(false),
+                    friend_name: None,
+                };
+                return (session, false, lock_key, turn_guard);
+            }
+        }
+    }
+
+    // 4回の再解決でも収束しない場合のフォールバック
+    let new_session_id = uuid::Uuid::new_v4().to_string();
+    if let Some(locks) = session_locks {
+        drop(turn_guard);
+        lock_key = new_session_id.clone();
+        turn_guard = Some(locks.get_lock(&lock_key).await.lock_owned().await);
+    }
+    let session = super::history_repository::AiChatHist {
+        post_id: msg.id.clone(),
+        latest_post_id: None,
+        session_id: Some(new_session_id),
+        created_at: now_ms,
+        updated_at: Some(now_ms),
+        expires_at: Some(now_ms + TIMEOUT_TIME_MS),
+        r#type: TYPE_AICHAT.to_string(),
+        from_mention: true,
+        is_fallback_mention: Some(false),
+        is_chat: Some(msg.is_chat),
+        chat_user_id: if msg.is_chat {
+            Some(msg.user_id.clone())
+        } else {
+            None
+        },
+        original_note_id: Some(msg.id.clone()),
+        post_ids: Some(vec![msg.id.clone()]),
+        api: None,
+        history: Some(Vec::new()),
+        history_entry_count: Some(0),
+        history_snapshots: None,
+        youtube_urls: None,
+        grounding: Some(false),
+        timeline_context: None,
+        visibility: None,
+        reply_history_audience: msg_ref.audience.clone(),
+        owner_user_id: Some(msg.user_id.clone()),
+        owner_acct: Some(msg.acct()),
+        owner_responded: Some(false),
+        follow_up_used: Some(false),
+        friend_name: None,
+    };
+    (session, false, lock_key, turn_guard)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         can_abort_active_turn, coalesce_session_key,
         detect_memory_reference_and_third_party_context, extra_coalesced_message_ids,
-        extra_coalesced_quote_ids, is_pending_confirmation_command, QuoteContext,
+        extra_coalesced_quote_ids, is_pending_confirmation_command, reply_history_audience,
+        Message, QuoteContext,
     };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
@@ -2214,13 +2344,13 @@ mod tests {
             "type": "aichat",
             "fromMention": true,
             "ownerUserId": "parent-owner",
+            "replyHistoryAudience": "public",
             "historySnapshots": {"parent-earlier": [], "parent-latest": []}
         }))
         .unwrap();
         let message = MessageRef {
-            user_id: "branch-owner".into(),
-            username: "branch-owner".into(),
-            host: None,
+            user_id: "parent-owner".into(),
+            audience: Some(crate::aichat::history_repository::ReplyHistoryAudience::Public),
             is_chat: false,
             reply_id: Some("parent-earlier".into()),
         };
@@ -2424,6 +2554,50 @@ mod tests {
     }
 
     #[test]
+    fn history_audience_requires_known_visibility_and_recipients() {
+        use crate::aichat::history_repository::ReplyHistoryAudience;
+
+        let mut message = Message {
+            id: "note".to_string(),
+            user_id: "owner".to_string(),
+            username: "owner".to_string(),
+            host: None,
+            birthday: None,
+            text: None,
+            is_chat: false,
+            reply_id: None,
+            quote_id: None,
+            visibility: Some("specified".to_string()),
+            visible_user_ids: vec!["b".to_string(), "a".to_string()],
+            raw: serde_json::json!({"localOnly": false}),
+        };
+        assert_eq!(
+            reply_history_audience(&message),
+            Some(ReplyHistoryAudience::Specified(vec![
+                "a".to_string(),
+                "b".to_string()
+            ]))
+        );
+        message.visible_user_ids.clear();
+        assert_eq!(reply_history_audience(&message), None);
+        message.visibility = Some("followers".to_string());
+        assert_eq!(reply_history_audience(&message), None);
+
+        message.visibility = Some("public".to_string());
+        assert_eq!(
+            reply_history_audience(&message),
+            Some(ReplyHistoryAudience::Public)
+        );
+        for raw in [
+            serde_json::json!({"localOnly": true}),
+            serde_json::json!({}),
+        ] {
+            message.raw = raw;
+            assert_eq!(reply_history_audience(&message), None);
+        }
+    }
+
+    #[test]
     fn coalesce_key_same_user_same_reply_and_audience_is_equal() {
         let ids = vec!["u-2".to_string(), "u-3".to_string()];
         let a = coalesce_session_key("u-1", Some("note-1"), Some("specified"), &ids);
@@ -2468,5 +2642,208 @@ mod tests {
     fn extra_coalesced_message_ids_excludes_latest_and_dedupes() {
         let ids = extra_coalesced_message_ids(["n2", "n1", "n2", "n3"].into_iter(), "n3");
         assert_eq!(ids, vec!["n1", "n2"]);
+    }
+
+    #[tokio::test]
+    async fn fresh_session_acquires_new_session_lock_before_concurrent_reply() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        use crate::aichat::chat_turn::resolve_and_lock_session;
+        use crate::aichat::constants::TYPE_AICHAT;
+        use crate::aichat::history_repository::{
+            AiChatHist, ChatHistoryRepository, ReplyHistoryAudience, TIMEOUT_TIME_MS,
+        };
+        use crate::aichat::session_lifecycle::{MessageRef, SessionLocks};
+        use crate::aichat::types::ChatHistoryItem;
+
+        let path = std::env::temp_dir().join(format!(
+            "ai-rs-fresh-lock-test-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = ChatHistoryRepository::new(path.clone());
+        let locks = Arc::new(SessionLocks::new());
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // 既存セッション S (specified)
+        let existing = AiChatHist {
+            post_id: "s-post".to_string(),
+            latest_post_id: Some("s-post".to_string()),
+            session_id: Some("session-s".to_string()),
+            created_at: now_ms - 10_000,
+            updated_at: Some(now_ms - 10_000),
+            expires_at: Some(now_ms + TIMEOUT_TIME_MS),
+            r#type: TYPE_AICHAT.to_string(),
+            from_mention: true,
+            is_fallback_mention: Some(false),
+            is_chat: Some(false),
+            chat_user_id: None,
+            original_note_id: Some("s-post".to_string()),
+            post_ids: Some(vec!["s-post".to_string()]),
+            api: None,
+            history: Some(vec![]),
+            history_entry_count: Some(0),
+            history_snapshots: None,
+            youtube_urls: None,
+            grounding: Some(false),
+            timeline_context: None,
+            visibility: None,
+            reply_history_audience: Some(ReplyHistoryAudience::Specified(vec![
+                "user-1".to_string()
+            ])),
+            owner_user_id: Some("user-1".to_string()),
+            owner_acct: Some("user-1".to_string()),
+            owner_responded: Some(true),
+            follow_up_used: Some(false),
+            friend_name: None,
+        };
+        repo.insert(existing).await;
+
+        let make_public_msg = |id: &str, reply_id: &str| Message {
+            id: id.to_string(),
+            user_id: "user-1".to_string(),
+            username: "user-1".to_string(),
+            host: None,
+            birthday: None,
+            text: Some(format!("msg {id}")),
+            is_chat: false,
+            reply_id: Some(reply_id.to_string()),
+            quote_id: None,
+            visibility: Some("public".to_string()),
+            visible_user_ids: vec![],
+            raw: serde_json::json!({"localOnly": false}),
+        };
+
+        let m1 = make_public_msg("m1", "s-post");
+        let m2 = make_public_msg("m2", "m1");
+
+        let m1_inserted = Arc::new(Notify::new());
+        let allow_m1_finish = Arc::new(Notify::new());
+
+        let repo_1 = repo.clone();
+        let locks_1 = locks.clone();
+        let m1_inserted_tx = m1_inserted.clone();
+        let allow_m1_finish_rx = allow_m1_finish.clone();
+
+        // Turn 1: M1 は S と audience が異なるため Fresh で新セッション T を作り、生成中ロックを保持する
+        let task1 = tokio::spawn(async move {
+            let msg_ref = MessageRef {
+                user_id: m1.user_id.clone(),
+                audience: reply_history_audience(&m1),
+                is_chat: m1.is_chat,
+                reply_id: m1.reply_id.clone(),
+            };
+            let initial_key = "session-s".to_string();
+            let initial_guard = Some(locks_1.get_lock(&initial_key).await.lock_owned().await);
+            let (mut session, _, lock_key, _guard) = resolve_and_lock_session(
+                Some(&locks_1),
+                &repo_1,
+                &m1,
+                &msg_ref,
+                now_ms,
+                initial_key,
+                initial_guard,
+            )
+            .await;
+            assert_eq!(session.session_id.as_deref(), Some(lock_key.as_str()));
+            assert_ne!(lock_key, "session-s");
+
+            // 生成前の保存 (検索可能になる)
+            repo_1.insert(session.clone()).await;
+            m1_inserted_tx.notify_one();
+
+            // 生成中を模擬 (M2 が走ってもロックで待機する)
+            allow_m1_finish_rx.notified().await;
+
+            session.history = Some(vec![
+                ChatHistoryItem {
+                    role: "user".to_string(),
+                    content: "q1".to_string(),
+                    speaker_user_id: Some("user-1".to_string()),
+                    ..Default::default()
+                },
+                ChatHistoryItem {
+                    role: "assistant".to_string(),
+                    content: "a1".to_string(),
+                    speaker_user_id: None,
+                    ..Default::default()
+                },
+            ]);
+            repo_1.update(&session).await;
+            lock_key
+        });
+
+        // M1 が T を保存して検索可能になるまで待つ
+        m1_inserted.notified().await;
+
+        let repo_2 = repo.clone();
+        let locks_2 = locks.clone();
+        let m2_started = Arc::new(Notify::new());
+        let m2_started_tx = m2_started.clone();
+        // Turn 2: M1 の生成中に同じユーザー・同じ audience で M1 に返信
+        let mut task2 = tokio::spawn(async move {
+            let msg_ref = MessageRef {
+                user_id: m2.user_id.clone(),
+                audience: reply_history_audience(&m2),
+                is_chat: m2.is_chat,
+                reply_id: m2.reply_id.clone(),
+            };
+            // 保存前検索で miss したケース (initial_key = m2.id) も含めて検証
+            let initial_key = m2.id.clone();
+            let initial_guard = Some(locks_2.get_lock(&initial_key).await.lock_owned().await);
+            m2_started_tx.notify_one();
+            let (mut session, _, lock_key, _guard) = resolve_and_lock_session(
+                Some(&locks_2),
+                &repo_2,
+                &m2,
+                &msg_ref,
+                now_ms + 100,
+                initial_key,
+                initial_guard,
+            )
+            .await;
+            assert_eq!(session.session_id.as_deref(), Some(lock_key.as_str()));
+
+            let hist = session.history.get_or_insert_with(Vec::new);
+            hist.push(ChatHistoryItem {
+                role: "user".to_string(),
+                content: "q2".to_string(),
+                speaker_user_id: Some("user-1".to_string()),
+                ..Default::default()
+            });
+            hist.push(ChatHistoryItem {
+                role: "assistant".to_string(),
+                content: "a2".to_string(),
+                speaker_user_id: None,
+                ..Default::default()
+            });
+            repo_2.update(&session).await;
+            lock_key
+        });
+
+        // M2 が resolve_and_lock_session に入った後も、M1 が T のロックを保持している間は完了しないことを確認
+        m2_started.notified().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut task2)
+                .await
+                .is_err(),
+            "task2 must stay blocked on session T's lock until task1 finishes"
+        );
+        allow_m1_finish.notify_one();
+
+        let key1 = task1.await.expect("task1");
+        let key2 = task2.await.expect("task2");
+        assert_eq!(key1, key2);
+
+        let saved = repo.find_by_post_id("m1").await.expect("saved session T");
+        let contents: Vec<&str> = saved
+            .history
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|e| e.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["q1", "a1", "q2", "a2"]);
+        let _ = std::fs::remove_file(path);
     }
 }

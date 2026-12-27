@@ -1296,6 +1296,7 @@ pub(super) async fn run_wander_tick(
                                 owner_user_id: Some(candidate.user_id.clone()),
                                 owner_acct: Some(candidate.acct.clone()),
                                 visibility: Some(reply_visibility.to_string()),
+                                reply_history_audience: None,
                                 history: Some(history_items),
                                 history_snapshots: Some(snapshots),
                                 latest_post_id: None,

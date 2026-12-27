@@ -276,6 +276,49 @@ pub fn apply_post_reply_update(
     }
 }
 
+/// 生成が中断されたターンのユーザー発言を履歴へ保存する。
+/// 後続ターンが中断された質問を踏まえて再生成できるようにする。
+pub fn record_aborted_user_turn(
+    exist: &AiChatHist,
+    model_question: &str,
+    user_id: &str,
+    is_empty_mention_invocation: bool,
+    now_ms: i64,
+) -> AiChatHist {
+    let mut history_items = exist.history.clone().unwrap_or_default();
+    history_items.push(ChatHistoryItem {
+        role: "user".to_string(),
+        content: model_question.to_string(),
+        speaker_user_id: Some(user_id.to_string()),
+        context_only: if is_empty_mention_invocation {
+            Some(true)
+        } else {
+            None
+        },
+        system_note: None,
+        at: Some(now_ms),
+        external_content_seen: None,
+    });
+    while history_items.len() > DEFAULT_MAX_HISTORY_LENGTH {
+        history_items.remove(0);
+    }
+
+    let mut session = exist.clone();
+    session.history = Some(history_items);
+    session.history_entry_count = Some(
+        exist
+            .history_entry_count
+            .unwrap_or_else(|| exist.history.as_ref().map_or(0, std::vec::Vec::len))
+            + 1,
+    );
+    session.updated_at = Some(now_ms);
+    session.expires_at = Some(now_ms + TIMEOUT_TIME_MS);
+    if session.owner_user_id.is_none() {
+        session.owner_user_id = Some(user_id.to_string());
+    }
+    session
+}
+
 /// 返信可視性の格下げ判定 (TS parity)
 pub fn resolve_reply_visibility(
     msg_visibility: Option<&str>,
@@ -312,5 +355,62 @@ pub fn extract_retract_previous_marker(text: &str) -> (bool, String) {
         (false, cleaned)
     } else {
         (true, cleaned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_post_reply_update, record_aborted_user_turn};
+    use crate::aichat::history_repository::AiChatHist;
+
+    #[test]
+    fn aborted_first_turn_preserves_user_question_for_followup_without_duplication() {
+        let initial: AiChatHist = serde_json::from_value(serde_json::json!({
+            "postId": "m1",
+            "sessionId": "session-1",
+            "createdAt": 1000,
+            "updatedAt": 1000,
+            "expiresAt": 60_000,
+            "type": "aichat",
+            "fromMention": true,
+            "isFallbackMention": false,
+            "historyEntryCount": 0,
+            "grounding": false,
+            "postIds": ["m1"],
+            "isChat": false,
+            "ownerUserId": "alice",
+            "replyHistoryAudience": "public"
+        }))
+        .unwrap();
+
+        let after_abort = record_aborted_user_turn(&initial, "最初の質問", "alice", false, 1100);
+        let aborted_hist = after_abort.history.as_ref().expect("history recorded");
+        assert_eq!(aborted_hist.len(), 1);
+        assert_eq!(aborted_hist[0].role, "user");
+        assert_eq!(aborted_hist[0].content, "最初の質問");
+        assert_eq!(after_abort.history_entry_count, Some(1));
+
+        let followup = apply_post_reply_update(
+            &after_abort,
+            "追加の質問",
+            "まとめて回答します",
+            "reply-2",
+            "alice",
+            false,
+            false,
+            false,
+            None,
+            1200,
+            "https://example.invalid",
+        );
+        let final_hist = followup.session.history.as_ref().expect("final history");
+        assert_eq!(final_hist.len(), 3);
+        assert_eq!(final_hist[0].role, "user");
+        assert_eq!(final_hist[0].content, "最初の質問");
+        assert_eq!(final_hist[1].role, "user");
+        assert_eq!(final_hist[1].content, "追加の質問");
+        assert_eq!(final_hist[2].role, "model");
+        assert_eq!(final_hist[2].content, "まとめて回答します");
+        assert_eq!(followup.session.history_entry_count, Some(3));
     }
 }

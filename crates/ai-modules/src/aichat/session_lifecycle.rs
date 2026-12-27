@@ -1,7 +1,6 @@
 //! session-lifecycle.ts の移植。セッションの分岐解決・直列化・期限管理。
 
-use super::affinity_store::normalize_acct;
-use super::history_repository::{AiChatHist, ChatHistoryRepository};
+use super::history_repository::{AiChatHist, ChatHistoryRepository, ReplyHistoryAudience};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -14,17 +13,28 @@ pub enum ReplySessionResolution {
         is_user_note_reply: bool,
         is_old_turn_reply: bool,
     },
-    SnapshotMissing {
-        reply_target_id: String,
-    },
+    Fresh,
 }
 
 pub struct MessageRef {
     pub user_id: String,
-    pub username: String,
-    pub host: Option<String>,
+    pub audience: Option<ReplyHistoryAudience>,
     pub is_chat: bool,
     pub reply_id: Option<String>,
+}
+
+impl MessageRef {
+    pub fn can_reuse_history(&self, session: &AiChatHist) -> bool {
+        if self.is_chat {
+            return session.is_chat == Some(true)
+                && session.chat_user_id.as_deref() == Some(self.user_id.as_str());
+        }
+        // 旧履歴や宛先を証明できない履歴は引き継がない。
+        session.is_chat != Some(true)
+            && session.owner_user_id.as_deref() == Some(self.user_id.as_str())
+            && self.audience.is_some()
+            && session.reply_history_audience == self.audience
+    }
 }
 
 /// 返信セッションの解決 (TS resolveReplySession parity)。
@@ -34,6 +44,10 @@ pub fn resolve_reply_session(
     msg: &MessageRef,
     prefer_linear_continuation: bool,
 ) -> ReplySessionResolution {
+    if !msg.can_reuse_history(exist) {
+        return ReplySessionResolution::Fresh;
+    }
+
     let reply_target_id = if msg.is_chat {
         None
     } else {
@@ -59,17 +73,11 @@ pub fn resolve_reply_session(
         .as_ref()
         .is_some_and(|id| bot_reply_target_ids.contains(id));
     let is_user_note_reply = reply_target_id.is_some() && !is_bot_reply_target;
-    let is_different_user = exist
-        .owner_user_id
-        .as_ref()
-        .is_some_and(|o| o != &msg.user_id);
     let is_old_turn_reply = is_bot_reply_target
         && reply_target_id
             .as_ref()
             .is_some_and(|id| id != &latest_post_id);
-    let prefer_linear = prefer_linear_continuation && !is_different_user;
-    let is_branch =
-        reply_target_id.is_some() && (is_different_user || (is_old_turn_reply && !prefer_linear));
+    let is_branch = is_old_turn_reply && !prefer_linear_continuation;
 
     let mut exist = exist.clone();
     if !exist.from_mention && exist.owner_user_id.as_deref() == Some(msg.user_id.as_str()) {
@@ -83,21 +91,8 @@ pub fn resolve_reply_session(
                 .history_snapshots
                 .as_ref()
                 .and_then(|s| s.get(target_id));
-            let base_history = if is_bot_reply_target {
-                snapshot
-                    .cloned()
-                    .or(if Some(target_id) == Some(&latest_post_id) {
-                        exist.history.clone()
-                    } else {
-                        None
-                    })
-            } else {
-                exist.history.clone()
-            };
-            let Some(base_history) = base_history else {
-                return ReplySessionResolution::SnapshotMissing {
-                    reply_target_id: target_id.clone(),
-                };
+            let Some(base_history) = snapshot.cloned() else {
+                return ReplySessionResolution::Fresh;
             };
 
             target_session = AiChatHist {
@@ -107,8 +102,6 @@ pub fn resolve_reply_session(
                 post_id: String::new(),
                 latest_post_id: None,
                 post_ids: Some(Vec::new()),
-                owner_user_id: Some(msg.user_id.clone()),
-                owner_acct: Some(normalize_acct(&msg.username, &msg.host)),
                 owner_responded: Some(exist.owner_user_id.as_deref() == Some(msg.user_id.as_str())),
                 follow_up_used: Some(false),
                 history: Some(base_history),
@@ -252,4 +245,83 @@ pub async fn find_context_session(
         return history.find_by_post_id(rid).await;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved_session(audience: Option<ReplyHistoryAudience>) -> AiChatHist {
+        let mut session: AiChatHist = serde_json::from_value(serde_json::json!({
+            "sessionId": "source",
+            "postId": "latest-bot-note",
+            "latestPostId": "latest-bot-note",
+            "postIds": ["tracked-user-note", "latest-bot-note"],
+            "createdAt": 0,
+            "type": "aichat",
+            "fromMention": true,
+            "ownerUserId": "owner",
+            "history": [{"role": "user", "content": "restricted continuation"}]
+        }))
+        .unwrap();
+        session.reply_history_audience = audience;
+        session
+    }
+
+    fn reply(user_id: &str, audience: ReplyHistoryAudience) -> MessageRef {
+        MessageRef {
+            user_id: user_id.to_string(),
+            audience: Some(audience),
+            is_chat: false,
+            reply_id: Some("tracked-user-note".to_string()),
+        }
+    }
+
+    #[test]
+    fn cross_owner_reply_to_tracked_input_cannot_inherit_history() {
+        let audience = ReplyHistoryAudience::Specified(vec!["bot".to_string()]);
+        let source = saved_session(Some(audience.clone()));
+        for current in [ReplyHistoryAudience::Public, audience] {
+            assert!(matches!(
+                resolve_reply_session(&source, &reply("other", current), false),
+                ReplySessionResolution::Fresh
+            ));
+        }
+    }
+
+    #[test]
+    fn owner_can_continue_only_with_the_same_known_audience() {
+        let audience = ReplyHistoryAudience::Specified(vec!["bot".to_string()]);
+        let source = saved_session(Some(audience.clone()));
+        for current in [
+            ReplyHistoryAudience::Public,
+            ReplyHistoryAudience::Specified(vec!["bot".to_string(), "other".to_string()]),
+        ] {
+            assert!(matches!(
+                resolve_reply_session(&source, &reply("owner", current), false),
+                ReplySessionResolution::Fresh
+            ));
+        }
+        assert!(matches!(
+            resolve_reply_session(
+                &saved_session(None),
+                &reply("owner", audience.clone()),
+                false
+            ),
+            ReplySessionResolution::Fresh
+        ));
+        let ReplySessionResolution::Ok {
+            session,
+            is_user_note_reply,
+            ..
+        } = resolve_reply_session(&source, &reply("owner", audience), false)
+        else {
+            panic!("matching owner and audience should retain history");
+        };
+        assert!(is_user_note_reply);
+        assert_eq!(
+            session.history.unwrap()[0].content,
+            "restricted continuation"
+        );
+    }
 }
