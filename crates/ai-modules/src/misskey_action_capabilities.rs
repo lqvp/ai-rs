@@ -30,12 +30,15 @@ fn optional_string(args: &serde_json::Value, key: &str) -> Option<String> {
 
 /// ノートIDの正規化 (TS optionalNoteId parity) — /notes/... URL も受理
 fn optional_note_id(args: &serde_json::Value, key: &str, server_host: &str) -> Option<String> {
-    let raw = optional_string(args, key)?;
-    if raw.len() <= 64 && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Some(raw);
+    normalize_note_id(&optional_string(args, key)?, server_host)
+}
+
+fn normalize_note_id(raw: &str, server_host: &str) -> Option<String> {
+    if !raw.is_empty() && raw.len() <= 64 && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Some(raw.to_string());
     }
     if raw.starts_with("http://") || raw.starts_with("https://") {
-        if let Ok(url) = url::Url::parse(&raw) {
+        if let Ok(url) = url::Url::parse(raw) {
             if url.host_str() != Some(server_host) {
                 return None;
             }
@@ -332,6 +335,45 @@ fn note_target_explicit(t1: &str, args: &serde_json::Value) -> bool {
         }
     }
     true
+}
+
+pub(crate) fn reaction_is_t1_grounded(
+    t1: &str,
+    note_id: &str,
+    reaction: &str,
+    server_host: &str,
+) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let normalized = normalize_for_match(t1);
+    if unreact_phrase(&normalized)
+        || !(normalized.contains("リアクション")
+            || normalized.contains("絵文字")
+            || contains_ascii_word(&normalized, "react"))
+        || reaction.trim() != reaction
+        || !crate::aichat::reaction_policy::is_single_reaction(reaction)
+    {
+        return false;
+    }
+    let server_url = url::Url::parse(server_host).ok();
+    let server_host = server_url
+        .as_ref()
+        .and_then(url::Url::host_str)
+        .unwrap_or(server_host);
+    let target_explicit = t1.split_whitespace().any(|token| {
+        let token = token.trim_matches(['(', ')', ',', '、', '。']);
+        normalize_note_id(token, server_host).as_deref() == Some(note_id)
+    });
+    let emoji_explicit = if reaction.starts_with(':') {
+        t1.match_indices(reaction).any(|(start, _)| {
+            let bytes = t1.as_bytes();
+            let end = start + reaction.len();
+            (start == 0 || bytes[start - 1] != b':') && (end == bytes.len() || bytes[end] != b':')
+        })
+    } else {
+        t1.graphemes(true).any(|grapheme| grapheme == reaction)
+    };
+    target_explicit && emoji_explicit
 }
 
 /// T1 (直接ユーザー発言) にアクションと対象が明示された参照系操作だけを許可する。
@@ -634,8 +676,7 @@ impl MisskeyActionDeps {
             })
     }
 
-    /// 第三者コンテキスト時の確認待ちラッパー (TS withWriteConfirmation parity)。
-    /// true を返した場合は execute を呼ばず needs_confirmation を返すべき
+    /// 第三者・外部コンテンツがある場合、直接発言で裏付けられない操作を確認待ちにする。
     async fn gate_write(
         &self,
         ctx: &CapabilityExecutionContext,
@@ -648,7 +689,21 @@ impl MisskeyActionDeps {
         if !ctx.has_third_party_context && !ctx.external_content_seen.load(Ordering::SeqCst) {
             return None;
         }
-        if is_t1_grounded(&ctx.t1_user_text, capability_name, args) {
+        let grounded = if capability_name == "misskey_react_note" {
+            optional_note_id(args, "noteId", &self.server_host)
+                .zip(optional_string(args, "reaction"))
+                .is_some_and(|(note_id, reaction)| {
+                    reaction_is_t1_grounded(
+                        &ctx.t1_user_text,
+                        &note_id,
+                        &reaction,
+                        &self.server_host,
+                    )
+                })
+        } else {
+            is_t1_grounded(&ctx.t1_user_text, capability_name, args)
+        };
+        if grounded {
             return None;
         }
         let args_map = args.as_object().cloned().unwrap_or_default();
