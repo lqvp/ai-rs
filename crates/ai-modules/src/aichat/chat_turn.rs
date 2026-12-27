@@ -953,9 +953,9 @@ impl AichatModule {
                                 // クリティカルセクションは Vec の extend のみで await を
                                 // 含まないためブロッキングは実質ゼロ。try_lock だと
                                 // 失敗時に書き込みがドロップして漏えい検査をすり抜ける
-                                if let Ok(mut guard) = sink.lock() {
-                                    guard.extend(private_contents);
-                                }
+                                sink.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .extend(private_contents);
                             },
                             now,
                         )

@@ -247,7 +247,7 @@ where
     let profile_summary = store.get_profile_summary(&resolved.user_id).await;
     let mut private_contents: Vec<String> = filtered
         .iter()
-        .filter(|e| e.visibility.as_deref().unwrap_or("private") == "private")
+        .filter(|e| e.visibility.as_deref() != Some("public"))
         .map(|e| e.content.clone())
         .collect();
     if let Some(summary) = &profile_summary {
