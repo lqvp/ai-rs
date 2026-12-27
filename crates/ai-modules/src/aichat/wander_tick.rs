@@ -1446,6 +1446,7 @@ pub(super) async fn run_wander_tick(
                                     context_only: None,
                                     at: Some(now_ms),
                                     system_note: None,
+                                    external_content_seen: None,
                                 },
                                 super::types::ChatHistoryItem {
                                     role: "model".to_string(),
@@ -1454,6 +1455,7 @@ pub(super) async fn run_wander_tick(
                                     context_only: None,
                                     at: Some(now_ms),
                                     system_note: None,
+                                    external_content_seen: None,
                                 },
                             ];
                             let mut snapshots = std::collections::HashMap::new();

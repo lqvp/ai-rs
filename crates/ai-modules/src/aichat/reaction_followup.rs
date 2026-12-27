@@ -431,6 +431,7 @@ async fn execute_follow_up_inner(
         context_only: None,
         at: Some(now_ms),
         system_note: None,
+        external_content_seen: None,
     });
     while next_history.len() > super::constants::DEFAULT_MAX_HISTORY_LENGTH {
         next_history.remove(0);
