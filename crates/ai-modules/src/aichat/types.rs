@@ -17,6 +17,13 @@ pub struct ChatHistoryItem {
     /// LLMにだけ見せる、発言の配送経路に関するシステム補足
     #[serde(rename = "systemNote")]
     pub system_note: Option<String>,
+    /// 生成時の外部文脈。記録がない旧モデル応答は出典不明。
+    #[serde(
+        rename = "externalContentSeen",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_content_seen: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
