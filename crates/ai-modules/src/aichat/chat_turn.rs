@@ -1739,6 +1739,8 @@ impl AichatModule {
                     if let Some(growth) =
                         super::self_improvement::growth_digest(&ctx.runtime.config)
                     {
+                        // 成長メモは第三者の会話や記憶に由来しうる。
+                        external_content_seen.store(true, Ordering::SeqCst);
                         sections.push(growth);
                     }
                 }
