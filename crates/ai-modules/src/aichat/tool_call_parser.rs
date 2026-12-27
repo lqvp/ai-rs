@@ -305,7 +305,10 @@ fn parse_embedded_json_tool_calls(content: &str) -> ParseToolCallsResult {
             let raw_fragment = &content[json_start..];
             if has_top_level_tool_calls_key(raw_fragment) {
                 let mut start = json_start;
-                let line_start = content[..json_start.saturating_sub(1)]
+                let prefix = &content[..json_start];
+                let line_start = prefix
+                    .strip_suffix('\n')
+                    .unwrap_or(prefix)
                     .rfind('\n')
                     .map_or(0, |i| i + 1);
                 let preceding_line = content[line_start..json_start].trim_end_matches(['\r', '\n']);
@@ -572,6 +575,23 @@ mod tests {
         let result = parse_tool_calls_from_content(input);
         assert_eq!(result.tool_calls.len(), 1);
         assert!(!result.cleaned_content.contains("tool_calls"));
+    }
+
+    #[test]
+    fn incomplete_embedded_json_preserves_unicode_text() {
+        let result = parse_tool_calls_from_content("返答です{\"tool_calls\": [");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.cleaned_content, "返答です");
+    }
+
+    #[test]
+    fn incomplete_embedded_json_removes_its_opening_fence() {
+        for newline in ["\n", "\r\n"] {
+            let input = format!("返答です{newline}```json{newline}{{\"tool_calls\": [");
+            let result = parse_tool_calls_from_content(&input);
+            assert!(result.tool_calls.is_empty());
+            assert_eq!(result.cleaned_content, "返答です");
+        }
     }
 
     #[test]
