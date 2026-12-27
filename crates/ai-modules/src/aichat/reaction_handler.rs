@@ -169,17 +169,12 @@ pub(super) async fn handle_reaction_notification(
     if !is_master && entry.score < min_affinity {
         return;
     }
-    let cooldown_ms = ctx
-        .runtime
-        .config
-        .aichat_reaction_follow_up()
-        .and_then(|s| s.user_cooldown_minutes)
-        .unwrap_or(360)
-        * 60_000;
-    if let Some(last) = state.followup_store.last_follow_up_at(&reactor_id).await {
-        if now_ms - last < cooldown_ms {
-            return;
-        }
+    if state
+        .followup_store
+        .is_on_cooldown(&reactor_id, ctx.runtime.config.aichat_reaction_follow_up())
+        .await
+    {
+        return;
     }
     let note_text = note
         .get("text")
