@@ -11,6 +11,24 @@ use super::module::{build_guardrail_config, AichatState, MODULE_KEY};
 const FEATURE_WANDER_RENOTE: &str = "wanderRenote";
 const FEATURE_WANDER_FOLLOW: &str = "wanderFollow";
 
+fn is_federatable_public_note(note: &serde_json::Value) -> bool {
+    note.get("visibility").and_then(serde_json::Value::as_str) == Some("public")
+        && note.get("localOnly").and_then(serde_json::Value::as_bool) == Some(false)
+        && note.get("channelId").is_none_or(serde_json::Value::is_null)
+}
+
+fn recent_action_context(
+    recent: &[super::wander_store::WanderRecentItem],
+) -> Vec<serde_json::Value> {
+    // 過去の本文・対象アカウントには公開範囲の記録がない。
+    recent
+        .iter()
+        .rev()
+        .take(8)
+        .map(|item| serde_json::json!({ "kind": item.kind }))
+        .collect()
+}
+
 /// wander ティックの実行 (TS WanderRunner.runTick の parity)。
 /// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
 pub(super) async fn run_wander_tick(
@@ -116,7 +134,7 @@ pub(super) async fn run_wander_tick(
         _ => return,
     };
 
-    // 候補フィルタ (TS parity — bot投稿/restricted/古いノート/自分を除外)
+    // 生成結果を公開・連合できるよう、本文と画像の取得元を公開・連合可能なノートに絞る。
     let max_age_ms = ctx
         .runtime
         .config
@@ -127,6 +145,7 @@ pub(super) async fn run_wander_tick(
     let self_id = ctx.runtime.self_user_id.clone().unwrap_or_default();
     let candidates: Vec<&serde_json::Value> = notes
         .iter()
+        .filter(|note| is_federatable_public_note(note))
         .filter(|note| {
             let user = note.get("user");
             let is_bot = user
@@ -137,17 +156,12 @@ pub(super) async fn run_wander_tick(
                 .and_then(|u| u.get("id"))
                 .and_then(|i| i.as_str())
                 .unwrap_or("");
-            let visibility = note
-                .get("visibility")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
             let created_at = note.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
             let age_ok = chrono::DateTime::parse_from_rfc3339(created_at)
                 .is_ok_and(|dt| now_ms - dt.timestamp_millis() < max_age_ms);
             !is_bot
                 && !user_id.is_empty()
                 && user_id != self_id
-                && (visibility == "public" || visibility == "home")
                 && age_ok
                 && note
                     .get("text")
@@ -184,8 +198,6 @@ pub(super) async fn run_wander_tick(
         can_renote: bool,
         can_follow: bool,
         suggested_emojis: Vec<String>,
-        /// マッチしたイベントフォロー (memory_id, summary) — P-07 parity
-        event_follow_up: Option<(String, String)>,
     }
 
     let heated_re = regex::Regex::new(
@@ -388,13 +400,8 @@ pub(super) async fn run_wander_tick(
                 (false, true) => "follower",
                 (false, false) => "stranger",
             };
-            let local_only = note
-                .get("localOnly")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            // タイムラインの note には isFavorited が含まれないため、
             // 既に行動したノートは acted_note_ids 側で除外する
-            let can_renote = enable_renotes && !local_only;
+            let can_renote = enable_renotes;
             let can_follow = enable_follows && !is_following;
 
             if !can_react && !can_reply && !can_follow && !can_renote {
@@ -419,7 +426,6 @@ pub(super) async fn run_wander_tick(
                 can_renote,
                 can_follow,
                 suggested_emojis: Vec::new(),
-                event_follow_up: None,
             });
         }
     }
@@ -553,120 +559,12 @@ pub(super) async fn run_wander_tick(
         rand::rng().random::<f64>(),
     );
 
-    // LLM 意思決定 (structured json — TS parity)
-    // P-07: 直接会話で覚えた出来事記憶の1回限りTL浮上フォロー候補を最大1件付与
-    // (TS parity — reply 可能な候補のみ・safe-surface のみ)
-    {
-        let followup_enabled = ctx
-            .runtime
-            .config
-            .aichat_event_follow_up()
-            .and_then(|s| s.enabled)
-            .unwrap_or(false);
-        if followup_enabled {
-            let max_per_day = ctx
-                .runtime
-                .config
-                .aichat_event_follow_up()
-                .and_then(|s| s.max_per_day)
-                .unwrap_or(3);
-            let user_cooldown_hours = ctx
-                .runtime
-                .config
-                .aichat_event_follow_up()
-                .and_then(|s| s.user_cooldown_hours)
-                .unwrap_or(72);
-            let min_age_hours = ctx
-                .runtime
-                .config
-                .aichat_event_follow_up()
-                .and_then(|s| s.min_age_hours)
-                .unwrap_or(12);
-            let max_age_days = ctx
-                .runtime
-                .config
-                .aichat_event_follow_up()
-                .and_then(|s| s.max_age_days)
-                .unwrap_or(7);
-            let guard = state_ref.lock().await;
-            let components = guard.as_ref().and_then(|st| {
-                st.memory_store.clone().map(|ms| {
-                    (
-                        ms,
-                        st.event_followup_store.clone(),
-                        st.safety_controller.clone(),
-                    )
-                })
-            });
-            drop(guard);
-            if let Some((memory_store, followup_store, safety)) = components {
-                for candidate in &mut prepared {
-                    if !candidate.can_reply {
-                        continue;
-                    }
-                    // safe-surface 判定 (TS isSafeSurfaceNoteForFollowUp parity)
-                    let note_json = candidates.iter().find(|n| {
-                        n.get("id").and_then(|i| i.as_str()) == Some(candidate.note_id.as_str())
-                    });
-                    let Some(note_json) = note_json else {
-                        continue;
-                    };
-                    let is_renote = note_json.get("renoteId").and_then(|v| v.as_str()).is_some()
-                        && note_json.get("text").and_then(|v| v.as_str()).is_none();
-                    let is_reply = note_json.get("replyId").and_then(|v| v.as_str()).is_some();
-                    let visibility = note_json
-                        .get("visibility")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("public");
-                    let is_sensitive = note_json.get("cw").and_then(|v| v.as_str()).is_some();
-                    if !super::autonomous_bus::is_safe_surface_note_for_follow_up(
-                        is_renote,
-                        is_reply,
-                        visibility,
-                        is_sensitive,
-                        note_json.get("text").and_then(|v| v.as_str()),
-                    ) {
-                        continue;
-                    }
-                    // 自律アクションのガードレール判定 (TS parity — consumeBudget: true)
-                    let decision = safety.check_autonomous_action(
-                        "eventFollowUp",
-                        Some(&candidate.user_id),
-                        true,
-                        &build_guardrail_config(&ctx.runtime.config),
-                    );
-                    match decision {
-                        super::guardrails::provenance_gate::AutonomyActionDecision::Allowed {
-                            dry_run: false,
-                        } => {}
-                        _ => continue,
-                    }
-                    if let Some(matched) = super::autonomous_bus::match_active_user_event_follow_up(
-                        &memory_store,
-                        &followup_store,
-                        &candidate.user_id,
-                        followup_enabled,
-                        max_per_day,
-                        user_cooldown_hours,
-                        min_age_hours,
-                        max_age_days,
-                        now_ms,
-                    )
-                    .await
-                    {
-                        candidate.event_follow_up = Some((matched.memory_id, matched.summary));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
+    // 会話記憶には連合可否の記録がないため、公開生成の入力に含めない。
     let candidates_payload: Vec<serde_json::Value> = prepared
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let mut obj = serde_json::json!({
+            serde_json::json!({
                 "index": i,
                 "acct": c.acct,
                 "text": c.text.chars().take(300).collect::<String>(),
@@ -681,14 +579,7 @@ pub(super) async fn run_wander_tick(
                 "canRenote": c.can_renote,
                 "canFollow": c.can_follow,
                 "suggestedEmojis": c.suggested_emojis,
-            });
-            if let Some((_, summary)) = &c.event_follow_up {
-                obj["event_follow_up_hint"] = serde_json::json!({
-                    "summary": summary,
-                    "note": "本人が直接話してくれた出来事です。触れやすい流れなら1回だけ軽く気遣っても構いません（強制ではありません）。",
-                });
-            }
-            obj
+            })
         })
         .collect();
 
@@ -726,19 +617,7 @@ pub(super) async fn run_wander_tick(
         }))
     });
 
-    let recent_actions: Vec<serde_json::Value> = wander_state_snapshot
-        .recent
-        .iter()
-        .rev()
-        .take(8)
-        .map(|item| {
-            serde_json::json!({
-                "kind": item.kind,
-                "targetAcct": item.target_acct,
-                "summary": item.summary,
-            })
-        })
-        .collect();
+    let recent_actions = recent_action_context(&wander_state_snapshot.recent);
     let mut user_payload = serde_json::json!({
         "candidates": candidates_payload,
         "mood": {
@@ -1068,15 +947,6 @@ pub(super) async fn run_wander_tick(
                                 );
                                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                             }
-                            let target_visibility = candidates
-                                .iter()
-                                .find(|n| {
-                                    n.get("id").and_then(|i| i.as_str())
-                                        == Some(candidate.note_id.as_str())
-                                })
-                                .and_then(|n| n.get("visibility"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("public");
                             let quote_text = renote
                                 .text
                                 .as_ref()
@@ -1088,7 +958,7 @@ pub(super) async fn run_wander_tick(
                                 .create_note(ai_misskey::CreateNote {
                                     text: quote_text.clone(),
                                     renote_id: Some(candidate.note_id.clone()),
-                                    visibility: Some(target_visibility.to_string()),
+                                    visibility: Some("public".to_string()),
                                     ..Default::default()
                                 })
                                 .await;
@@ -1249,18 +1119,7 @@ pub(super) async fn run_wander_tick(
                     } => (true, *dry_run),
                     _ => (false, false),
                 };
-                // visibility 継承 (TS parity — 対象が home なら home、public なら public)
-                let target_visibility = candidates
-                    .iter()
-                    .find(|n| {
-                        n.get("id").and_then(|i| i.as_str()) == Some(candidate.note_id.as_str())
-                    })
-                    .and_then(|n| n.get("visibility"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("public");
-                // 対象の visibility をそのまま継承する (2値化すると followers 等で
-                // 公開範囲が広がってしまう — hardening)
-                let reply_visibility = target_visibility;
+                let reply_visibility = "public";
                 let append_hashtag = ctx
                     .runtime
                     .config
@@ -1330,27 +1189,6 @@ pub(super) async fn run_wander_tick(
                             text: Some(final_text.clone()),
                             reply_id: Some(candidate.note_id.clone()),
                             visibility: Some(reply_visibility.to_string()),
-                            extra: {
-                                // specified への返信は visibleUserIds を引き継ぐ
-                                let mut extra = serde_json::Map::new();
-                                if reply_visibility == "specified" {
-                                    if let Some(ids) = candidates
-                                        .iter()
-                                        .find(|n| {
-                                            n.get("id").and_then(|i| i.as_str())
-                                                == Some(candidate.note_id.as_str())
-                                        })
-                                        .and_then(|n| n.get("visibleUserIds"))
-                                        .and_then(|v| v.as_array())
-                                    {
-                                        extra.insert(
-                                            "visibleUserIds".to_string(),
-                                            serde_json::Value::Array(ids.clone()),
-                                        );
-                                    }
-                                }
-                                extra
-                            },
                             ..Default::default()
                         })
                         .await;
@@ -1361,7 +1199,7 @@ pub(super) async fn run_wander_tick(
                             at: now_iso.clone(),
                             kind: "reply".to_string(),
                             target_acct: Some(candidate.acct.clone()),
-                            summary: reply.text.chars().take(80).collect(),
+                            summary: String::new(),
                         });
 
                         // bot 行動の observation memory (TS createBotActionObservation parity)
@@ -1406,22 +1244,6 @@ pub(super) async fn run_wander_tick(
                                     }
                                 }
                             }
-                        }
-
-                        // イベントフォローの消化記録 (TS markConsumed parity —
-                        // 同じ記憶を二度掘り返さない)
-                        if let Some((memory_id, _)) = &candidate.event_follow_up {
-                            let guard3 = state_ref.lock().await;
-                            if let Some(st) = guard3.as_ref() {
-                                st.event_followup_store
-                                    .mark_consumed(
-                                        memory_id,
-                                        &candidate.user_id,
-                                        chrono::Utc::now().timestamp_millis(),
-                                    )
-                                    .await;
-                            }
-                            drop(guard3);
                         }
 
                         // 履歴セッション記録 + 返信 subscribe (TS wander parity —
@@ -1648,7 +1470,7 @@ pub(super) async fn run_wander_tick(
                         at: now_iso.clone(),
                         kind: "post".to_string(),
                         target_acct: None,
-                        summary: post.text.chars().take(80).collect(),
+                        summary: String::new(),
                     });
                     // bot 行動の observation memory (TS parity)
                     let write_enabled = ctx
@@ -1719,5 +1541,45 @@ pub(super) async fn run_wander_tick(
                 })
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_federatable_public_note, recent_action_context};
+    use serde_json::json;
+
+    #[test]
+    fn wander_requires_explicitly_public_federatable_sources() {
+        assert!(is_federatable_public_note(&json!({
+            "visibility": "public", "localOnly": false
+        })));
+        for restricted in [
+            json!({"visibility": "home", "localOnly": false}),
+            json!({"visibility": "followers", "localOnly": false}),
+            json!({"visibility": "specified", "localOnly": false}),
+            json!({"localOnly": false}),
+            json!({"visibility": "public", "localOnly": true}),
+            json!({"visibility": "public", "localOnly": "false"}),
+            json!({"visibility": "public"}),
+            json!({"visibility": "public", "localOnly": false, "channelId": "channel"}),
+        ] {
+            assert!(!is_federatable_public_note(&restricted));
+        }
+    }
+
+    #[test]
+    fn legacy_recent_reply_contributes_only_its_action_kind() {
+        let legacy = serde_json::from_value(json!({
+            "at": "2026-01-01T00:00:00Z",
+            "kind": "reply",
+            "targetAcct": "@example",
+            "summary": "restricted conversation text"
+        }))
+        .unwrap();
+        assert_eq!(
+            recent_action_context(&[legacy]),
+            vec![json!({"kind": "reply"})]
+        );
     }
 }

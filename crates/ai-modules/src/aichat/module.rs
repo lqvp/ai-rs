@@ -81,8 +81,6 @@ pub struct AichatState {
     pub step2_audit: Arc<super::step2_audit::Step2AuditCoordinator>,
     /// プロンプトテンプレートローダー (TS promptTemplateLoader parity)
     pub prompt_template_loader: super::prompt_templates::PromptTemplateLoader,
-    /// イベントフォロー状態 (TS aichat-event-followup.json parity)
-    pub event_followup_store: super::autonomous_bus::EventFollowUpStore,
     /// 実行中のバックグラウンドサブエージェント数
     pub subagent_active: Arc<AtomicUsize>,
 }
@@ -332,9 +330,6 @@ impl Module for AichatModule {
                 PathBuf::from(&memory_dir).join("prompts"),
                 Some(ai_name),
                 Some(master_name),
-            ),
-            event_followup_store: super::autonomous_bus::EventFollowUpStore::new(
-                PathBuf::from(&memory_dir).join("aichat-event-followup.json"),
             ),
             subagent_active: Arc::new(AtomicUsize::new(0)),
             emoji_catalog: EmojiCatalog::new(
