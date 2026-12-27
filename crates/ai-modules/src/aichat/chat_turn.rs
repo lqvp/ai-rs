@@ -1,7 +1,9 @@
 //! チャットターン処理パイプライン (module.rs から分離)。
 //! セッション解決 → 生成 → 返信投稿 → 履歴更新 + step2監査/memory抽出 spawn。
 
-use super::chat_handler::{apply_post_reply_update, prepare_chat_turn, sanitize_display_text};
+use super::chat_handler::{
+    apply_post_reply_update, prepare_chat_turn, record_aborted_user_turn, sanitize_display_text,
+};
 use super::constants::{TIMEOUT_TIME_MS, TYPE_AICHAT};
 use super::history_repository::AiChatHist;
 use super::providers::openai::gen_text_by_openai_detailed;
@@ -1805,8 +1807,7 @@ impl AichatModule {
             .await;
 
         // 生成前にセッションを永続化 (TS parity — 初回生成中の割り込みも
-        // 同じセッションへ乗せるため、応答完了を待たずに保存する。
-        // 中断された場合でもユーザー発言が履歴に残り、後続ターンがそれを踏まえて再生成する)
+        // 同じセッションへ乗せるため、応答完了を待たずに保存する)
         if exist.session_id.is_some() {
             history_repo.update(&exist).await;
         } else {
@@ -1843,8 +1844,16 @@ impl AichatModule {
         };
         let Some(result) = gen_result else {
             // 中断された (TS TurnSupersededError parity) —
-            // ユーザー入力は既に履歴へ記録済みなので、後続ターンが
-            // それを踏まえて再生成する。投稿せず静かに終了する
+            // 中断されたターンのユーザー入力を履歴へ保存してからロックを解放し、
+            // 後続ターンがそれを踏まえて再生成できるようにする。投稿せず静かに終了する
+            let aborted_session = record_aborted_user_turn(
+                &exist,
+                &prep.model_question,
+                &msg.user_id,
+                prep.is_empty_mention_invocation,
+                now_ms,
+            );
+            history_repo.update(&aborted_session).await;
             self.turn_controller
                 .finish_generation(&turn_key, false)
                 .await;
