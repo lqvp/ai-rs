@@ -634,8 +634,7 @@ impl MisskeyActionDeps {
             })
     }
 
-    /// 第三者コンテキスト時の確認待ちラッパー (TS withWriteConfirmation parity)。
-    /// true を返した場合は execute を呼ばず needs_confirmation を返すべき
+    /// 第三者・外部コンテンツがある場合、直接発言で裏付けられない操作を確認待ちにする。
     async fn gate_write(
         &self,
         ctx: &CapabilityExecutionContext,

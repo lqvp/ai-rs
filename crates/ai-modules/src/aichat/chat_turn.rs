@@ -1664,7 +1664,12 @@ impl AichatModule {
         let extra_system_sections = {
             // フォールバック URL 情報 (TS collectUrlInfo parity —
             // web ツール有効時にURLプレビューを参考データとして注入)
-            let mut sections: Vec<_> = growth.into_iter().collect();
+            let mut sections = Vec::new();
+            if let Some(growth) = growth {
+                // 成長メモは第三者の会話や記憶に由来しうる。
+                external_content_seen.store(true, Ordering::SeqCst);
+                sections.push(growth);
+            }
             if web_tools_enabled {
                 let preview = super::url_context::collect_url_info(
                     &prep.ai_chat,
