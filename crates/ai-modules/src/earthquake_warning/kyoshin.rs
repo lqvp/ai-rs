@@ -176,26 +176,49 @@ fn gif_bytes_to_intensities(gif_bytes: &[u8]) -> Option<Vec<KyoshinSample>> {
     Some(out)
 }
 
-/// 指定した JST 時刻のフレームを観測点インデックス对齐の震度マップで取得する
-/// (揺れ検知ループ用)。失敗時は None
-pub async fn fetch_intensity_map_at(
-    client: &reqwest::Client,
-    t: chrono::DateTime<chrono::Utc>,
-) -> Option<Vec<Option<f64>>> {
-    // テスト用にベース URL を差し替えられるようにする (E2E で合成フレームを供給)
-    let base = std::env::var("KYOSHIN_BASE_URL")
-        .unwrap_or_else(|_| "http://www.kmoni.bosai.go.jp".to_string());
-    let url = format!(
-        "{base}/data/map_img/RealTimeImg/jma_s/{date}/{ts}.jma_s.gif",
-        date = t.format("%Y%m%d"),
-        ts = t.format("%Y%m%d%H%M%S"),
-    );
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+// 長周期地震動モニタが HTTPS で配信する強震モニタ画像。
+const OBSERVATION_BASE_URL: &str = "https://www.lmoni.bosai.go.jp/img_svr";
+
+pub(super) struct ObservationClient(reqwest::Client);
+
+impl ObservationClient {
+    pub(super) fn new() -> reqwest::Result<Self> {
+        ai_misskey::bundled_roots_client_builder()
+            .https_only(true)
+            .timeout(std::time::Duration::from_millis(2500))
+            .build()
+            .map(Self)
     }
-    let bytes = resp.bytes().await.ok()?;
-    gif_bytes_to_intensity_map(&bytes)
+
+    async fn fetch_frame(
+        &self,
+        base: &str,
+        t: chrono::DateTime<chrono::Utc>,
+    ) -> Option<impl AsRef<[u8]> + use<>> {
+        let url = format!(
+            "{base}/data/map_img/RealTimeImg/jma_s/{date}/{ts}.jma_s.gif",
+            date = t.format("%Y%m%d"),
+            ts = t.format("%Y%m%d%H%M%S"),
+        );
+        let resp = self.0.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.bytes().await.ok()
+    }
+
+    /// 指定した JST 時刻のフレームを観測点順の震度マップで取得する。
+    pub(super) async fn fetch_intensity_map_at(
+        &self,
+        t: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Vec<Option<f64>>> {
+        // E2E の合成フレームも HTTPS で取得する。
+        let base = std::env::var("KYOSHIN_BASE_URL");
+        let bytes = self
+            .fetch_frame(base.as_deref().unwrap_or(OBSERVATION_BASE_URL), t)
+            .await?;
+        gif_bytes_to_intensity_map(bytes.as_ref())
+    }
 }
 
 /// 最新のリアルタイム震度を取得する。GIF は 1-2 秒遅延で公開されるため
@@ -203,28 +226,14 @@ pub async fn fetch_intensity_map_at(
 /// 失敗時は None (呼び出し側は画像なしではなくオーバーレイなしで続行する)
 pub async fn fetch_realtime_intensities(max_back_seconds: i64) -> Option<Vec<KyoshinSample>> {
     let now_jst = chrono::Utc::now() + chrono::Duration::hours(9);
-    let client = ai_misskey::bundled_roots_client_builder()
-        .timeout(std::time::Duration::from_millis(2500))
-        .build()
-        .ok()?;
+    let client = ObservationClient::new().ok()?;
     // 反映遅延を考慮して 2 秒前から遡る
     for back in 2..(2 + max_back_seconds) {
         let t = now_jst - chrono::Duration::seconds(back);
-        let url = format!(
-            "http://www.kmoni.bosai.go.jp/data/map_img/RealTimeImg/jma_s/{date}/{ts}.jma_s.gif",
-            date = t.format("%Y%m%d"),
-            ts = t.format("%Y%m%d%H%M%S"),
-        );
-        let Ok(resp) = client.get(&url).send().await else {
+        let Some(bytes) = client.fetch_frame(OBSERVATION_BASE_URL, t).await else {
             continue;
         };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
-        if let Some(samples) = gif_bytes_to_intensities(&bytes) {
+        if let Some(samples) = gif_bytes_to_intensities(bytes.as_ref()) {
             tracing::info!(
                 back_seconds = back,
                 points = samples.len(),
@@ -240,6 +249,18 @@ pub async fn fetch_realtime_intensities(max_back_seconds: i64) -> Option<Vec<Kyo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn observation_client_rejects_plaintext_requests() {
+        let client = ObservationClient::new().expect("observation client");
+        let error = client
+            .0
+            .get("http://localhost")
+            .send()
+            .await
+            .expect_err("plaintext observation URL must be rejected");
+        assert!(error.is_builder(), "{error}");
+    }
 
     #[test]
     fn points_loaded() {
