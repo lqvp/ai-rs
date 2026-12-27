@@ -148,7 +148,7 @@ impl SocialAckStore {
             .unwrap_or(false)
     }
 
-    /// 予約した時刻がそのまま残っていれば取り消す (API 失敗時のみ)。
+    /// 実行中止や API 失敗時に、予約した時刻がそのまま残っていれば取り消す。
     pub async fn release_renote_ack(&self, user_id: &str, reserved_at: i64) {
         let user_id = user_id.to_string();
         let _ = self
@@ -358,9 +358,10 @@ pub(super) async fn handle_renote_notification(
             }
             () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
         }
-        // 待機中に opt-out や自動リアクション無効化へ変わっていたら中止する
+        // 待機中に変わった設定を送信直前に確認する。予算は予約済み。
         if actor_opted_out(&ctx2, &affinity_for_ack, &actor_for_ack).await
             || !reaction_enabled_for(&ctx2, &actor_id).await
+            || !guardrail_feature_enabled(&safety_controller, FEATURE_RENOTE_ACK, &guardrail_config)
         {
             social_ack_store.release_renote_ack(&actor_id, now_ms).await;
             return;
@@ -475,7 +476,13 @@ pub(super) async fn handle_follow_notification(
             () = cancel.cancelled() => return,
             () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
         }
-        if actor_opted_out(&ctx2, &affinity_for_follow, &actor_for_follow).await {
+        if actor_opted_out(&ctx2, &affinity_for_follow, &actor_for_follow).await
+            || !guardrail_feature_enabled(
+                &safety_controller,
+                FEATURE_FOLLOW_BACK,
+                &guardrail_config,
+            )
+        {
             return;
         }
         match ctx2.runtime.api.follow(&actor_id).await {
