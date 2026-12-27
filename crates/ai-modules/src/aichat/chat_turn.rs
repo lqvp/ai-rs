@@ -699,12 +699,12 @@ impl AichatModule {
         raw_text: &str,
         is_master: bool,
         now_ms: i64,
-    ) -> (String, String) {
+    ) -> (String, super::memory::memory_context::MemoryPromptContext) {
         let query_hint: String = raw_text.chars().take(200).collect();
         {
             let guard = self.state.lock().await;
             let mut affinity_text = String::new();
-            let mut memory_text = String::new();
+            let mut memory_context = super::memory::memory_context::MemoryPromptContext::default();
             if let Some(state) = guard.as_ref() {
                 let user_ref = super::affinity_store::AffinityUserRef {
                     id: Some(msg.user_id.clone()),
@@ -728,7 +728,7 @@ impl AichatModule {
                     ignore_threshold,
                 );
                 if let Some(store) = &state.memory_store {
-                    memory_text = super::memory::memory_context::build_memory_prompt_context(
+                    memory_context = super::memory::memory_context::build_memory_prompt_context(
                         store,
                         &super::memory::memory_context::BuildMemoryContextOptions {
                             user_id: msg.user_id.clone(),
@@ -754,7 +754,7 @@ impl AichatModule {
                     .await;
                 }
             }
-            (affinity_text, memory_text)
+            (affinity_text, memory_context)
         }
     }
 
@@ -1539,7 +1539,7 @@ impl AichatModule {
             turn_notice.as_deref(),
             &playbook_text,
             &affinity_context,
-            &memory_context,
+            &memory_context.text,
             &llm_cfg,
             &api_key,
             "",
@@ -1603,6 +1603,16 @@ impl AichatModule {
                 ctx.runtime.self_user_id.as_deref().unwrap_or(""),
             );
 
+        let growth_digest =
+            if is_verified_master_user_id(&ctx.runtime.config, msg) && !has_third_party_context {
+                super::self_improvement::growth_digest(&ctx.runtime.config)
+            } else {
+                None
+            };
+        // 保存時に要約・整形されても、元の第三者データは操作の根拠にできない。
+        let has_untrusted_stored_context =
+            memory_context.has_shared_observations || growth_digest.is_some();
+
         // 反応経路 (presence / Step2 / react_only) を同じ許可条件で統一する
         let turn_allow_reaction = ctx
             .runtime
@@ -1612,7 +1622,8 @@ impl AichatModule {
             .and_then(|s| s.allow_reaction)
             .unwrap_or(true)
             && is_master
-            && !has_third_party_context;
+            && !has_third_party_context
+            && !has_untrusted_stored_context;
 
         if !msg.is_chat {
             presence_signaler
@@ -1650,7 +1661,7 @@ impl AichatModule {
 
         // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
         // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
-        let external_content_seen = Arc::new(AtomicBool::new(false));
+        let external_content_seen = Arc::new(AtomicBool::new(has_untrusted_stored_context));
         let (capability_state, mut capability_specs, mut capability_names) =
             build_capability_state(
                 ctx,
@@ -1674,21 +1685,16 @@ impl AichatModule {
             capability_names.insert(super::subagent::SUBAGENT_TOOL_START.to_string());
         }
 
-        let growth =
-            if is_verified_master_user_id(&ctx.runtime.config, msg) && !has_third_party_context {
-                super::self_improvement::growth_digest(&ctx.runtime.config)
-            } else {
-                None
-            };
         // 生成メモは出典を検証できない混合データとして扱う。
         let has_untrusted_mcp_context = has_third_party_context
-            || growth.is_some()
+            || growth_digest.is_some()
+            || has_untrusted_stored_context
             || has_untrusted_model_history(prep.ai_chat.history.as_deref().unwrap_or(&[]));
         let extra_system_sections = {
             // フォールバック URL 情報 (TS collectUrlInfo parity —
             // web ツール有効時にURLプレビューを参考データとして注入)
             let mut sections = Vec::new();
-            if let Some(growth) = growth {
+            if let Some(growth) = growth_digest {
                 // 成長メモは第三者の会話や記憶に由来しうる。
                 external_content_seen.store(true, Ordering::SeqCst);
                 sections.push(growth);
@@ -2058,7 +2064,7 @@ impl AichatModule {
         if posted.is_err() {
             return Ok(MentionResult::handled());
         }
-        if retract_previous {
+        if retract_previous && !has_untrusted_stored_context {
             let previous_id = previous_reply_in_session(&exist).filter(|id| *id != msg.id);
             if let Some(previous_id) = previous_id {
                 if let Err(error) = delete_previous_own_note(ctx, previous_id).await {
