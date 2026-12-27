@@ -11,6 +11,15 @@ use super::module::{build_guardrail_config, AichatState, MODULE_KEY};
 const FEATURE_WANDER_RENOTE: &str = "wanderRenote";
 const FEATURE_WANDER_FOLLOW: &str = "wanderFollow";
 
+fn is_wander_source_allowed(note: &serde_json::Value) -> bool {
+    // 候補全件が同じプロンプトに入るため、ローカル限定ノートは入力時点で除外する。
+    note.get("localOnly").and_then(serde_json::Value::as_bool) == Some(false)
+        && matches!(
+            note.get("visibility").and_then(serde_json::Value::as_str),
+            Some("public" | "home")
+        )
+}
+
 /// wander ティックの実行 (TS WanderRunner.runTick の parity)。
 /// スケジューラ判定 → 通過時にタイムライン取得 → LLM意思決定 → アクション実行
 pub(super) async fn run_wander_tick(
@@ -137,17 +146,13 @@ pub(super) async fn run_wander_tick(
                 .and_then(|u| u.get("id"))
                 .and_then(|i| i.as_str())
                 .unwrap_or("");
-            let visibility = note
-                .get("visibility")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
             let created_at = note.get("createdAt").and_then(|c| c.as_str()).unwrap_or("");
             let age_ok = chrono::DateTime::parse_from_rfc3339(created_at)
                 .is_ok_and(|dt| now_ms - dt.timestamp_millis() < max_age_ms);
             !is_bot
                 && !user_id.is_empty()
                 && user_id != self_id
-                && (visibility == "public" || visibility == "home")
+                && is_wander_source_allowed(note)
                 && age_ok
                 && note
                     .get("text")
@@ -388,13 +393,9 @@ pub(super) async fn run_wander_tick(
                 (false, true) => "follower",
                 (false, false) => "stranger",
             };
-            let local_only = note
-                .get("localOnly")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
             // タイムラインの note には isFavorited が含まれないため、
             // 既に行動したノートは acted_note_ids 側で除外する
-            let can_renote = enable_renotes && !local_only;
+            let can_renote = enable_renotes;
             let can_follow = enable_follows && !is_following;
 
             if !can_react && !can_reply && !can_follow && !can_renote {
@@ -1718,6 +1719,36 @@ pub(super) async fn run_wander_tick(
                         && decision.post.as_ref().is_some_and(|p| p.poll.is_some()),
                 })
                 .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_wander_source_allowed;
+    use serde_json::json;
+
+    #[test]
+    fn wander_excludes_local_only_sources_even_with_eligible_visibility() {
+        for visibility in ["public", "home"] {
+            assert!(is_wander_source_allowed(
+                &json!({"visibility": visibility, "localOnly": false})
+            ));
+            assert!(!is_wander_source_allowed(
+                &json!({"visibility": visibility, "localOnly": true})
+            ));
+        }
+    }
+
+    #[test]
+    fn wander_rejects_unverified_federation_or_visibility() {
+        for note in [
+            json!({"visibility": "public"}),
+            json!({"visibility": "public", "localOnly": "false"}),
+            json!({"visibility": "followers", "localOnly": false}),
+            json!({"localOnly": false}),
+        ] {
+            assert!(!is_wander_source_allowed(&note));
         }
     }
 }
