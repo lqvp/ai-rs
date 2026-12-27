@@ -109,6 +109,7 @@ maxToolsPerServer = 10
 
 - `GET /health` は `200` で `{"status":"ok"}` を返します。
 - `POST /mcp` が JSON-RPC のエンドポイントです。ステートレスで、セッション ID は発行しません。
+- `POST /mcp` は `Content-Type: application/json` を必須とし、その他の形式は `415` を返します。ブラウザからの呼び出しには対応せず、`Origin` ヘッダーがある要求には `403` を返します。クライアント認証はないため、信頼できるローカル環境や内部ネットワークに限って公開してください。
 - `initialize`、`notifications/initialized`、`tools/list`、`tools/call` を処理します。
 - `notifications/initialized` は `202` と空のボディを返します。
 - 未知のメソッドは JSON-RPC エラー `-32601`、不正な JSON は HTTP `400` と JSON-RPC エラー `-32700` を返します。

@@ -4,6 +4,7 @@ use super::memory_normalize::tokenize_for_retrieval;
 use super::memory_retriever::{has_query_relevance, score_memory_for_query};
 use super::memory_store::AichatMemoryStore;
 use super::types::MemoryEntry;
+use crate::aichat::affinity_store::AffinityStore;
 use crate::aichat::types::{OpenaiFunctionTool, OpenaiToolCall};
 use std::collections::HashSet;
 
@@ -122,27 +123,17 @@ fn format_memory(entry: &MemoryEntry, now: i64) -> String {
     .join("\n")
 }
 
-pub struct MemoryToolUserResolution {
-    pub user_id: String,
-    pub acct: Option<String>,
-}
-
 const MAX_RESULT_CHARS: usize = 6000;
 
 /// memory_search ツールの実行 (TS executeMemoryToolCall parity)。
-/// resolve_user / is_user_opted_out / on_private_memories_read は
-/// 呼び出し側 (index) が注入する
-pub async fn execute_memory_tool_call<F, R, O>(
+pub async fn execute_memory_tool_call<F>(
     call: &OpenaiToolCall,
     store: &AichatMemoryStore,
-    resolve_user: R,
-    is_user_opted_out: O,
+    affinity: &AffinityStore,
     on_private_memories_read: F,
     now: i64,
 ) -> String
 where
-    R: std::future::Future<Output = Option<MemoryToolUserResolution>>,
-    O: std::future::Future<Output = bool>,
     F: FnOnce(Vec<String>),
 {
     if call.function.name != MEMORY_TOOL_SEARCH {
@@ -183,17 +174,37 @@ where
         .filter(|l| *l >= 1)
         .map_or(5, |l| l.min(MAX_RESULTS) as usize);
 
-    let Some(resolved) = resolve_user.await else {
-        return format!(
-            "Error: ユーザー \"{user_reference}\" を解決できませんでした。ユーザー名/hostまたはユーザーIDを確認し、必要なら misskey_search_users や misskey_user_notes で公開情報を調べてください。"
-        );
+    let consent_error = "Error: 対象ユーザーの長期記憶の参照可否を確認できませんでした。";
+    let (user_id, acct, response_opted_out) = match affinity
+        .resolve_memory_subject(&user_reference)
+        .await
+    {
+        Ok(Some(subject)) => subject,
+        Ok(None) => {
+            return format!(
+                "Error: ユーザー \"{user_reference}\" を解決できませんでした。ユーザー名/hostまたはユーザーIDを確認し、必要なら misskey_search_users や misskey_user_notes で公開情報を調べてください。"
+            )
+        }
+        Err(error) => {
+            tracing::warn!(%error, "memory search affinity read failed");
+            return consent_error.to_string();
+        }
     };
-    let opted_out = is_user_opted_out.await;
-    if opted_out {
-        return format!(
-            "対象ユーザー {} は長期記憶の保存・参照または藍チャット応答を停止しています。memoryは使わず、公開情報だけを使うか、できない旨を簡潔に伝えてください。",
-            resolved.acct.clone().unwrap_or_else(|| resolved.user_id.clone())
-        );
+    let opted_out_message = || {
+        format!("対象ユーザー {acct} は長期記憶の保存・参照または藍チャット応答を停止しています。memoryは使わず、公開情報だけを使うか、できない旨を簡潔に伝えてください。")
+    };
+    if response_opted_out {
+        return opted_out_message();
+    }
+    let memory = match store.load_for_search().await {
+        Ok(memory) => memory,
+        Err(error) => {
+            tracing::warn!(%error, "memory search store read failed");
+            return consent_error.to_string();
+        }
+    };
+    if memory.memory_opt_out_users.contains_key(&user_id) {
+        return opted_out_message();
     }
 
     let generic = generic_memory_query_tokens();
@@ -221,16 +232,15 @@ where
     let is_broad_profile_query =
         query_tokens.is_empty() || query_tokens.iter().all(|t| broad.contains(t.as_str()));
 
-    let entries = store.get_entries().await;
-    let mut filtered: Vec<MemoryEntry> = entries
-        .iter()
+    let mut filtered: Vec<MemoryEntry> = memory
+        .entries
+        .into_iter()
         .filter(|entry| {
-            entry.user_id.as_deref() == Some(resolved.user_id.as_str())
+            entry.user_id.as_deref() == Some(user_id.as_str())
                 && entry.scope != "bot"
                 && is_retrievable(entry, now)
                 && (is_broad_profile_query || has_query_relevance(entry, &query_tokens, now))
         })
-        .cloned()
         .collect();
     filtered.sort_by(|a, b| {
         let diff = score_memory_for_query(b, &query_tokens, now)
@@ -244,13 +254,13 @@ where
     });
     filtered.truncate(limit);
 
-    let profile_summary = store.get_profile_summary(&resolved.user_id).await;
+    let profile_summary = memory.profile_summaries.get(&user_id);
     let mut private_contents: Vec<String> = filtered
         .iter()
-        .filter(|e| e.visibility.as_deref().unwrap_or("private") == "private")
+        .filter(|e| e.visibility.as_deref() != Some("public"))
         .map(|e| e.content.clone())
         .collect();
-    if let Some(summary) = &profile_summary {
+    if let Some(summary) = profile_summary {
         if !summary.content.is_empty() {
             private_contents.push(summary.content.clone());
         }
@@ -260,17 +270,11 @@ where
     }
 
     let mut sections = vec![
-        format!(
-            "target_user: {}",
-            resolved
-                .acct
-                .clone()
-                .unwrap_or_else(|| "(acct不明)".to_string())
-        ),
-        format!("target_user_id: {}", resolved.user_id),
+        format!("target_user: {acct}"),
+        format!("target_user_id: {user_id}"),
         format!("memory_count: {}", filtered.len()),
     ];
-    if let Some(summary) = &profile_summary {
+    if let Some(summary) = profile_summary {
         if !summary.content.is_empty() {
             sections.push(format!("profile_summary: {}", summary.content));
         }
@@ -293,5 +297,76 @@ where
         )
     } else {
         joined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aichat::affinity_store::AffinityUserRef;
+    use crate::aichat::memory::types::{create_empty_memory_file, UserProfileSummary};
+
+    #[tokio::test]
+    async fn memory_search_requires_consent_for_the_resolved_id() {
+        let dir = std::env::temp_dir().join(format!("memory-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let affinity_path = dir.join("affinity.json");
+        let memory_path = dir.join("memory.json");
+        let affinity = AffinityStore::new(affinity_path.clone());
+        let store = AichatMemoryStore::new(memory_path.clone());
+        let subject = AffinityUserRef {
+            id: Some("remote-id".to_string()),
+            username: "subject".to_string(),
+            host: Some("example.test".to_string()),
+            is_bot: false,
+        };
+        affinity.set_opted_out(&subject, false, None).await;
+        let mut memory = create_empty_memory_file();
+        memory.profile_summaries.insert(
+            "remote-id".to_string(),
+            UserProfileSummary {
+                user_id: "remote-id".to_string(),
+                content: "synthetic profile content".to_string(),
+                revision: 1,
+                generated_at: 0,
+                source_entry_ids: vec![],
+            },
+        );
+        std::fs::write(&memory_path, serde_json::to_vec(&memory).unwrap()).unwrap();
+        let call = OpenaiToolCall {
+            id: "test".to_string(),
+            r#type: "function".to_string(),
+            function: crate::aichat::types::OpenaiToolCallFunction {
+                name: MEMORY_TOOL_SEARCH.to_string(),
+                arguments: serde_json::json!({ "user": "@subject@example.test" }).to_string(),
+            },
+        };
+        let allowed = execute_memory_tool_call(
+            &call,
+            &store,
+            &affinity,
+            |private| assert_eq!(private, ["synthetic profile content"]),
+            0,
+        )
+        .await;
+        assert!(allowed.contains("target_user_id: remote-id"));
+        assert!(allowed.contains("synthetic profile content"));
+
+        let search_denied = || {
+            execute_memory_tool_call(&call, &store, &affinity, |_| panic!("private data read"), 0)
+        };
+        affinity.set_opted_out(&subject, true, None).await;
+        assert!(search_denied().await.contains("停止しています"));
+
+        affinity.set_opted_out(&subject, false, None).await;
+        store.set_memory_opt_out("remote-id", true).await;
+        assert!(search_denied().await.contains("停止しています"));
+
+        std::fs::write(&memory_path, "{").unwrap();
+        assert!(search_denied().await.starts_with("Error:"));
+        std::fs::write(&memory_path, serde_json::to_vec(&memory).unwrap()).unwrap();
+        std::fs::write(&affinity_path, "{").unwrap();
+        assert!(search_denied().await.starts_with("Error:"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

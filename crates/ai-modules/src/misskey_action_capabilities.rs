@@ -229,7 +229,7 @@ fn unrenote_phrase(t1: &str) -> bool {
         || contains_ascii_word(t1, "unrenote")
 }
 
-fn action_explicit(t1: &str, capability_name: &str, args: &serde_json::Value) -> bool {
+fn reference_action_explicit(t1: &str, capability_name: &str) -> bool {
     match capability_name {
         "misskey_follow_user" => {
             (t1.contains("フォロー") && !unfollow_phrase(t1)) || contains_ascii_word(t1, "follow")
@@ -244,20 +244,6 @@ fn action_explicit(t1: &str, capability_name: &str, args: &serde_json::Value) ->
                     || contains_ascii_word(t1, "rn"))
         }
         "misskey_unrenote_note" => unrenote_phrase(t1),
-        "misskey_create_note" => {
-            if optional_string(args, "replyId").is_some() {
-                t1.contains("返信") || t1.contains("リプライ") || contains_ascii_word(t1, "reply")
-            } else if optional_string(args, "renoteId").is_some() {
-                t1.contains("引用") || contains_ascii_word(t1, "quote")
-            } else {
-                t1.contains("投稿")
-                    || t1.contains("ポスト")
-                    || contains_ascii_word(t1, "post")
-                    || t1.contains("書いて")
-                    || t1.contains("ノートして")
-                    || t1.contains("つぶやいて")
-            }
-        }
         "misskey_delete_note" => {
             (t1.contains("削除") || t1.contains("消して") || contains_ascii_word(t1, "delete"))
                 && !unreact_phrase(t1)
@@ -351,14 +337,6 @@ fn note_target_explicit(t1: &str, args: &serde_json::Value) -> bool {
     true
 }
 
-fn generated_text_explicit(t1: &str, args: &serde_json::Value) -> bool {
-    let Some(text) = optional_string(args, "text") else {
-        return true;
-    };
-    let normalized = normalize_for_match(&text);
-    normalized.is_empty() || t1.contains(&normalized)
-}
-
 pub(crate) fn reaction_is_t1_grounded(
     t1: &str,
     note_id: &str,
@@ -398,23 +376,20 @@ pub(crate) fn reaction_is_t1_grounded(
     target_explicit && emoji_explicit
 }
 
-/// T1 (直接ユーザー発言) だけで write 操作が明示されているかを判定する。
-/// action・target・生成本文 (create_note) のすべてが T1 に現れる場合のみ true。
+/// T1 (直接ユーザー発言) にアクションと対象が明示された参照系操作だけを許可する。
+/// ノート作成とリアクション付与は、投稿設定や絵文字まで T1 から確定できないため確認する。
 fn is_t1_grounded(t1_user_text: &str, capability_name: &str, args: &serde_json::Value) -> bool {
     let t1 = normalize_for_match(t1_user_text);
     if t1.is_empty() {
         return false;
     }
-    if !action_explicit(&t1, capability_name, args) {
+    if !reference_action_explicit(&t1, capability_name) {
         return false;
     }
     if !note_target_explicit(&t1, args) {
         return false;
     }
     if !user_target_explicit(&t1, args) {
-        return false;
-    }
-    if capability_name == "misskey_create_note" && !generated_text_explicit(&t1, args) {
         return false;
     }
     true
@@ -1430,6 +1405,20 @@ mod tests {
                 expected: true,
             },
             Case {
+                name: "react with explicit emoji still requires confirmation",
+                t1: "abc123 に👍リアクションして",
+                capability: "misskey_react_note",
+                args: json!({"noteId": "abc123", "reaction": "👍"}),
+                expected: false,
+            },
+            Case {
+                name: "reaction is selected outside the direct request",
+                t1: "abc123 に👍リアクションして",
+                capability: "misskey_react_note",
+                args: json!({"noteId": "abc123", "reaction": "👎"}),
+                expected: false,
+            },
+            Case {
                 name: "unreact explicit",
                 t1: "abc123 のリアクションを消して",
                 capability: "misskey_unreact_note",
@@ -1451,18 +1440,27 @@ mod tests {
                 expected: false,
             },
             Case {
-                name: "create note exact text and action",
+                name: "create note with defaults still requires confirmation",
                 t1: "こんにちは と投稿して",
                 capability: "misskey_create_note",
                 args: json!({"text": "こんにちは"}),
-                expected: true,
+                expected: false,
             },
             Case {
-                name: "create reply exact text and action",
+                name: "explicit note text does not authorize publication fields",
+                t1: "こんにちは と投稿して",
+                capability: "misskey_create_note",
+                args: json!({
+                    "text": "こんにちは", "visibility": "public", "localOnly": true, "cw": "注記"
+                }),
+                expected: false,
+            },
+            Case {
+                name: "create reply with explicit text still requires confirmation",
                 t1: "abc123 に返信して こんにちは",
                 capability: "misskey_create_note",
                 args: json!({"text": "こんにちは", "replyId": "abc123"}),
-                expected: true,
+                expected: false,
             },
             Case {
                 name: "create reply generated text differs",

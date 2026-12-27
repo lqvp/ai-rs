@@ -227,6 +227,23 @@ where
         Ok(inner.state.clone().expect("state initialized"))
     }
 
+    /// 同意判定では読み込みエラー時にキャッシュや既定値へフォールバックしない。
+    pub async fn load_checked(
+        &self,
+        decode: impl FnOnce(serde_json::Value) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let inner = self.inner.lock().await;
+        let raw = match std::fs::read_to_string(&self.file_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && inner.last_stat.is_none() => {
+                return Ok((self.create_default)());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        decode(strip_dangerous_keys(value))
+    }
+
     /// 直列化された更新 (TS update parity)。
     /// mutator は (next, write) を返す — write=false なら永続化しない
     pub async fn update<R>(&self, mutator: impl FnOnce(&mut T) -> (R, bool)) -> Result<R, String> {

@@ -156,6 +156,12 @@ impl AichatMemoryStore {
         self.store.load().await
     }
 
+    pub(super) async fn load_for_search(&self) -> Result<AichatMemoryFile, String> {
+        self.store
+            .load_checked(|raw| serde_json::from_value(raw).map_err(|e| e.to_string()))
+            .await
+    }
+
     pub async fn get_entries(&self) -> Vec<MemoryEntry> {
         self.store.load().await.map_or_default(|f| f.entries)
     }
