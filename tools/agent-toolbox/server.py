@@ -158,6 +158,8 @@ def run_python(
     code: str,
     timeout_seconds: int = 15,
     workspace: Path | None = None,
+    *,
+    pass_fds: tuple[int, ...] = (),
 ) -> str:
     """Execute Python 3 code in a temporary, minimally configured environment."""
     if not isinstance(code, str):
@@ -196,6 +198,7 @@ def run_python(
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
                 close_fds=True,
+                pass_fds=pass_fds,
             )
             assert proc.stdin is not None
             try:
@@ -835,7 +838,7 @@ import types
 
 _PLUGIN_PATH = %(plugin_path)s
 _PLUGIN_SOURCE = %(plugin_source)s
-_RESULT_PATH = %(result_path)s
+_RESULT_FD = %(result_fd)d
 _ARGUMENTS = json.loads(base64.b64decode(%(arguments_b64)s).decode("utf-8"))
 _WORKSPACE = pathlib.Path(os.environ["AGENT_WORKSPACE"])
 _CAPTURED = io.StringIO()
@@ -862,7 +865,7 @@ try:
         _text = _result
     else:
         _text = json.dumps(_result, ensure_ascii=False)
-    with open(_RESULT_PATH, "w", encoding="utf-8") as _handle:
+    with os.fdopen(_RESULT_FD, "w", encoding="utf-8") as _handle:
         _handle.write(_text)
 except BaseException:
     _flush_captured()
@@ -904,39 +907,36 @@ def _execute_plugin(
         arguments_json.encode("utf-8")
     ).decode("ascii")
 
-    result_fd, result_path = tempfile.mkstemp(
-        prefix="agent-toolbox-plugin-result-"
-    )
-    os.close(result_fd)
-    try:
+    # 親はプラグインが差し替えられるパスを開き直さない。
+    with tempfile.TemporaryFile() as result_file:
+        result_fd = result_file.fileno()
         code = _PLUGIN_RUNNER % {
             "plugin_path": repr(str(spec.path)),
             "plugin_source": repr(spec.source),
-            "result_path": repr(result_path),
+            "result_fd": result_fd,
             "arguments_b64": repr(arguments_b64),
         }
         raw = run_python(
             code,
             timeout_seconds=spec.timeout_seconds,
             workspace=root,
+            pass_fds=(result_fd,),
         )
         exit_code, timed_out, _ = _parse_run_python_output(raw)
         if timed_out or exit_code != 0:
             raise ToolError(f"plugin {spec.name} failed:\n{raw}")
         try:
-            result_text = Path(result_path).read_text(
-                encoding="utf-8", errors="replace"
-            )
+            # 子孫に共有されたファイル位置や EOF 待ちに依存しない。
+            result_bytes = os.pread(result_fd, PYTHON_FILE_SIZE_LIMIT_BYTES + 1, 0)
         except OSError as exc:
             raise ToolError(
                 f"plugin {spec.name} did not return a result: {exc}"
             ) from exc
+        if len(result_bytes) > PYTHON_FILE_SIZE_LIMIT_BYTES:
+            raise ToolError(f"plugin {spec.name} result exceeds the byte limit")
+        result_text = result_bytes.decode("utf-8", errors="replace")
+        result_text = result_text.replace("\r\n", "\n").replace("\r", "\n")
         return _truncate_chars(result_text, MAX_OUTPUT_CHARS, "result")
-    finally:
-        try:
-            os.unlink(result_path)
-        except OSError:
-            pass
 
 
 def _require_string(arguments: dict[str, Any], key: str) -> str:
