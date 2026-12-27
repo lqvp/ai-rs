@@ -30,6 +30,14 @@ fn prune_histories(histories: &mut Vec<AiChatHist>, now: i64) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReplyHistoryAudience {
+    Public,
+    Home,
+    Specified(Vec<String>),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiChatHist {
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
@@ -74,6 +82,11 @@ pub struct AiChatHist {
     /// このセッションに混入した最も限定されたノート公開範囲
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
+    #[serde(
+        rename = "replyHistoryAudience",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_history_audience: Option<ReplyHistoryAudience>,
     #[serde(rename = "chatUserId", skip_serializing_if = "Option::is_none")]
     pub chat_user_id: Option<String>,
     #[serde(rename = "ownerUserId", skip_serializing_if = "Option::is_none")]

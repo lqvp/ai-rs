@@ -476,6 +476,34 @@ fn extra_coalesced_quote_ids<'a>(
     ids
 }
 
+fn reply_history_audience(
+    msg: &Message,
+) -> Option<super::history_repository::ReplyHistoryAudience> {
+    use super::history_repository::ReplyHistoryAudience;
+
+    if msg.is_chat
+        || msg
+            .raw
+            .get("localOnly")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return None;
+    }
+    match msg.visibility.as_deref()? {
+        "public" => Some(ReplyHistoryAudience::Public),
+        "home" => Some(ReplyHistoryAudience::Home),
+        "specified" if !msg.visible_user_ids.is_empty() => {
+            let mut ids = msg.visible_user_ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            Some(ReplyHistoryAudience::Specified(ids))
+        }
+        // フォロワーの範囲は投稿者ごとに異なる。
+        _ => None,
+    }
+}
+
 /// 連投 coalesce のセッションキー。送信者・返信先・宛先 (可視性+受信者) が
 /// すべて一致するメッセージだけを合流させる。送信者を含めないと、同じノートへの
 /// 別ユーザーの返信が合流して `latest_message` の user_id が権限判定・履歴を
@@ -533,6 +561,7 @@ impl AichatModule {
             .and_then(|s| s.enabled)
             .unwrap_or(true)
             && coalesce_window_check > 0
+            && (msg.is_chat || reply_history_audience(msg).is_some())
             && !is_pending_confirmation_command(msg.text.as_deref());
         let mut msg_owned = msg.clone();
         // 合流バッチのうち最新メッセージ以外の先行メッセージ id。
@@ -1305,56 +1334,38 @@ impl AichatModule {
         drop(guard);
 
         let mut thread_reply_notice = false;
-        // セッション検索 (TS findContextSession parity)
-        let exist = find_context_session(
+        let msg_ref = MessageRef {
+            user_id: msg.user_id.clone(),
+            audience: reply_history_audience(msg),
+            is_chat: msg.is_chat,
+            reply_id: msg.reply_id.clone(),
+        };
+        let resolution = find_context_session(
             &history_repo,
             None,
             msg.is_chat,
             &msg.user_id,
             msg.reply_id.as_deref(),
         )
-        .await;
+        .await
+        .map_or(ReplySessionResolution::Fresh, |session| {
+            resolve_reply_session(&session, &msg_ref, false)
+        });
 
-        let mut exist = match exist {
-            Some(e) => {
-                // 分岐解決 (TS resolveReplySession parity)
-                let msg_ref = MessageRef {
-                    user_id: msg.user_id.clone(),
-                    username: msg.username.clone(),
-                    host: msg.host.clone(),
-                    is_chat: msg.is_chat,
-                    reply_id: msg.reply_id.clone(),
-                };
-                match resolve_reply_session(&e, &msg_ref, false) {
-                    ReplySessionResolution::Ok {
-                        session,
-                        is_branch,
-                        is_user_note_reply,
-                        is_old_turn_reply,
-                        ..
-                    } => {
-                        thread_reply_notice =
-                            thread_reply_notice || is_user_note_reply || is_old_turn_reply;
-                        // 分岐時は timeline context を再取得 (TS parity —
-                        // 元の会話相手の投稿を別人の文脈として引き継がない)
-                        let mut session = session;
-                        if is_branch {
-                            session.timeline_context =
-                                super::note_context::fetch_initial_timeline_context(
-                                    &ctx.runtime.api,
-                                    msg.is_chat,
-                                    msg.reply_id.as_deref(),
-                                    &msg.user_id,
-                                    &msg.id,
-                                )
-                                .await;
-                        }
-                        session
-                    }
-                    ReplySessionResolution::SnapshotMissing { .. } => e,
+        let mut exist = match resolution {
+            ReplySessionResolution::Ok {
+                mut session,
+                is_branch,
+                is_user_note_reply,
+                is_old_turn_reply,
+            } => {
+                thread_reply_notice = is_user_note_reply || is_old_turn_reply;
+                if is_branch {
+                    session.timeline_context = None;
                 }
+                session
             }
-            None => {
+            ReplySessionResolution::Fresh => {
                 // 新規セッション (TS parity)
                 super::history_repository::AiChatHist {
                     post_id: msg.id.clone(),
@@ -1382,6 +1393,7 @@ impl AichatModule {
                     grounding: Some(false),
                     timeline_context: None,
                     visibility: None,
+                    reply_history_audience: msg_ref.audience,
                     owner_user_id: Some(msg.user_id.clone()),
                     owner_acct: Some(msg.acct()),
                     owner_responded: Some(false),
@@ -2181,7 +2193,8 @@ mod tests {
     use super::{
         can_abort_active_turn, coalesce_session_key,
         detect_memory_reference_and_third_party_context, extra_coalesced_message_ids,
-        extra_coalesced_quote_ids, is_pending_confirmation_command, QuoteContext,
+        extra_coalesced_quote_ids, is_pending_confirmation_command, reply_history_audience,
+        Message, QuoteContext,
     };
     use crate::aichat::note_context::QUOTED_CONTEXT_PREFIX;
     use crate::aichat::types::ChatHistoryItem;
@@ -2330,6 +2343,50 @@ mod tests {
         assert!(!is_pending_confirmation_command(Some("キャンセルします")));
         assert!(!is_pending_confirmation_command(Some("")));
         assert!(!is_pending_confirmation_command(None));
+    }
+
+    #[test]
+    fn history_audience_requires_known_visibility_and_recipients() {
+        use crate::aichat::history_repository::ReplyHistoryAudience;
+
+        let mut message = Message {
+            id: "note".to_string(),
+            user_id: "owner".to_string(),
+            username: "owner".to_string(),
+            host: None,
+            birthday: None,
+            text: None,
+            is_chat: false,
+            reply_id: None,
+            quote_id: None,
+            visibility: Some("specified".to_string()),
+            visible_user_ids: vec!["b".to_string(), "a".to_string()],
+            raw: serde_json::json!({"localOnly": false}),
+        };
+        assert_eq!(
+            reply_history_audience(&message),
+            Some(ReplyHistoryAudience::Specified(vec![
+                "a".to_string(),
+                "b".to_string()
+            ]))
+        );
+        message.visible_user_ids.clear();
+        assert_eq!(reply_history_audience(&message), None);
+        message.visibility = Some("followers".to_string());
+        assert_eq!(reply_history_audience(&message), None);
+
+        message.visibility = Some("public".to_string());
+        assert_eq!(
+            reply_history_audience(&message),
+            Some(ReplyHistoryAudience::Public)
+        );
+        for raw in [
+            serde_json::json!({"localOnly": true}),
+            serde_json::json!({}),
+        ] {
+            message.raw = raw;
+            assert_eq!(reply_history_audience(&message), None);
+        }
     }
 
     #[test]
