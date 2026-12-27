@@ -63,6 +63,17 @@ impl ReactionFollowUpStore {
             .and_then(|s| s.user_last_follow_up_at.get(user_id).copied())
     }
 
+    pub(super) async fn is_on_cooldown(
+        &self,
+        user_id: &str,
+        config: Option<&ai_config::AichatReactionFollowUp>,
+    ) -> bool {
+        let cooldown_ms = config.and_then(|s| s.user_cooldown_minutes).unwrap_or(360) * 60_000;
+        self.last_follow_up_at(user_id)
+            .await
+            .is_some_and(|last| chrono::Utc::now().timestamp_millis() - last < cooldown_ms)
+    }
+
     pub async fn record_follow_up_at(&self, user_id: &str, now_ms: i64) {
         let user_id = user_id.to_string();
         let _ = self
@@ -224,6 +235,14 @@ pub async fn execute_follow_up(
         .get_lock(&format!("followup:{reactor_id}"))
         .await;
     let _user_guard = lock.lock().await;
+
+    // 待機中に別セッションの追いリプが投稿されている可能性がある。
+    if followup_store
+        .is_on_cooldown(reactor_id, ctx.runtime.config.aichat_reaction_follow_up())
+        .await
+    {
+        return false;
+    }
 
     // ノート単位の single-flight — 別ユーザーの同時リアクションでも
     // 1ノート1追いリプに制限する (TS より厳しい hardening)
@@ -418,6 +437,9 @@ async fn execute_follow_up_inner(
     let Ok(created) = result else {
         return false;
     };
+    followup_store
+        .record_follow_up_at(reactor_id, chrono::Utc::now().timestamp_millis())
+        .await;
 
     // 履歴更新 (TS parity — followUpUsed + postId/latestPostId/postIds/
     // snapshots/expiresAt/history すべて更新し、追いリプ本文も履歴に残す)
@@ -459,7 +481,6 @@ async fn execute_follow_up_inner(
     updated.updated_at = Some(now_ms);
     updated.expires_at = Some(now_ms + super::constants::TIMEOUT_TIME_MS);
     history_repo.update(&updated).await;
-    followup_store.record_follow_up_at(reactor_id, now_ms).await;
 
     let doc = ai_store::models::ContextDoc {
         module: "aichat".to_string(),
@@ -474,4 +495,31 @@ async fn execute_follow_up_inner(
         tracing::warn!(error = %e, "failed to save reaction-followup context");
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cooldown_uses_latest_timestamp_for_each_reactor() {
+        let path =
+            std::env::temp_dir().join(format!("reaction-followup-{}.json", uuid::Uuid::new_v4()));
+        let store = ReactionFollowUpStore::new(path.clone());
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .record_follow_up_at("reactor", now - 60 * 60_000)
+            .await;
+        assert!(store.is_on_cooldown("reactor", None).await);
+
+        let config = ai_config::AichatReactionFollowUp {
+            user_cooldown_minutes: Some(30),
+            ..Default::default()
+        };
+        assert!(!store.is_on_cooldown("reactor", Some(&config)).await);
+        store.record_follow_up_at("reactor", now).await;
+        assert!(store.is_on_cooldown("reactor", Some(&config)).await);
+        assert!(!store.is_on_cooldown("other", Some(&config)).await);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
 }
