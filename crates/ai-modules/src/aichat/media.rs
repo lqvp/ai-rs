@@ -1,5 +1,7 @@
 //! services/media.ts の移植。ノート添付画像の base64 取得 (マルチモーダル入力用)。
 
+use std::net::IpAddr;
+
 use super::types::Base64File;
 
 const MAX_FILES: usize = 4;
@@ -65,37 +67,43 @@ fn pick_image_file_info(file: &serde_json::Value) -> Option<ImageFileInfo> {
 
 const MAX_BYTES: usize = 20 * 1024 * 1024; // 20MB (TS url2base64 parity)
 
-/// 軽量プライベートアドレスガード (TS isBlockedLocalAddress parity)。
-/// localhost/ループバック/リンクローカルを拒否。RFC1918 は LAN 内
-/// Misskey インスタンス運用を壊さないよう対象外 (TS parity)
-fn is_blocked_local_address(hostname: &str) -> bool {
-    let normalized = hostname
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_lowercase();
-    if normalized == "localhost" || normalized == "::1" {
-        return true;
+/// RFC1918 は LAN 内 Misskey インスタンス運用を壊さないよう対象外。
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified(),
     }
-    if normalized == "0.0.0.0" {
-        return true;
-    }
-    if normalized.starts_with("127.") {
-        return true;
-    }
-    if normalized.starts_with("169.254.") {
-        return true;
-    }
-    if normalized.starts_with("fe80:") {
-        return true;
-    }
-    false
 }
 
-fn url_is_blocked(url: &str) -> bool {
-    match reqwest::Url::parse(url) {
-        Ok(parsed) => parsed.host_str().is_none_or(is_blocked_local_address),
-        Err(_) => true,
+fn url_is_blocked(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => is_blocked_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_blocked_ip(ip.into()),
+        None => true,
+    }
+}
+
+struct MediaResolver;
+
+impl reqwest::dns::Resolve for MediaResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let allowed: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| !is_blocked_ip(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                return Err(std::io::Error::other("no permitted media destination").into());
+            }
+            // 接続には検証済みのアドレスだけを渡し、名前を再解決しない。
+            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -114,11 +122,13 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         }
     }
 
-    // リダイレクト先もローカルアドレスでないか検証する (TS beforeRedirect parity)
+    // プロキシ側で名前解決されると接続先のアドレスを検証できない。
     let client = ai_misskey::bundled_roots_client_builder()
+        .no_proxy()
+        .dns_resolver(MediaResolver)
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if url_is_blocked(attempt.url().as_str()) {
+            if url_is_blocked(attempt.url()) {
                 attempt.error("refusing to follow redirect to local address")
             } else {
                 attempt.follow()
@@ -127,11 +137,14 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         .build()
         .ok()?;
     for url in attempts {
-        if url_is_blocked(&url) {
+        let Ok(parsed) = reqwest::Url::parse(&url) else {
+            continue;
+        };
+        if url_is_blocked(&parsed) {
             tracing::warn!(%url, "refusing to fetch note file from local address");
             continue;
         }
-        let Ok(resp) = client.get(&url).send().await else {
+        let Ok(resp) = client.get(parsed).send().await else {
             continue;
         };
         // サイズ上限 (TS 20MB parity) — ヘッダで超過が分かれば早期中断
@@ -284,4 +297,51 @@ pub(super) async fn fetch_quoted_note_files_with_limit(
         return Vec::new();
     }
     fetch_image_files(&files, include_url, max_files.min(MAX_FILES)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::dns::Resolve;
+
+    #[test]
+    fn media_url_address_policy() {
+        for url in [
+            "http://LOCALHOST./",
+            "http://0.0.0.0/",
+            "http://127.0.0.1/",
+            "http://169.254.1.2/",
+            "http://[::]/",
+            "http://[::1]/",
+            "http://[febf::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.1.2]/",
+            "ftp://example.org/",
+        ] {
+            assert!(url_is_blocked(&reqwest::Url::parse(url).unwrap()), "{url}");
+        }
+        for url in [
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.0.1/",
+            "http://[::ffff:192.168.0.1]/",
+            "https://example.org/",
+        ] {
+            assert!(!url_is_blocked(&reqwest::Url::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_resolver_filters_addresses_before_connecting() {
+        let localhost = "localhost".parse().unwrap();
+        let error = MediaResolver.resolve(localhost).await.err().unwrap();
+        assert_eq!(error.to_string(), "no permitted media destination");
+
+        let lan = "192.168.0.1".parse().unwrap();
+        let addrs: Vec<_> = MediaResolver.resolve(lan).await.unwrap().collect();
+        assert_eq!(
+            addrs,
+            ["192.168.0.1:0".parse::<std::net::SocketAddr>().unwrap()]
+        );
+    }
 }
