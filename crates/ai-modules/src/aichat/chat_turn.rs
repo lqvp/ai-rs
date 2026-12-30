@@ -1745,16 +1745,28 @@ impl AichatModule {
                             g.as_ref().map(|st| st.mcp_manager.clone())
                         };
                         match manager {
-                            Some(mgr) => Some(Arc::new(
-                                super::mcp_tools::create_mcp_runtime(
-                                    &map,
-                                    &policy,
-                                    &mgr,
-                                    external_content_seen.clone(),
-                                    ctx.runtime.media_store.clone(),
-                                )
-                                .await,
-                            )),
+                            Some(mgr) => {
+                                let task_scheduler =
+                                    Arc::new(super::mcp_task_poll::McpTaskScheduler::new(
+                                        ctx.runtime.clone(),
+                                        msg.user_id.clone(),
+                                        msg.is_chat,
+                                        msg.id.clone(),
+                                        msg.visibility.clone(),
+                                        msg.visible_user_ids.clone(),
+                                    ));
+                                Some(Arc::new(
+                                    super::mcp_tools::create_mcp_runtime(
+                                        &map,
+                                        &policy,
+                                        &mgr,
+                                        external_content_seen.clone(),
+                                        ctx.runtime.media_store.clone(),
+                                        Some(task_scheduler),
+                                    )
+                                    .await,
+                                ))
+                            }
                             None => None,
                         }
                     }

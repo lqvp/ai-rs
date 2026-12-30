@@ -33,6 +33,11 @@ AIO Sandbox のサポートを削除したことを受け、エージェント�
    - 生成した音声・動画を Misskey のノートに添付する処理は ADR 0010 で実装する。MCP のメディアは `mediaId` として保持し、`misskey_upload_file` と `misskey_create_note` の `fileIds` で添付する。
 4. PLAYBOOK に使い方を追加する
    - 既定 PLAYBOOK から AIO Sandbox / ブラウザ操作の案内を削除し、Gemini-Web2API の検索・画像・音楽・動画・Deep Research の使い方、ポーリングの考え方、ツール出力を外部コンテンツとして扱う注意を追加する。
+5. 長時間タスクの完了を自動確認する
+   - `create_video_task` / `start_deep_research` の成功結果からタスク ID を抽出し、aichat の永続タイマーで status ツールを自動確認する。
+   - 初回は動画 60 秒、Deep Research 120 秒後。以後 2 分、3 分、5 分間隔で、最大 60 分または 16 回まで確認する。
+   - 完了時は元メッセージへ返信する。動画は MP4 を `misskey_upload_file` でアップロードして添付し、Deep Research はレポート本文を返信する。失敗・タイムアウト時は一度だけ短く通知する。
+   - タスク ID と返信先をタイマーのデータに保存するため、会話履歴の TTL や bot の再起動をまたいでも追跡できる。
 
 ## 代替案
 
@@ -55,4 +60,5 @@ AIO Sandbox のサポートを削除したことを受け、エージェント�
 - `web_search` がテキストを返し、`generate_image` が `image/jpeg` の image content を返すことを確認する。
 - `generate_music` が audio content と resource を返し、`format_mcp_tool_output` がメタデータをテキストに残すことをテストする。
 - `create_video_task` と `get_video_status` でタスク作成・状態取得を確認する。
+- 自動確認のタスク ID 抽出、進捗判定、動画 mediaId 抽出をユニットテストで確認する。
 - `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` を通す。

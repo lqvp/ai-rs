@@ -1163,6 +1163,7 @@ pub struct ConnectedMcpToolRuntime {
     calls_per_server: Mutex<HashMap<String, usize>>,
     external_content_seen: Arc<AtomicBool>,
     media_store: Arc<MediaStore>,
+    task_scheduler: Option<Arc<super::mcp_task_poll::McpTaskScheduler>>,
 }
 
 /// 成功後にツール一覧の再検出が必要な MCP ツールか
@@ -1173,7 +1174,7 @@ fn invalidates_discovery_after_call(original_name: &str) -> bool {
 /// ツール呼び出しのエラーで MCP 接続自体を破棄すべきか。
 /// HTTP 4xx/5xx (Cloudflare 524 など) や JSON-RPC error は接続が生きている
 /// 可能性が高いので保持し、同じターンの後続ツール呼び出しを壊さない。
-fn mcp_error_invalidates_server(error: &str) -> bool {
+pub(crate) fn mcp_error_invalidates_server(error: &str) -> bool {
     !(error.starts_with("MCP server returned status ") || error.starts_with("MCP error:"))
 }
 
@@ -1279,6 +1280,11 @@ impl ConnectedMcpToolRuntime {
                 if invalidates_discovery_after_call(&tool.original_name) {
                     self.manager.invalidate_discovery(&tool.server_name).await;
                 }
+                if let Some(scheduler) = &self.task_scheduler {
+                    scheduler
+                        .schedule_tool_result(&tool.server_name, &tool.original_name, &result)
+                        .await;
+                }
                 format_mcp_tool_output_with_media(&result, Some(&self.media_store))
             }
             Err(e) => {
@@ -1298,6 +1304,7 @@ pub async fn create_mcp_runtime(
     manager: &Arc<McpClientManager>,
     external_content_seen: Arc<AtomicBool>,
     media_store: Arc<MediaStore>,
+    task_scheduler: Option<Arc<super::mcp_task_poll::McpTaskScheduler>>,
 ) -> ConnectedMcpToolRuntime {
     let policy = McpToolRuntimePolicy {
         is_master: policy.is_master,
@@ -1329,6 +1336,7 @@ pub async fn create_mcp_runtime(
         calls_per_server: Mutex::new(HashMap::new()),
         external_content_seen,
         media_store,
+        task_scheduler,
     }
 }
 
@@ -1598,6 +1606,7 @@ for line in sys.stdin:
             &manager,
             provenance.clone(),
             Arc::new(MediaStore::new()),
+            None,
         )
         .await;
         let call_for = |server: &str| OpenaiToolCall {
@@ -1634,6 +1643,7 @@ for line in sys.stdin:
             &manager,
             provenance,
             Arc::new(MediaStore::new()),
+            None,
         )
         .await;
         assert!(!inherited.has_tool(&restricted.function.name));
