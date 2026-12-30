@@ -372,6 +372,9 @@ fn classify_task_result(kind: &str, result: &Value, text: &str) -> TaskState {
         {
             return TaskState::Completed;
         }
+        if lower.contains("100%") {
+            return TaskState::Completed;
+        }
         if (lower.contains("failed") || lower.contains("error")) && text.chars().count() < 500 {
             return TaskState::Failed;
         }
@@ -531,6 +534,7 @@ pub async fn handle_timeout(
                 task_id = %task.task_id,
                 kind = %task.kind,
                 attempt = task.attempt,
+                text = %truncate_chars(&text, 300),
                 "MCP task still pending"
             );
             reschedule_or_timeout(ctx, task).await;
@@ -605,14 +609,10 @@ async fn notify_success(ctx: &ModuleContext, task: &PendingMcpTask, result: &Val
     let output = format_mcp_tool_output_with_media(result, Some(&ctx.runtime.media_store));
     if task.kind == "video" {
         let media_id = media_id_for_mime(&output.text, "video/");
-        let url = if media_id.is_none() {
-            extract_video_url(&output.text)
-        } else {
-            None
-        };
+        let url = extract_video_url(&output.text);
         let file_id = if let Some(media_id) = media_id {
             upload_media(ctx, task, json!({"mediaId": media_id})).await
-        } else if let Some(url) = url.clone() {
+        } else if let Some(url) = &url {
             upload_media(ctx, task, json!({"url": url})).await
         } else {
             None
