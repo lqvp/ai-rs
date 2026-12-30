@@ -24,7 +24,7 @@ AIO Sandbox のサポートを削除したことを受け、エージェント�
 2. ツールポリシーを Gemini-Web2API の性質に合わせる
    - `web_search`、`get_video_status`、`get_deep_research` を read-only として扱い、並列実行を許可する。
    - `generate_image`、`generate_music`、`create_video_task`、`start_deep_research` は write として扱い、直列実行する。
-   - `get_video_status` と `get_deep_research` は同じ id で完了までポーリングするため、同一ターン内の cross-round dedupe の対象外にする。生成系ツールは同じ引数での二重生成を防ぐため dedupe の対象外にしない。
+   - `get_video_status` と `get_deep_research` は同じ id で状態を再確認できるよう、同一ターン内の cross-round dedupe の対象外にする。PLAYBOOK では同じターンで連続ポーリングし続けないよう案内する。生成系ツールは同じ引数での二重生成を防ぐため dedupe の対象外にしない。
 3. MCP のメディア content を扱う
    - 既存の MCP image content 抽出により、`generate_image` が返す画像はツール結果の後に LLM の image_url として渡す。
    - `audio` content は MIME タイプと base64 の長さ、`resource` content は URI・MIME タイプ・blob の長さをツール結果のテキストに残す。`resource` に text があればテキストとして取り込む。

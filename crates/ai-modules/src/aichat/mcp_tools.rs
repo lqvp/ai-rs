@@ -345,9 +345,7 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                 if let Some(text) = text {
                     text_parts.push(text.to_string());
                 }
-                if text.is_none() || resource.and_then(|r| r.get("blob")).is_some() {
-                    non_text.push(content_block_summary(block));
-                }
+                non_text.push(content_block_summary(block));
             }
             _ => non_text.push(content_block_summary(block)),
         }
@@ -1249,7 +1247,7 @@ mod tests {
             ]
         });
         let out = format_mcp_tool_output(&result);
-        assert!(out.images.is_empty());
+        assert_eq!(out.images.len(), 0);
         assert!(out.text.contains("track ready"));
         assert!(out.text.contains("\"type\":\"audio\""));
         assert!(out.text.contains("audio/mpeg"));
@@ -1271,6 +1269,8 @@ mod tests {
         });
         let out = format_mcp_tool_output(&result);
         assert!(out.text.contains("deep research result"));
+        assert!(out.text.contains("gemini-web2api://report/1"));
+        assert!(out.text.contains("text/plain"));
     }
 
     #[test]

@@ -109,7 +109,7 @@ poll = true
 # allowTools = ["web_search", "generate_image", "generate_music", "create_video_task", "get_video_status", "start_deep_research", "get_deep_research"]
 # allowNonMaster = false
 # allowInThirdPartyContext = false
-# maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）。動画・Deep Research のポーリングを同じターンで行うため
+# maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）。検索・生成・状態確認を複数回呼べるようにするため
 # maxToolsPerServer = 16
 
 # [aichat.tools.mcpServers.instabox]
