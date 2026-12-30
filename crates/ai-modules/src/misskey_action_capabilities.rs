@@ -593,15 +593,15 @@ fn reconcile_create_note_outcome(
         let reply_match = expected_reply
             .is_none_or(|expected| note.get("replyId").and_then(|v| v.as_str()) == Some(expected));
         let files_match = expected_files.as_ref().is_none_or(|expected| {
-            let actual: Vec<&str> = note
-                .get("files")
-                .and_then(|v| v.as_array())
-                .map_or_default(|items| {
-                    items
-                        .iter()
-                        .filter_map(|file| file.get("id").and_then(|id| id.as_str()))
-                        .collect()
-                });
+            let actual: Vec<&str> =
+                note.get("files")
+                    .and_then(|v| v.as_array())
+                    .map_or_default(|items| {
+                        items
+                            .iter()
+                            .filter_map(|file| file.get("id").and_then(|id| id.as_str()))
+                            .collect()
+                    });
             expected.iter().all(|id| actual.contains(id))
         });
         if text_match && renote_match && reply_match && files_match {
