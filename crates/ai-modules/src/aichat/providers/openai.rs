@@ -19,7 +19,9 @@ use crate::aichat::tool_policy::ToolPolicy;
 use crate::aichat::tools::{
     execute_web_tool_call, is_memory_tool, is_misskey_tool, BuildToolsOptions, IntegrationConfig,
 };
-use crate::aichat::types::{AiChat, Base64File, OpenaiMessage, OpenaiToolCall};
+use crate::aichat::types::{
+    AiChat, Base64File, OpenaiContent, OpenaiContentPart, OpenaiMessage, OpenaiToolCall,
+};
 use ai_core::ModuleContext;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -181,11 +183,44 @@ fn is_input_limit_error(err_message: &str, status: Option<u16>) -> bool {
         return true;
     }
     let lower = err_message.to_lowercase();
-    lower.contains("context_length")
+    lower.contains("http 413")
+        || lower.contains("payload too large")
+        || lower.contains("request entity too large")
+        || lower.contains("request is larger than")
+        || lower.contains("larger than 4 mb")
+        || lower.contains("context_length")
         || lower.contains("maximum context")
         || lower.contains("too many tokens")
         || lower.contains("input is too long")
         || lower.contains("prompt is too long")
+}
+
+/// 入力上限超過時にメッセージからインライン画像を外す。
+/// 生成メディアは MediaStore に残り、ツール結果の mediaId でアップロードできる。
+fn strip_inline_images(messages: &mut Vec<OpenaiMessage>) -> usize {
+    let mut removed = 0usize;
+    messages.retain_mut(|message| {
+        let OpenaiMessage::User { content } = message else {
+            return true;
+        };
+        let OpenaiContent::Parts(parts) = content else {
+            return true;
+        };
+        let had_image = parts
+            .iter()
+            .any(|part| matches!(part, OpenaiContentPart::ImageUrl { .. }));
+        if !had_image {
+            return true;
+        }
+        let before = parts.len();
+        parts.retain(|part| !matches!(part, OpenaiContentPart::ImageUrl { .. }));
+        removed += before - parts.len();
+        parts.retain(
+            |part| !matches!(part, OpenaiContentPart::Text { text, .. } if text.starts_with(TOOL_IMAGE_NOTE_PREFIX)),
+        );
+        !parts.is_empty()
+    });
+    removed
 }
 
 #[allow(dead_code)] // エラー分類の拡張用に保持
@@ -781,10 +816,13 @@ pub async fn gen_text_by_openai_detailed(
                 Err(e) => {
                     let is_limit = is_input_limit_error(&e, None);
                     if is_limit && attempt == 1 {
-                        // 古いツール結果を1件だけ残して強制 compact し再構築
+                        // 古いツール結果を1件だけ残して強制 compact し、画像も外して再構築
                         let compacted = compact_old_tool_messages(&mut messages, 1);
-                        if compacted > 0 {
-                            web_tool_context.clear_source_read_exact_results();
+                        let stripped_images = strip_inline_images(&mut messages);
+                        if compacted > 0 || stripped_images > 0 {
+                            if compacted > 0 {
+                                web_tool_context.clear_source_read_exact_results();
+                            }
                             body["messages"] = serde_json::to_value(&messages).unwrap_or_default();
                             continue;
                         }
@@ -1142,9 +1180,14 @@ pub async fn gen_text_by_openai_detailed(
 #[cfg(test)]
 mod tests {
     use super::{
-        duplicate_tool_call_ids, is_parallel_safe_tool, is_read_only_tool, isolate_memory_calls,
+        duplicate_tool_call_ids, is_input_limit_error, is_parallel_safe_tool, is_read_only_tool,
+        isolate_memory_calls, strip_inline_images,
     };
-    use crate::aichat::types::{OpenaiToolCall, OpenaiToolCallFunction};
+    use crate::aichat::tool_context::TOOL_IMAGE_NOTE_PREFIX;
+    use crate::aichat::types::{
+        OpenaiContent, OpenaiContentPart, OpenaiImageUrl, OpenaiMessage, OpenaiToolCall,
+        OpenaiToolCallFunction,
+    };
 
     fn tool_call(id: &str, name: &str, arguments: &str) -> OpenaiToolCall {
         OpenaiToolCall {
@@ -1166,6 +1209,53 @@ mod tests {
         isolate_memory_calls(&mut calls, true);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "web");
+    }
+
+    #[test]
+    fn input_limit_error_recognizes_413_payload_messages() {
+        assert!(is_input_limit_error(
+            "HTTP 413 after 0.6s: {\"error\":{\"message\":\"This request is larger than 4 MB\"}}",
+            None
+        ));
+        assert!(is_input_limit_error("payload too large", None));
+        assert!(is_input_limit_error("context_length exceeded", None));
+        assert!(!is_input_limit_error("HTTP 500 after 1s", None));
+    }
+
+    #[test]
+    fn strip_inline_images_removes_tool_image_note_and_keeps_media_tool_result() {
+        let mut messages = vec![
+            OpenaiMessage::User {
+                content: OpenaiContent::Parts(vec![
+                    OpenaiContentPart::Text {
+                        r#type: "text".to_string(),
+                        text: format!("{TOOL_IMAGE_NOTE_PREFIX} 1 件。"),
+                    },
+                    OpenaiContentPart::ImageUrl {
+                        r#type: "image_url".to_string(),
+                        image_url: OpenaiImageUrl {
+                            url: "data:image/jpeg;base64,QUJD".to_string(),
+                        },
+                    },
+                ]),
+            },
+            OpenaiMessage::User {
+                content: OpenaiContent::Text("hello".to_string()),
+            },
+            OpenaiMessage::Tool {
+                tool_call_id: "call-1".to_string(),
+                content: "[image: image/jpeg, mediaId=media_1]".to_string(),
+            },
+        ];
+        assert_eq!(strip_inline_images(&mut messages), 1);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            messages[0],
+            OpenaiMessage::User {
+                content: OpenaiContent::Text(_)
+            }
+        ));
+        assert!(matches!(messages[1], OpenaiMessage::Tool { .. }));
     }
 
     #[test]

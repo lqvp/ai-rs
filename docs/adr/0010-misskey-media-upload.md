@@ -14,6 +14,7 @@ Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の 
 1. ランタイム共有の `MediaStore` を追加する
    - `ai-core` に `MediaStore` を置き、`Runtime` から共有する。`image`、`audio`、`resource.blob` の base64 をデコードして保存し、`media_1` のような ID を付ける。
    - MCP ツール結果のテキストに `[image: image/jpeg, mediaId=media_1]` のように ID を含め、LLM が後続のツールで参照できるようにする。
+   - LLM プロバイダーが 413 / 入力上限超過を返した場合は、メッセージからインライン画像を外して再試行する。MediaStore の `mediaId` とツール結果のテキストは残るため、生成物のアップロードは継続できる。
    - 1 時間の TTL、1 件 32 MiB、合計 128 MiB の上限を設ける。上限を超えたメディアは保存せず、`mediaId unavailable` と表示する。期限切れの ID はアップロードできない。
 2. `misskey_upload_file` capability を追加する
    - master 限定・`requiresMasterUserId`・`PrivateWrite` とする。`mediaId` または `url` のどちらか一方と、任意の `name` を受け取る。
