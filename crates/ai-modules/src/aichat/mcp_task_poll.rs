@@ -221,6 +221,13 @@ fn extract_task_id(text: &str) -> Option<String> {
     if tokens.len() == 1 {
         return Some(tokens[0].to_string());
     }
+    let numeric_tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|token| token.len() >= 8 && token.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if numeric_tokens.len() == 1 {
+        return Some(numeric_tokens[0].to_string());
+    }
     None
 }
 
