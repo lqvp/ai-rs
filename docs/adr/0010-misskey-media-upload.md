@@ -12,10 +12,10 @@ Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の 
 ## 決定
 
 1. ランタイム共有の `MediaStore` を追加する
-   - `ai-core` に `MediaStore` を置き、`Runtime` から共有する。`image`、`audio`、`resource.blob` の base64 をデコードして保存し、`media_1` のような ID を付ける。
+   - `ai-core` に `MediaStore` を置き、`Runtime` から共有する。`image`、`audio`、`resource.blob` の base64 をデコードして保存し、`media_1` のような ID を付ける。保存先は `memoryDir/media` で、メタデータだけをメモリに置き、本体はディスクへ保存して `get` 時に読み出す。ID は再起動後に既存ファイルを走査して継続する。
    - MCP ツール結果のテキストに `[image: image/jpeg, mediaId=media_1]` のように ID を含め、LLM が後続のツールで参照できるようにする。
    - LLM プロバイダーが 413 / 入力上限超過を返した場合は、メッセージからインライン画像を外して再試行する。MediaStore の `mediaId` とツール結果のテキストは残るため、生成物のアップロードは継続できる。
-   - 1 時間の TTL、1 件 32 MiB、合計 128 MiB の上限を設ける。上限を超えたメディアは保存せず、`mediaId unavailable` と表示する。期限切れの ID はアップロードできない。
+   - 1 時間の TTL、1 件 32 MiB、合計 128 MiB の上限を設ける。上限を超えたメディアは保存せず、`mediaId unavailable` と表示する。期限切れの ID はアップロードできず、ディスク上の本体とメタデータも削除する。
 2. `misskey_upload_file` capability を追加する
    - master 限定・`requiresMasterUserId`・`PrivateWrite` とする。`mediaId` または `url` のどちらか一方と、任意の `name` を受け取る。
    - `mediaId` は `MediaStore` から取得する。`url` は HTTP で取得するが、ループバック・プライベート・リンクローカル・未指定・ブロードキャスト・マルチキャストに加え、CGNAT (`100.64.0.0/10`)、ベンチマーク (`198.18.0.0/15`)、IETF 予約・文書用・予約済み範囲、IPv6 の NAT64/6to4/site-local/文書用/Teredo なども拒否する。リダイレクトは 5 回までとし、プロキシを使わず、DNS 解決結果も検証する。
@@ -39,7 +39,7 @@ Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の 
 
 ## セキュリティ境界と制約
 
-- `MediaStore` はプロセス内の一時メモリで、永続化しない。秘密情報や生成物をディスクに残さない。
+- `MediaStore` は `memoryDir/media` に一時保存し、1 時間の TTL で削除する。秘密情報は保存しない。再起動をまたいでアップロードできるよう、生成物は TTL の間だけディスクに残る。
 - URL アップロードは SSRF を防ぐためプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する。社内ホストのファイルを URL で取得したい場合は、`mediaId` を使う既存の経路を利用する。
 - アップロードは master 限定の private write とする。`mediaId` は確認なし、`url` は `gate_write` を通す。ノート作成は master の通常ターンで上記の条件を満たす場合だけ確認なしとし、第三者コンテキストや条件外の投稿は確認する。
 - サーバーのファイルサイズ上限を超えるファイルはアップロード前に拒否する。API エラーの本文はツール結果に露出させず、status だけを返す。
@@ -47,6 +47,7 @@ Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の 
 ## 検証
 
 - `MediaStore` の登録・取得・空データ拒否をテストする。
+- `MediaStore` のディスク保存・再起動後の ID 継続・期限切れ削除をテストする。
 - MCP の image / audio / resource blob が `mediaId` 付きで保存されることをテストする。
 - `misskey_upload_file` の T1 grounding とファイル名正規化をテストする。
 - `misskey_create_note` の `fileIds` 解析と照合をテストする。
