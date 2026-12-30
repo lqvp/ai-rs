@@ -495,6 +495,63 @@ fn upload_is_t1_grounded(t1_user_text: &str, args: &serde_json::Value) -> bool {
     t1.contains(&normalize_for_match(&url))
 }
 
+/// master の通常ターンでは、生成メディアの添付や現在の発言への返信まで
+/// 毎回確認を挟まない。現在の発言への返信、添付付きの新規ノート、または
+/// T1 にノート作成/投稿と対象が明示された場合だけ確認を省略する。
+fn create_note_is_t1_grounded(
+    t1_user_text: &str,
+    args: &serde_json::Value,
+    current_msg_id: &str,
+    server_host: &str,
+) -> bool {
+    let reply_is_current =
+        optional_note_id(args, "replyId", server_host).as_deref() == Some(current_msg_id);
+    let has_files = args
+        .get("fileIds")
+        .and_then(|v| v.as_array())
+        .is_some_and(|files| {
+            files
+                .iter()
+                .any(|v| v.as_str().is_some_and(|id| !id.trim().is_empty()))
+        });
+    let t1 = normalize_for_match(t1_user_text);
+    for key in ["replyId", "renoteId"] {
+        if args.get(key).and_then(|v| v.as_str()).is_some() {
+            let Some(id) = optional_note_id(args, key, server_host) else {
+                return false;
+            };
+            if key == "replyId" && id == current_msg_id {
+                continue;
+            }
+            if !t1.contains(&normalize_for_match(&id)) {
+                return false;
+            }
+        }
+    }
+    if reply_is_current {
+        return true;
+    }
+    if has_files {
+        return true;
+    }
+    if t1.is_empty() {
+        return false;
+    }
+    t1.contains("ノート")
+        || t1.contains("投稿")
+        || t1.contains("ポスト")
+        || t1.contains("ツイート")
+        || t1.contains("返信")
+        || t1.contains("リプライ")
+        || t1.contains("引用")
+        || t1.contains("リノート")
+        || contains_ascii_word(&t1, "note")
+        || contains_ascii_word(&t1, "post")
+        || contains_ascii_word(&t1, "tweet")
+        || contains_ascii_word(&t1, "reply")
+        || contains_ascii_word(&t1, "renote")
+}
+
 fn is_t1_grounded(t1_user_text: &str, capability_name: &str, args: &serde_json::Value) -> bool {
     let t1 = normalize_for_match(t1_user_text);
     if t1.is_empty() {
@@ -825,7 +882,12 @@ impl MisskeyActionDeps {
         if !ctx.has_third_party_context && !ctx.external_content_seen.load(Ordering::SeqCst) {
             return None;
         }
-        let grounded = if capability_name == "misskey_react_note" {
+        let grounded = if capability_name == "misskey_create_note"
+            && ctx.is_verified_master_user_id
+            && !ctx.has_third_party_context
+        {
+            create_note_is_t1_grounded(&ctx.t1_user_text, args, &ctx.msg_id, &self.server_host)
+        } else if capability_name == "misskey_react_note" {
             optional_note_id(args, "noteId", &self.server_host)
                 .zip(optional_string(args, "reaction"))
                 .is_some_and(|(note_id, reaction)| {
@@ -1633,9 +1695,9 @@ impl UnreactCapability {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_t1_grounded, parse_file_ids, reconcile_create_note_outcome, reconcile_follow_outcome,
-        reconcile_react_outcome, reconcile_unreact_outcome, sanitize_upload_filename,
-        url_filename_stem, ReconcileOutcome,
+        create_note_is_t1_grounded, is_t1_grounded, parse_file_ids, reconcile_create_note_outcome,
+        reconcile_follow_outcome, reconcile_react_outcome, reconcile_unreact_outcome,
+        sanitize_upload_filename, url_filename_stem, ReconcileOutcome,
     };
     use serde_json::json;
 
@@ -1862,6 +1924,53 @@ mod tests {
         );
         assert!(parse_file_ids(&json!({"fileIds": ["../bad"]})).is_err());
         assert!(parse_file_ids(&json!({"fileIds": "f1"})).is_err());
+    }
+
+    #[test]
+    fn create_note_confirmation_is_skipped_for_master_reply_or_generated_media() {
+        let server = "https://misskey.vip";
+        assert!(create_note_is_t1_grounded(
+            "なんか今の気持ち画像生成して表現",
+            &json!({"text": "x", "replyId": "msg1"}),
+            "msg1",
+            server
+        ));
+        assert!(create_note_is_t1_grounded(
+            "生成した画像をノートに添付して",
+            &json!({"text": "x", "fileIds": ["file1"]}),
+            "msg1",
+            server
+        ));
+        assert!(create_note_is_t1_grounded(
+            "ノートに投稿して",
+            &json!({"text": "x"}),
+            "msg1",
+            server
+        ));
+        assert!(!create_note_is_t1_grounded(
+            "画像を生成して",
+            &json!({"text": "x"}),
+            "msg1",
+            server
+        ));
+        assert!(!create_note_is_t1_grounded(
+            "ノートに投稿して",
+            &json!({"text": "x", "replyId": "other"}),
+            "msg1",
+            server
+        ));
+        assert!(!create_note_is_t1_grounded(
+            "画像を生成して",
+            &json!({"text": "x", "fileIds": ["file1"], "replyId": "other"}),
+            "msg1",
+            server
+        ));
+        assert!(create_note_is_t1_grounded(
+            "https://misskey.vip/notes/other に返信して",
+            &json!({"text": "x", "replyId": "other"}),
+            "msg1",
+            server
+        ));
     }
 
     #[test]

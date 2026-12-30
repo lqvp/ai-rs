@@ -556,8 +556,7 @@ fn coalesce_session_key(
 fn is_pending_confirmation_command(text: Option<&str>) -> bool {
     let normalized = crate::util::extracted_text(text.unwrap_or(""));
     let trimmed = normalized.trim();
-    trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
-        || trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
+    crate::misskey_actions::pending_confirmations::parse_confirmation_decision(trimmed).is_some()
 }
 
 impl AichatModule {
@@ -1050,10 +1049,10 @@ impl AichatModule {
             if let Some(store) = pending_store {
                 let normalized = crate::util::extracted_text(msg.text.as_deref().unwrap_or(""));
                 let trimmed = normalized.trim();
-                if trimmed
-                    == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
-                    || trimmed
-                        == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
+                if crate::misskey_actions::pending_confirmations::parse_confirmation_decision(
+                    trimmed,
+                )
+                .is_some()
                 {
                     let decision = store
                         .consume(
@@ -1208,6 +1207,25 @@ impl AichatModule {
                                 immediate: false,
                             }
                         });
+                    }
+                    // 確認語だが確認文への返信ではない場合、LLM に本文として
+                    // 投稿させず、確認文への返信を促す。リマインダー自体を
+                    // 新しい確認先にして、次の返信で確実に消費できるようにする。
+                    if let Some(pending) = store.get_pending(&msg.user_id).await {
+                        let reminder =
+                            "確認待ちのMisskey操作があります。このノートに返信して「実行」と送ってください。";
+                        if let Ok(note) =
+                            crate::util::reply_note(ctx, msg, reminder.to_string(), None).await
+                        {
+                            store
+                                .bind_confirmation_note(
+                                    &msg.user_id,
+                                    &pending.source_message_id,
+                                    &note.id,
+                                )
+                                .await;
+                        }
+                        return Some(MentionResult::handled());
                     }
                 }
             }

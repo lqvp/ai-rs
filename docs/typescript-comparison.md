@@ -80,7 +80,7 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 `misskey_user_notes` は `acct` (`@user@host` / `user@host` / `@user`) または `username` + `host` を受け取り、`users/show` でリモートユーザーを解決してから `users/notes` を取得する。失敗時のみ `users/search` を host 完全一致でフォールバックし、ローカルの同名ユーザーへは誤って切り替えない。結果は `id` / `url` / `createdAt` / `text` / `cw` / `visibility` などの DTO に射影し、8000字を超えても valid JSON と `truncated` を保つ。読み取り API は 429/5xx をリトライする。
 
-ツール結果や URL プレビューを読んだターンは `external_content_seen` を立て、write capability の `gate_write` が T1 発言にアクションとターゲットが明示された参照系操作だけを確認なしで通す。T3 由来の target/action と、本文を生成する返信・引用・投稿は確認必須にする。確認待ちは `source_message_id` の上書きを禁止し、`source_is_chat` と確認文ノートへの返信を必須にし、3000字を超える本文は digest と文字数で実行内容を特定できるようにする。presence / Step2 / `[[REACT_ONLY]]` のリアクションは `allow_reaction` と同じ条件で止め、presence は元のリアクションを保存して clear 時に復元する。
+ツール結果や URL プレビューを読んだターンは `external_content_seen` を立て、write capability の `gate_write` が T1 発言にアクションとターゲットが明示された参照系操作だけを確認なしで通す。master の通常ターンでは、現在の発言への返信、生成メディアの添付、または T1 にノート作成・投稿・返信と対象が明示された `misskey_create_note` も確認なしで通す。第三者コンテキストや条件外の本文生成投稿は確認必須にする。確認待ちは `source_message_id` の上書きを禁止し、`source_is_chat` と確認文ノートへの返信を必須にし、3000字を超える本文は digest と文字数で実行内容を特定できるようにする。確認応答は「実行」/「キャンセル」に加えて approve / ok / cancel などの言い換えも受理し、確認語が確認文への返信でない場合は LLM に本文として投稿させずリマインダーを返す。presence / Step2 / `[[REACT_ONLY]]` のリアクションは `allow_reaction` と同じ条件で止め、presence は元のリアクションを保存して clear 時に復元する。
 
 `AutonomySafetyController` と `PendingConfirmations` は `memoryDir` の JSON へ永続化し、`aichat-autonomy-state.stop` を置くと自律機能を停止できる。write は `ActionLedger` の `Sending` / `Confirmed` / `Unknown` / `Failed` 状態機械を通し、結果不明時は読み取り API で照合できない限り再送しない。`[aichat.llmGuard] maxCallsPerUserPerDay` (既定200) でユーザー別の LLM 日次上限も設ける。`run_auto_note` / `run_keyword_composition` は guardrail と dryRun を通し、`run_python` は parallel-safe から外して直列実行する。
 
@@ -90,7 +90,7 @@ Gemini-Web2API の MCP サーバーを master 限定で利用できる（設計�
 
 ### Misskey メディアアップロードと添付
 
-MCP ツール結果の image / audio / resource blob はランタイム共有の `MediaStore` に保存し、結果テキストに `mediaId` を含める。`misskey_upload_file` は `mediaId` または URL から Misskey ドライブへアップロードし、`fileId` を返す。URL 取得はプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する SSRF 対策、5 回のリダイレクト上限、サイズ上限を持つ。`misskey_create_note` は `fileIds` を受け取り、`notes/create` の `fileIds` に渡す。アップロードは master 限定の private write で、`mediaId` は確認なし、URL は `gate_write` を通し、外部コンテンツを読んだターンでは T1 に同じ URL とアクションが明示された場合だけ確認なしにする。ノート作成は既存の T1 grounding / 確認方針を維持する。生成メディアは 1 時間の TTL で保持し、期限切れの `mediaId` はアップロードできない。LLM プロバイダーが 413 / 入力上限超過を返した場合は、インライン画像を外して再試行し、`mediaId` でアップロードを継続する。
+MCP ツール結果の image / audio / resource blob はランタイム共有の `MediaStore` に保存し、結果テキストに `mediaId` を含める。`misskey_upload_file` は `mediaId` または URL から Misskey ドライブへアップロードし、`fileId` を返す。URL 取得はプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する SSRF 対策、5 回のリダイレクト上限、サイズ上限を持つ。`misskey_create_note` は `fileIds` を受け取り、`notes/create` の `fileIds` に渡す。アップロードは master 限定の private write で、`mediaId` は確認なし、URL は `gate_write` を通し、外部コンテンツを読んだターンでは T1 に同じ URL とアクションが明示された場合だけ確認なしにする。ノート作成は master の通常ターンで、現在の発言への返信、生成メディアの添付、または T1 の明示がある場合だけ確認なしにする。生成メディアは 1 時間の TTL で保持し、期限切れの `mediaId` はアップロードできない。LLM プロバイダーが 413 / 入力上限超過を返した場合は、インライン画像を外して再試行し、`mediaId` でアップロードを継続する。
 
 ### InstaBox クラウド VM
 

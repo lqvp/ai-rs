@@ -8,6 +8,15 @@ use std::sync::Mutex;
 
 pub const MISSKEY_ACTION_CONFIRM_TEXT: &str = "実行";
 pub const MISSKEY_ACTION_CANCEL_TEXT: &str = "キャンセル";
+/// 確認応答の言い換えを受理する。日本語の定型句に加えて、master が
+/// 自然に使う英語の approve / ok なども同じ操作として扱う。
+pub fn parse_confirmation_decision(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "実行" | "approve" | "ok" | "okay" | "yes" | "はい" | "承認" => Some(true),
+        "キャンセル" | "cancel" | "no" | "いいえ" | "やめて" => Some(false),
+        _ => None,
+    }
+}
 pub const MISSKEY_ACTION_CONFIRMATION_TTL_MS: i64 = 5 * 60 * 1000;
 /// 確認文ノートの最大文字数 (Misskey のノート上限)。
 pub const MAX_CONFIRMATION_NOTE_CHARS: usize = 3000;
@@ -238,10 +247,7 @@ impl PendingConfirmations {
         }
         let pending = map.get(user_id)?.clone();
 
-        let normalized = confirmation_text.trim();
-        if normalized != MISSKEY_ACTION_CONFIRM_TEXT && normalized != MISSKEY_ACTION_CANCEL_TEXT {
-            return None;
-        }
+        let confirmed = parse_confirmation_decision(confirmation_text)?;
         if pending.source_is_chat != source_is_chat {
             return None;
         }
@@ -251,7 +257,7 @@ impl PendingConfirmations {
         }
         map.remove(user_id);
         self.persist_locked(&map);
-        Some((normalized == MISSKEY_ACTION_CONFIRM_TEXT, pending))
+        Some((confirmed, pending))
     }
 
     pub async fn get(&self, user_id: &str) -> Option<PendingConfirmation> {
@@ -589,6 +595,19 @@ mod tests {
         args
     }
 
+    #[test]
+    fn parse_confirmation_decision_accepts_synonyms() {
+        for text in [
+            "実行", "approve", "Approve", "OK", "okay", "yes", "はい", "承認",
+        ] {
+            assert_eq!(parse_confirmation_decision(text), Some(true), "{text}");
+        }
+        for text in ["キャンセル", "cancel", "CANCEL", "no", "いいえ", "やめて"] {
+            assert_eq!(parse_confirmation_decision(text), Some(false), "{text}");
+        }
+        assert_eq!(parse_confirmation_decision("approve please"), None);
+    }
+
     async fn store_with_pending(source_is_chat: bool, bind_note: bool) -> PendingConfirmations {
         let store = PendingConfirmations::new();
         store
@@ -806,6 +825,17 @@ mod tests {
             .await
             .is_none());
         assert!(store.get("u1").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn consume_accepts_approve_synonym() {
+        let store = store_with_pending(true, true).await;
+        let (confirmed, _) = store
+            .consume("u1", "approve", Some("note-1"), false, true)
+            .await
+            .unwrap();
+        assert!(confirmed);
+        assert!(store.get("u1").await.is_none());
     }
 
     #[tokio::test]
