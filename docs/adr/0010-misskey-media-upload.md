@@ -1,0 +1,49 @@
+# ADR 0010: Misskey のメディアアップロードとノート添付
+
+- 日付: 2026-12-30
+- 状態: 採用
+
+## 背景
+
+Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の content として返す。既存の ai-rs は画像を LLM の入力として渡すだけで、生成物を Misskey のドライブへアップロードしてノートに添付する手段がなかった。また、MCP の生成ツールごとに専用の添付処理を用意すると、別の MCP サーバーや URL の生成物に拡張できない。
+
+そこで、MCP のメディアを参照する汎用の仕組みと、Misskey 側の汎用ツールを追加する。
+
+## 決定
+
+1. ランタイム共有の `MediaStore` を追加する
+   - `ai-core` に `MediaStore` を置き、`Runtime` から共有する。`image`、`audio`、`resource.blob` の base64 をデコードして保存し、`media_1` のような ID を付ける。
+   - MCP ツール結果のテキストに `[image: image/jpeg, mediaId=media_1]` のように ID を含め、LLM が後続のツールで参照できるようにする。
+   - 1 時間の TTL、1 件 32 MiB、合計 128 MiB の上限を設ける。上限を超えたメディアは保存せず、`mediaId unavailable` と表示する。期限切れの ID はアップロードできない。
+2. `misskey_upload_file` capability を追加する
+   - master 限定・`requiresMasterUserId`・`PrivateWrite` とする。`mediaId` または `url` のどちらか一方と、任意の `name` を受け取る。
+   - `mediaId` は `MediaStore` から取得する。`url` は HTTP で取得するが、ループバック・プライベート・リンクローカル・未指定・ブロードキャスト・マルチキャスト宛ての URL とリダイレクトを拒否する。プロキシを使わず、DNS 解決結果も検証する。
+   - サーバーの `meta.maxFileSize` とローカル上限 20 MiB の小さい方をサイズ上限とする。ファイル名は `name`、メディアのファイル名、URL のパス末尾から生成し、拡張子を MIME タイプに合わせる。
+   - `drive/files/create` にアップロードし、`fileId`・名前・MIME・サイズ・URL を返す。返した `fileId` を `misskey_create_note` の `fileIds` に渡す。
+3. `misskey_create_note` に `fileIds` を追加する
+   - 最大 16 件のファイル ID を受け取り、`notes/create` の `fileIds` に渡す。
+   - 確認待ちの照合では、`users/notes` の `files` に期待する ID が含まれるかも確認する。
+4. 確認フローを調整する
+   - アップロードは master の通常ターンでは、MCP の生成結果を読んだ後でも確認なしで実行する。第三者コンテキストでは既存の `gate_write` を通し、T1 にアップロード・添付の明示がある場合だけ確認なしにする。
+   - ノート作成は既存の T1 grounding / 確認方針を維持する。生成直後のノート作成は確認待ちになり、確認後に `fileIds` 付きで投稿される。
+
+## 代替案
+
+- ターン単位の `MediaStore` にする案は、確認待ちになったアップロードを次のターンで実行できないため採用しない。
+- 生成ツールごとに自動で Misskey へアップロードする案は、汎用の Misskey ツールという要件に合わず、生成と投稿の判断を分離できないため採用しない。
+- アップロード引数に base64 を直接渡す案は、LLM のコンテキストを大量に消費し、生成画像の base64 を LLM が保持していないため採用しない。
+
+## セキュリティ境界と制約
+
+- `MediaStore` はプロセス内の一時メモリで、永続化しない。秘密情報や生成物をディスクに残さない。
+- URL アップロードは SSRF を防ぐためプライベートネットワーク宛てを拒否する。社内ホストのファイルを URL で取得したい場合は、`mediaId` を使う既存の経路を利用する。
+- アップロードは master 限定の private write とし、第三者コンテキストでは確認を挟む。公開投稿は `misskey_create_note` の既存の確認フローを通す。
+- サーバーのファイルサイズ上限を超えるファイルはアップロード前に拒否する。API エラーの本文はツール結果に露出させず、status だけを返す。
+
+## 検証
+
+- `MediaStore` の登録・取得・空データ拒否をテストする。
+- MCP の image / audio / resource blob が `mediaId` 付きで保存されることをテストする。
+- `misskey_upload_file` の T1 grounding とファイル名正規化をテストする。
+- `misskey_create_note` の `fileIds` 解析と照合をテストする。
+- `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` を通す。

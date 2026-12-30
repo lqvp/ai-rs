@@ -18,6 +18,8 @@ pub struct Runtime {
     pub api: ApiClient,
     pub stream: Arc<StreamingClient>,
     pub capabilities: Arc<CapabilityRegistry>,
+    /// MCP が生成したメディアをアップロードまで保持する一時ストア。
+    pub media_store: Arc<crate::media::MediaStore>,
     pub serifs: crate::serifs::Serifs,
     /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
     /// me() のリトライ成功が起動前提なので常に存在する。
@@ -68,6 +70,7 @@ impl Runtime {
             api,
             stream,
             capabilities: Arc::new(CapabilityRegistry::new()),
+            media_store: Arc::new(crate::media::MediaStore::new()),
             serifs,
             module_states: std::sync::Mutex::new(Vec::new()),
             self_user_id: None,

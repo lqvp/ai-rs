@@ -88,6 +88,10 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 Gemini-Web2API の MCP サーバーを master 限定で利用できる（設計は `docs/adr/0009-gemini-web2api-mcp.md`）。`web_search` / `generate_image` / `generate_music` / `create_video_task` / `get_video_status` / `start_deep_research` / `get_deep_research` を allowlist で公開し、画像は MCP の image content として LLM に渡す。`web_search` / `get_video_status` / `get_deep_research` は読み取りとして並列実行し、`get_video_status` と `get_deep_research` は同じ id を再確認できるよう重複排除の対象外にする。動画・音楽・Deep Research は生成に時間がかかるため、`timeoutMs` を長めに設定する。複数ラウンドの生成・ポーリングのため `allowInThirdPartyContext = true` とし、ツール出力は外部コンテンツとして扱う。AIO Sandbox のサポートは削除した（`docs/adr/0007-aio-sandbox.md` は歴史記録）。
 
+### Misskey メディアアップロードと添付
+
+MCP ツール結果の image / audio / resource blob はランタイム共有の `MediaStore` に保存し、結果テキストに `mediaId` を含める。`misskey_upload_file` は `mediaId` または URL から Misskey ドライブへアップロードし、`fileId` を返す。URL 取得はプライベートネットワーク宛てを拒否する SSRF 対策とサイズ上限を持つ。`misskey_create_note` は `fileIds` を受け取り、`notes/create` の `fileIds` に渡す。アップロードは master 限定の private write で、通常の master ターンでは生成直後でも確認なしに実行し、第三者コンテキストでは既存の確認フローを通す。ノート作成は既存の T1 grounding / 確認方針を維持する。生成メディアは 1 時間の TTL で保持し、期限切れの `mediaId` はアップロードできない。
+
 ### InstaBox クラウド VM
 
 藍は InstaBox の hosted MCP（`https://api.instabox.sh/mcp`）を master 限定で利用できる（設計は `docs/adr/0006-instabox.md`）。`create_machine` / `exec` / `read_file` / `write_file` / `suspend_machine` / `resume_machine` / `delete_machine` / `save_snapshot` / `get_usage` などを allowlist で公開し、root・Docker・apt が必要な Linux 作業を VM に逃がせる。MCP の `timeoutMs` を HTTP/stdio の実リクエストタイムアウトに反映し、長い `create_machine` や `exec` に対応する。無料プランは Linux のみで、macOS VM と Xcode は Pro プランが必要。

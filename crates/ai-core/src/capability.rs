@@ -98,6 +98,8 @@ pub struct CapabilityExecutionContext {
     pub external_content_seen: Arc<AtomicBool>,
     /// 直接ユーザー発言の生テキスト (T1 grounding 判定用)。
     pub t1_user_text: String,
+    /// MCP が生成したメディアの一時ストア (アップロード capability 用)。
+    pub media_store: Arc<crate::media::MediaStore>,
 }
 
 impl CapabilityExecutionContext {
@@ -116,6 +118,7 @@ impl CapabilityExecutionContext {
             visible_user_ids: Vec::new(),
             external_content_seen: Arc::new(AtomicBool::new(false)),
             t1_user_text: String::new(),
+            media_store: Arc::new(crate::media::MediaStore::new()),
         }
     }
 }

@@ -3,6 +3,7 @@
 pub mod capability;
 pub mod context;
 pub mod friend;
+pub mod media;
 pub mod mentions;
 pub mod module;
 pub mod runtime;
@@ -15,6 +16,7 @@ pub use capability::{
 };
 pub use context::{ModuleContext, Runtime};
 pub use friend::Friend;
+pub use media::{MediaItem, MediaRef, MediaStore};
 pub use module::{ContextResult, InstallOutcome, MentionResult, Message, Module};
 pub use runtime::Bot;
 pub use serifs::Serifs;

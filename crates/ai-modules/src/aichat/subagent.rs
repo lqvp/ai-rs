@@ -199,6 +199,7 @@ async fn run_subagent(
                     &policy,
                     mcp_manager,
                     external_content_seen.clone(),
+                    ctx.runtime.media_store.clone(),
                 )
                 .await,
             ))

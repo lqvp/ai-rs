@@ -29,6 +29,7 @@
 - Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP / stdio)
 - `@user@host` のリモートユーザー解決と直近投稿の要約、読み取り/書き込みの分離、T1 grounding、確認待ちの永続化と write の exactly-once 台帳、自律機能の kill switch
 - Gemini-Web2API の MCP サーバー (`gemini_web2api`) による master 向けの Web 検索・画像生成・音楽生成・動画生成・Deep Research
+- 生成メディアの汎用 Misskey アップロード (`misskey_upload_file`) と、`misskey_create_note` の `fileIds` による添付
 - InstaBox の hosted MCP によるクラウド Linux VM（root、Docker、apt、スナップショット）の利用。無料プランでは Linux のみで、macOS/Xcode は Pro が必要
 - 複数ツール呼び出しの並列実行、誤返信の自己削除・再返信 (`[[RETRACT_PREVIOUS]]`)
 - 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成

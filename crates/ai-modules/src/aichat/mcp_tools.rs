@@ -5,6 +5,7 @@
 //! JSON-RPC で実装し、legacy SSE は未対応。
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
+use ai_core::media::MediaStore;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -249,6 +250,7 @@ pub const MAX_TOOL_IMAGE_BASE64_CHARS: usize = 4 * 1024 * 1024;
 pub struct McpImage {
     pub mime_type: String,
     pub data: String,
+    pub media_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -264,9 +266,30 @@ fn is_supported_image_mime(mime: &str) -> bool {
     )
 }
 
+fn register_base64_media(
+    store: &MediaStore,
+    data: &str,
+    mime_type: &str,
+) -> Option<ai_core::media::MediaRef> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    store.put(mime_type, bytes, None)
+}
+
 /// MCP ツール結果をテキストと画像に分ける。画像は base64 のまま保持し、
 /// 呼び出し側で LLM の image_url として渡す。
 pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
+    format_mcp_tool_output_with_media(result, None)
+}
+
+/// `media_store` があれば画像・音声・resource blob を保存し、結果テキストに
+/// `mediaId` を含める。アップロード capability はこの ID でメディアを参照する。
+pub fn format_mcp_tool_output_with_media(
+    result: &serde_json::Value,
+    media_store: Option<&MediaStore>,
+) -> McpToolOutput {
     if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
         let content = result
             .get("content")
@@ -330,12 +353,45 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                         .entry((reason.to_string(), mime_type))
                         .or_insert(0) += 1;
                 } else {
+                    let media_id = media_store
+                        .and_then(|store| register_base64_media(store, data, &mime_type))
+                        .map(|media| media.id);
                     images.push(McpImage {
                         mime_type: mime_type.clone(),
                         data: data.to_string(),
+                        media_id: media_id.clone(),
                     });
-                    text_parts.push(format!("[image: {mime_type}]"));
+                    match (media_store.is_some(), media_id.as_deref()) {
+                        (true, Some(media_id)) => {
+                            text_parts.push(format!("[image: {mime_type}, mediaId={media_id}]"));
+                        }
+                        (true, None) => {
+                            text_parts.push(format!("[image: {mime_type}] (mediaId unavailable)"));
+                        }
+                        (false, _) => text_parts.push(format!("[image: {mime_type}]")),
+                    }
                 }
+            }
+            Some("audio") => {
+                let mime_type = block
+                    .get("mimeType")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let data = block.get("data").and_then(|d| d.as_str()).unwrap_or("");
+                let media_id = media_store
+                    .and_then(|store| register_base64_media(store, data, &mime_type))
+                    .map(|media| media.id);
+                if let Some(media_id) = media_id {
+                    text_parts.push(format!("[audio: {mime_type}, mediaId={media_id}]"));
+                } else if !data.is_empty() {
+                    if media_store.is_some() {
+                        text_parts.push(format!("[audio: {mime_type}] (mediaId unavailable)"));
+                    } else {
+                        text_parts.push(format!("[audio: {mime_type}]"));
+                    }
+                }
+                non_text.push(content_block_summary(block));
             }
             Some("resource") => {
                 let resource = block.get("resource");
@@ -344,6 +400,37 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                     .and_then(|t| t.as_str());
                 if let Some(text) = text {
                     text_parts.push(text.to_string());
+                }
+                let mime_type = resource
+                    .and_then(|r| r.get("mimeType"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("");
+                let blob = resource
+                    .and_then(|r| r.get("blob"))
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("");
+                let media_id = media_store
+                    .and_then(|store| register_base64_media(store, blob, mime_type))
+                    .map(|media| media.id);
+                if let Some(media_id) = media_id {
+                    text_parts.push(format!("[resource: {mime_type}, mediaId={media_id}]"));
+                } else if !blob.is_empty() && media_store.is_some() {
+                    text_parts.push(format!("[resource: {mime_type}] (mediaId unavailable)"));
+                } else if blob.is_empty() {
+                    let uri = resource
+                        .and_then(|r| r.get("uri"))
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("");
+                    if !uri.is_empty() {
+                        text_parts.push(format!("[resource: {uri}]"));
+                    }
+                }
+                non_text.push(content_block_summary(block));
+            }
+            Some("resource_link") => {
+                let uri = block.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+                if !uri.is_empty() {
+                    text_parts.push(format!("[resource_link: {uri}]"));
                 }
                 non_text.push(content_block_summary(block));
             }
@@ -1063,6 +1150,7 @@ pub struct ConnectedMcpToolRuntime {
     pub manager: Arc<McpClientManager>,
     calls_per_server: Mutex<HashMap<String, usize>>,
     external_content_seen: Arc<AtomicBool>,
+    media_store: Arc<MediaStore>,
 }
 
 /// 成功後にツール一覧の再検出が必要な MCP ツールか
@@ -1157,7 +1245,7 @@ impl ConnectedMcpToolRuntime {
                 if invalidates_discovery_after_call(&tool.original_name) {
                     self.manager.invalidate_discovery(&tool.server_name).await;
                 }
-                format_mcp_tool_output(&result)
+                format_mcp_tool_output_with_media(&result, Some(&self.media_store))
             }
             Err(e) => {
                 self.manager.invalidate_server(&tool.server_name).await;
@@ -1173,6 +1261,7 @@ pub async fn create_mcp_runtime(
     policy: &McpToolRuntimePolicy,
     manager: &Arc<McpClientManager>,
     external_content_seen: Arc<AtomicBool>,
+    media_store: Arc<MediaStore>,
 ) -> ConnectedMcpToolRuntime {
     let policy = McpToolRuntimePolicy {
         is_master: policy.is_master,
@@ -1202,6 +1291,7 @@ pub async fn create_mcp_runtime(
         manager: manager.clone(),
         calls_per_server: Mutex::new(HashMap::new()),
         external_content_seen,
+        media_store,
     }
 }
 
@@ -1254,6 +1344,33 @@ mod tests {
         assert!(out.text.contains("gemini-web2api://music/1"));
         assert!(out.text.contains("video/mp4"));
         assert!(out.text.contains("blobLength"));
+    }
+
+    #[test]
+    fn mcp_media_content_is_registered_with_ids() {
+        let store = MediaStore::new();
+        let result = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "generated"},
+                {"type": "image", "mimeType": "image/jpeg", "data": "QUJD"},
+                {"type": "audio", "mimeType": "audio/mpeg", "data": "REVG"},
+                {"type": "resource", "resource": {
+                    "uri": "gemini-web2api://video/1",
+                    "mimeType": "video/mp4",
+                    "blob": "R0hJ",
+                }},
+            ]
+        });
+        let out = format_mcp_tool_output_with_media(&result, Some(&store));
+        assert!(out.text.contains("mediaId=media_1"));
+        assert!(out.text.contains("mediaId=media_2"));
+        assert!(out.text.contains("mediaId=media_3"));
+        assert_eq!(out.images[0].media_id.as_deref(), Some("media_1"));
+        assert_eq!(store.get("media_1").expect("image").data, b"ABC");
+        assert_eq!(store.get("media_2").expect("audio").data, b"DEF");
+        assert_eq!(store.get("media_3").expect("video").data, b"GHI");
+        assert_eq!(store.get("media_2").expect("audio").mime_type, "audio/mpeg");
+        assert_eq!(store.get("media_3").expect("video").mime_type, "video/mp4");
     }
 
     #[test]
@@ -1404,7 +1521,14 @@ for line in sys.stdin:
             is_master: true,
             has_third_party_context: false,
         };
-        let runtime = create_mcp_runtime(&servers, &policy, &manager, provenance.clone()).await;
+        let runtime = create_mcp_runtime(
+            &servers,
+            &policy,
+            &manager,
+            provenance.clone(),
+            Arc::new(MediaStore::new()),
+        )
+        .await;
         let call_for = |server: &str| OpenaiToolCall {
             id: "test".to_string(),
             r#type: "function".to_string(),
@@ -1433,7 +1557,14 @@ for line in sys.stdin:
             .await
             .text
             .contains("dispatched"));
-        let inherited = create_mcp_runtime(&servers, &policy, &manager, provenance).await;
+        let inherited = create_mcp_runtime(
+            &servers,
+            &policy,
+            &manager,
+            provenance,
+            Arc::new(MediaStore::new()),
+        )
+        .await;
         assert!(!inherited.has_tool(&restricted.function.name));
         assert_eq!(inherited.get_tool_specs().len(), 1);
     }

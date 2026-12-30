@@ -288,6 +288,7 @@ async fn build_capability_state(
                     visible_user_ids: msg.visible_user_ids.clone(),
                     external_content_seen,
                     t1_user_text: msg.text.clone().unwrap_or_default(),
+                    media_store: ctx.runtime.media_store.clone(),
                 };
                 let max_actions = ctx
                     .runtime
@@ -1112,6 +1113,7 @@ impl AichatModule {
                             visible_user_ids: msg.visible_user_ids.clone(),
                             external_content_seen: Arc::new(AtomicBool::new(false)),
                             t1_user_text: String::new(),
+                            media_store: ctx.runtime.media_store.clone(),
                         };
                         // config maxActionsPerTurn は 0 で無制限 (未設定は既定 2)。
                         // 確認済みの保留操作は必ず全件実行できるようにする。
@@ -1726,6 +1728,7 @@ impl AichatModule {
                                     &policy,
                                     &mgr,
                                     external_content_seen.clone(),
+                                    ctx.runtime.media_store.clone(),
                                 )
                                 .await,
                             )),
