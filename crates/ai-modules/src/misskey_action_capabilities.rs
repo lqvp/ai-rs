@@ -596,13 +596,12 @@ fn reconcile_create_note_outcome(
             let actual: Vec<&str> = note
                 .get("files")
                 .and_then(|v| v.as_array())
-                .map(|items| {
+                .map_or_default(|items| {
                     items
                         .iter()
                         .filter_map(|file| file.get("id").and_then(|id| id.as_str()))
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             expected.iter().all(|id| actual.contains(id))
         });
         if text_match && renote_match && reply_match && files_match {
