@@ -244,6 +244,8 @@ struct StatusHints {
     progress: Option<f64>,
     done: Option<bool>,
     error: Option<String>,
+    error_code: Option<String>,
+    error_message: Option<String>,
 }
 
 fn collect_status_hints(value: &Value, hints: &mut StatusHints) {
@@ -274,8 +276,21 @@ fn collect_status_hints(value: &Value, hints: &mut StatusHints) {
                     "error" => match value {
                         Value::String(s) if !s.trim().is_empty() => {
                             hints.error = Some(s.clone());
+                            hints.error_message = Some(s.clone());
                         }
                         Value::Bool(true) => hints.error = Some("error".to_string()),
+                        Value::Object(map) => {
+                            if let Some(code) = map.get("code").and_then(Value::as_str) {
+                                hints.error_code = Some(code.to_string());
+                                hints.error = Some(code.to_string());
+                            }
+                            if let Some(message) = map.get("message").and_then(Value::as_str) {
+                                hints.error_message = Some(message.to_string());
+                                if hints.error.is_none() {
+                                    hints.error = Some(message.to_string());
+                                }
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -292,7 +307,7 @@ fn collect_status_hints(value: &Value, hints: &mut StatusHints) {
     }
 }
 
-fn classify_task_result(kind: &str, result: &Value, text: &str) -> TaskState {
+fn status_hints(result: &Value) -> StatusHints {
     let mut hints = StatusHints::default();
     if let Some(structured) = result.get("structuredContent") {
         collect_status_hints(structured, &mut hints);
@@ -306,7 +321,11 @@ fn classify_task_result(kind: &str, result: &Value, text: &str) -> TaskState {
             }
         }
     }
+    hints
+}
 
+fn classify_task_result(kind: &str, result: &Value, text: &str) -> TaskState {
+    let hints = status_hints(result);
     if hints.error.is_some() {
         return TaskState::Failed;
     }
@@ -425,6 +444,22 @@ fn classify_task_result(kind: &str, result: &Value, text: &str) -> TaskState {
     TaskState::Completed
 }
 
+fn failure_reason(result: &Value) -> Option<String> {
+    let hints = status_hints(result);
+    if hints.error_code.as_deref() == Some("rate_limit_exceeded") {
+        return Some(
+            "Gemini の動画生成枠が上限に達しているか、混雑しています（rate_limit_exceeded）。少し待ってから再試行してください。"
+                .to_string(),
+        );
+    }
+    match (hints.error_code.as_deref(), hints.error_message.as_deref()) {
+        (Some(code), Some(message)) => Some(format!("{code}: {}", truncate_chars(message, 160))),
+        (Some(code), None) => Some(code.to_string()),
+        (None, Some(message)) => Some(truncate_chars(message, 200)),
+        (None, None) => None,
+    }
+}
+
 fn media_id_for_mime(text: &str, mime_prefix: &str) -> Option<String> {
     for part in text.split('[') {
         if part.starts_with("resource: ") && part.contains(mime_prefix) {
@@ -540,8 +575,13 @@ pub async fn handle_timeout(
             reschedule_or_timeout(ctx, task).await;
         }
         TaskState::Failed => {
-            tracing::warn!(task_id = %task.task_id, kind = %task.kind, "MCP task failed");
-            notify_failure(ctx, &task).await;
+            tracing::warn!(
+                task_id = %task.task_id,
+                kind = %task.kind,
+                reason = ?failure_reason(&result),
+                "MCP task failed"
+            );
+            notify_failure(ctx, &task, &result).await;
         }
         TaskState::Completed => {
             tracing::info!(task_id = %task.task_id, kind = %task.kind, "MCP task completed");
@@ -585,14 +625,12 @@ fn reply_text_for_timeout(kind: &str) -> &'static str {
     }
 }
 
-async fn notify_failure(ctx: &ModuleContext, task: &PendingMcpTask) {
-    post_reply(
-        ctx,
-        task,
-        reply_text_for_failure(&task.kind).to_string(),
-        None,
-    )
-    .await;
+async fn notify_failure(ctx: &ModuleContext, task: &PendingMcpTask, result: &Value) {
+    let mut text = reply_text_for_failure(&task.kind).to_string();
+    if let Some(reason) = failure_reason(result) {
+        text.push_str(&format!("\n理由: {reason}"));
+    }
+    post_reply(ctx, task, text, None).await;
 }
 
 async fn notify_timeout(ctx: &ModuleContext, task: &PendingMcpTask) {
@@ -858,6 +896,19 @@ mod tests {
             media_id_for_mime("[image: image/png, mediaId=media_1]", "video/"),
             None
         );
+    }
+
+    #[test]
+    fn extracts_rate_limit_failure_reason() {
+        let result = json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"full capacity\"}}"
+            }]
+        });
+        let reason = failure_reason(&result).expect("reason");
+        assert!(reason.contains("rate_limit_exceeded"));
+        assert!(reason.contains("動画生成枠"));
     }
 
     #[test]
