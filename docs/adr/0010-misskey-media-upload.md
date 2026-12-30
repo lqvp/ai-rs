@@ -17,15 +17,16 @@ Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の 
    - 1 時間の TTL、1 件 32 MiB、合計 128 MiB の上限を設ける。上限を超えたメディアは保存せず、`mediaId unavailable` と表示する。期限切れの ID はアップロードできない。
 2. `misskey_upload_file` capability を追加する
    - master 限定・`requiresMasterUserId`・`PrivateWrite` とする。`mediaId` または `url` のどちらか一方と、任意の `name` を受け取る。
-   - `mediaId` は `MediaStore` から取得する。`url` は HTTP で取得するが、ループバック・プライベート・リンクローカル・未指定・ブロードキャスト・マルチキャスト宛ての URL とリダイレクトを拒否する。プロキシを使わず、DNS 解決結果も検証する。
+   - `mediaId` は `MediaStore` から取得する。`url` は HTTP で取得するが、ループバック・プライベート・リンクローカル・未指定・ブロードキャスト・マルチキャストに加え、CGNAT (`100.64.0.0/10`)、ベンチマーク (`198.18.0.0/15`)、IETF 予約・文書用・予約済み範囲、IPv6 の NAT64/6to4/site-local/文書用/Teredo なども拒否する。リダイレクトは 5 回までとし、プロキシを使わず、DNS 解決結果も検証する。
    - サーバーの `meta.maxFileSize` とローカル上限 20 MiB の小さい方をサイズ上限とする。ファイル名は `name`、メディアのファイル名、URL のパス末尾から生成し、拡張子を MIME タイプに合わせる。
    - `drive/files/create` にアップロードし、`fileId`・名前・MIME・サイズ・URL を返す。返した `fileId` を `misskey_create_note` の `fileIds` に渡す。
 3. `misskey_create_note` に `fileIds` を追加する
    - 最大 16 件のファイル ID を受け取り、`notes/create` の `fileIds` に渡す。
    - 確認待ちの照合では、`users/notes` の `files` に期待する ID が含まれるかも確認する。
 4. 確認フローを調整する
-   - アップロードは master の通常ターンでは、MCP の生成結果を読んだ後でも確認なしで実行する。第三者コンテキストでは既存の `gate_write` を通し、T1 にアップロード・添付の明示がある場合だけ確認なしにする。
-   - ノート作成は既存の T1 grounding / 確認方針を維持する。生成直後のノート作成は確認待ちになり、確認後に `fileIds` 付きで投稿される。
+   - `mediaId` は MCP が発行した生成物参照なので、確認なしでアップロードする。
+   - `url` は `gate_write` を通す。通常の master ターンでも外部コンテンツを読んだ後は、T1 に同じ URL とアップロード・添付の明示がある場合だけ確認なしにする。第三者コンテキストでも同様に扱う。
+   - ノート作成は既存の T1 grounding / 確認方針を維持する。生成直後のノート作成は確認待ちになり、確認後に `fileIds` 付きで投稿される。確認文にはアップロード対象の URL/mediaId/名前と、添付する fileId を表示する。
 
 ## 代替案
 
@@ -36,8 +37,8 @@ Gemini-Web2API などの MCP ツールは、画像・音声・動画を MCP の 
 ## セキュリティ境界と制約
 
 - `MediaStore` はプロセス内の一時メモリで、永続化しない。秘密情報や生成物をディスクに残さない。
-- URL アップロードは SSRF を防ぐためプライベートネットワーク宛てを拒否する。社内ホストのファイルを URL で取得したい場合は、`mediaId` を使う既存の経路を利用する。
-- アップロードは master 限定の private write とし、第三者コンテキストでは確認を挟む。公開投稿は `misskey_create_note` の既存の確認フローを通す。
+- URL アップロードは SSRF を防ぐためプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する。社内ホストのファイルを URL で取得したい場合は、`mediaId` を使う既存の経路を利用する。
+- アップロードは master 限定の private write とする。`mediaId` は確認なし、`url` は `gate_write` を通す。公開投稿は `misskey_create_note` の既存の確認フローを通す。
 - サーバーのファイルサイズ上限を超えるファイルはアップロード前に拒否する。API エラーの本文はツール結果に露出させず、status だけを返す。
 
 ## 検証

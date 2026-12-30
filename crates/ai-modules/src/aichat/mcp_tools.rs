@@ -19,7 +19,7 @@ const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
 const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
 const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
 const MAX_TOOL_RESULT_CHARS: usize = 4000;
-const MAX_OMISSION_NOTES_BYTES: usize = 512;
+const MAX_OMISSION_NOTES_BYTES: usize = 1024;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 const OPENAI_TOOL_NAME_MAX_CHARS: usize = 64;
 
@@ -323,6 +323,7 @@ pub fn format_mcp_tool_output_with_media(
     let mut non_text: Vec<serde_json::Value> = Vec::new();
     let mut images: Vec<McpImage> = Vec::new();
     let mut omitted_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut omitted_media: Vec<String> = Vec::new();
     for block in blocks {
         match block.get("type").and_then(|t| t.as_str()) {
             Some("text") => {
@@ -348,14 +349,19 @@ pub fn format_mcp_tool_output_with_media(
                 } else {
                     None
                 };
+                let media_id = media_store
+                    .and_then(|store| register_base64_media(store, data, &mime_type))
+                    .map(|media| media.id);
                 if let Some(reason) = omitted_reason {
                     *omitted_counts
-                        .entry((reason.to_string(), mime_type))
+                        .entry((reason.to_string(), mime_type.clone()))
                         .or_insert(0) += 1;
+                    if let Some(media_id) = media_id {
+                        omitted_media.push(format!(
+                            "[image omitted ({reason}): {mime_type}, mediaId={media_id}]"
+                        ));
+                    }
                 } else {
-                    let media_id = media_store
-                        .and_then(|store| register_base64_media(store, data, &mime_type))
-                        .map(|media| media.id);
                     images.push(McpImage {
                         mime_type: mime_type.clone(),
                         data: data.to_string(),
@@ -450,16 +456,17 @@ pub fn format_mcp_tool_output_with_media(
     if out.is_empty() {
         out = "(no content)".to_string();
     }
-    if omitted_counts.is_empty() {
+    if omitted_counts.is_empty() && omitted_media.is_empty() {
         out = truncate(&out, MAX_TOOL_RESULT_CHARS);
     } else {
-        let raw_notes = omitted_counts
+        let mut note_lines: Vec<String> = omitted_counts
             .iter()
             .map(|((reason, mime_type), count)| {
                 format!("[image omitted ({reason}) x{count}: {mime_type}]")
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        note_lines.extend(omitted_media);
+        let raw_notes = note_lines.join("\n");
         let notes = truncate(&raw_notes, MAX_OMISSION_NOTES_BYTES);
         let reserve = notes.len() + 1;
         let base_limit = MAX_TOOL_RESULT_CHARS.saturating_sub(reserve + 3);
@@ -1371,6 +1378,26 @@ mod tests {
         assert_eq!(store.get("media_3").expect("video").data, b"GHI");
         assert_eq!(store.get("media_2").expect("audio").mime_type, "audio/mpeg");
         assert_eq!(store.get("media_3").expect("video").mime_type, "video/mp4");
+    }
+
+    #[test]
+    fn mcp_omitted_image_still_gets_media_id() {
+        let store = MediaStore::new();
+        let images: Vec<serde_json::Value> = (0..5)
+            .map(|_| {
+                serde_json::json!({
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": "QUJD",
+                })
+            })
+            .collect();
+        let result = serde_json::json!({ "content": images });
+        let out = format_mcp_tool_output_with_media(&result, Some(&store));
+        assert_eq!(out.images.len(), MAX_TOOL_IMAGES);
+        assert!(out.text.contains("count limit"));
+        assert!(out.text.contains("mediaId=media_5"));
+        assert!(store.get("media_5").is_some());
     }
 
     #[test]

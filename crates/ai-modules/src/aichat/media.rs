@@ -89,6 +89,30 @@ fn url_is_blocked(url: &reqwest::Url) -> bool {
     }
 }
 
+fn ipv4_in_prefix(ip: std::net::Ipv4Addr, network: [u8; 4], prefix: u8) -> bool {
+    let ip = u32::from(ip);
+    let net = u32::from(std::net::Ipv4Addr::new(
+        network[0], network[1], network[2], network[3],
+    ));
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    ip & mask == net & mask
+}
+
+fn ipv6_in_prefix(ip: std::net::Ipv6Addr, network: std::net::Ipv6Addr, prefix: u8) -> bool {
+    let ip = u128::from(ip);
+    let net = u128::from(network);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    ip & mask == net & mask
+}
+
 fn is_blocked_public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => {
@@ -98,6 +122,15 @@ fn is_blocked_public_ip(ip: IpAddr) -> bool {
                 || ip.is_unspecified()
                 || ip.is_broadcast()
                 || ip.is_multicast()
+                || ipv4_in_prefix(ip, [0, 0, 0, 0], 8)
+                || ipv4_in_prefix(ip, [100, 64, 0, 0], 10)
+                || ipv4_in_prefix(ip, [192, 0, 0, 0], 24)
+                || ipv4_in_prefix(ip, [192, 0, 2, 0], 24)
+                || ipv4_in_prefix(ip, [192, 88, 99, 0], 24)
+                || ipv4_in_prefix(ip, [198, 18, 0, 0], 15)
+                || ipv4_in_prefix(ip, [198, 51, 100, 0], 24)
+                || ipv4_in_prefix(ip, [203, 0, 113, 0], 24)
+                || ipv4_in_prefix(ip, [240, 0, 0, 0], 4)
         }
         IpAddr::V6(ip) => {
             ip.is_loopback()
@@ -105,6 +138,37 @@ fn is_blocked_public_ip(ip: IpAddr) -> bool {
                 || ip.is_unicast_link_local()
                 || ip.is_unique_local()
                 || ip.is_multicast()
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::UNSPECIFIED, 96)
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0),
+                    96,
+                )
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0),
+                    48,
+                )
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64)
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32)
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 0), 48)
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x2001, 0x10, 0, 0, 0, 0, 0, 0),
+                    28,
+                )
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x2001, 0x20, 0, 0, 0, 0, 0, 0),
+                    28,
+                )
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
+                    32,
+                )
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16)
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10)
         }
     }
 }
@@ -157,7 +221,9 @@ pub async fn fetch_media_url(url: &str, max_bytes: usize) -> Result<FetchedMedia
         .dns_resolver(PublicMediaResolver)
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if url_is_blocked_public(attempt.url()) {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if url_is_blocked_public(attempt.url()) {
                 attempt.error("refusing to follow redirect to local address")
             } else {
                 attempt.follow()
@@ -248,7 +314,9 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         .dns_resolver(MediaResolver)
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if url_is_blocked(attempt.url()) {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if url_is_blocked(attempt.url()) {
                 attempt.error("refusing to follow redirect to local address")
             } else {
                 attempt.follow()
@@ -448,6 +516,37 @@ mod tests {
             "https://example.org/",
         ] {
             assert!(!url_is_blocked(&reqwest::Url::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    #[test]
+    fn upload_url_address_policy_blocks_special_use_ranges() {
+        for url in [
+            "http://100.79.113.17/",
+            "http://100.100.100.200/",
+            "http://198.18.0.1/",
+            "http://192.0.0.1/",
+            "http://240.0.0.1/",
+            "http://0.1.2.3/",
+            "http://[64:ff9b::1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[100::1]/",
+            "http://[2001::1]/",
+            "http://[2001:db8::1]/",
+            "http://[2002::1]/",
+            "http://[fec0::1]/",
+            "http://[::ffff:100.79.113.17]/",
+        ] {
+            assert!(
+                url_is_blocked_public(&reqwest::Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+        for url in ["https://example.org/", "http://8.8.8.8/", "http://1.1.1.1/"] {
+            assert!(
+                !url_is_blocked_public(&reqwest::Url::parse(url).unwrap()),
+                "{url}"
+            );
         }
     }
 

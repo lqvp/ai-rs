@@ -455,6 +455,20 @@ fn format_confirmation_item_with_limit(item: &PendingItem, body_limit: usize) ->
                     display_value(&serde_json::json!(rnid), 80)
                 ));
             }
+            if let Some(files) = args.get("fileIds").and_then(|v| v.as_array()) {
+                let ids: Vec<&str> = files
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                if !ids.is_empty() {
+                    details.push(format!(
+                        "添付: {}",
+                        display_value(&serde_json::json!(ids.join(", ")), 160)
+                    ));
+                }
+            }
             if args
                 .get("localOnly")
                 .and_then(serde_json::Value::as_bool)
@@ -463,6 +477,32 @@ fn format_confirmation_item_with_limit(item: &PendingItem, body_limit: usize) ->
                 details.push("ローカルのみ".to_string());
             }
             format!("ノートを作成（{}）", details.join("、"))
+        }
+        "misskey_upload_file" => {
+            let mut details = Vec::new();
+            if let Some(media_id) = args.get("mediaId").and_then(|v| v.as_str()) {
+                details.push(format!(
+                    "mediaId: {}",
+                    display_value(&serde_json::json!(media_id), 80)
+                ));
+            }
+            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+                details.push(format!(
+                    "URL: {}",
+                    display_value(&serde_json::json!(url), 160)
+                ));
+            }
+            if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+                details.push(format!(
+                    "名前: {}",
+                    display_value(&serde_json::json!(name), 80)
+                ));
+            }
+            if details.is_empty() {
+                "ファイルをアップロード".to_string()
+            } else {
+                format!("ファイルをアップロード（{}）", details.join("、"))
+            }
         }
         "misskey_delete_note" => format!("ノート {} を削除", note_id_label(args)),
         "misskey_renote_note" => format!("ノート {} をリノート", note_id_label(args)),
@@ -656,6 +696,35 @@ mod tests {
         };
         let formatted = format_confirmation_item(&item);
         assert!(formatted.contains("本文: hello ＠user⏎line2"));
+    }
+
+    #[test]
+    fn format_confirmation_item_shows_upload_target_and_file_ids() {
+        let upload = PendingItem {
+            capability_name: "misskey_upload_file".to_string(),
+            args: serde_json::json!({
+                "url": "https://example.com/cat.png",
+                "name": "cat.png",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let formatted = format_confirmation_item(&upload);
+        assert!(formatted.contains("URL: https://example.com/cat.png"));
+        assert!(formatted.contains("名前: cat.png"));
+
+        let mut args = create_note_args("hello");
+        args.insert(
+            "fileIds".to_string(),
+            serde_json::json!(["file_1", "file_2"]),
+        );
+        let note = PendingItem {
+            capability_name: "misskey_create_note".to_string(),
+            args,
+        };
+        let formatted = format_confirmation_item(&note);
+        assert!(formatted.contains("添付: file_1, file_2"));
     }
 
     #[test]

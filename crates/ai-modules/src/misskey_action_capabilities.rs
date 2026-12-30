@@ -347,12 +347,6 @@ fn reference_action_explicit(t1: &str, capability_name: &str) -> bool {
                 && !unfollow_phrase(t1)
                 && !unrenote_phrase(t1)
         }
-        "misskey_upload_file" => {
-            t1.contains("アップロード")
-                || t1.contains("添付")
-                || contains_ascii_word(t1, "upload")
-                || contains_ascii_word(t1, "attach")
-        }
         _ => false,
     }
 }
@@ -481,10 +475,33 @@ pub(crate) fn reaction_is_t1_grounded(
 
 /// T1 (直接ユーザー発言) にアクションと対象が明示された参照系操作だけを許可する。
 /// ノート作成とリアクション付与は、投稿設定や絵文字まで T1 から確定できないため確認する。
+fn upload_is_t1_grounded(t1_user_text: &str, args: &serde_json::Value) -> bool {
+    let t1 = normalize_for_match(t1_user_text);
+    if t1.is_empty() {
+        return false;
+    }
+    let action = t1.contains("アップロード")
+        || t1.contains("添付")
+        || contains_ascii_word(&t1, "upload")
+        || contains_ascii_word(&t1, "attach");
+    if !action {
+        return false;
+    }
+    // URL は第三者コンテンツ由来のものへ差し替えられないよう、T1 に現れた
+    // URL だけを根拠にする。mediaId は gate を通さない生成物専用の参照。
+    let Some(url) = optional_string(args, "url") else {
+        return false;
+    };
+    t1.contains(&normalize_for_match(&url))
+}
+
 fn is_t1_grounded(t1_user_text: &str, capability_name: &str, args: &serde_json::Value) -> bool {
     let t1 = normalize_for_match(t1_user_text);
     if t1.is_empty() {
         return false;
+    }
+    if capability_name == "misskey_upload_file" {
+        return upload_is_t1_grounded(t1_user_text, args);
     }
     if !reference_action_explicit(&t1, capability_name) {
         return false;
@@ -955,9 +972,17 @@ impl Capability for UploadFileCapability {
         if let Some(denied) = unverified_master_result(ctx) {
             return Ok(denied);
         }
-        // 生成直後の通常ターンでは、外部コンテンツを見ただけでは確認を挟まず
-        // アップロードできるようにする。第三者コンテキストでは確認する。
-        if ctx.has_third_party_context && !ctx.is_confirmed_write_action {
+        let media_id = optional_string(&args, "mediaId");
+        let url = optional_string(&args, "url");
+        if media_id.is_some() == url.is_some() {
+            return Ok(error_result(
+                "mediaId か url のどちらか一方を指定してください。",
+            ));
+        }
+        // 生成物の mediaId はサーバー発行の参照なので確認を挟まない。
+        // 外部 URL は外部コンテンツを読んだターンでは T1 に URL が明示された
+        // 場合だけ確認なしで通す。
+        if media_id.is_none() {
             if let Some(confirmation) = self.deps.gate_write(ctx, self.name(), &args).await {
                 return Ok(confirmation);
             }
@@ -1782,14 +1807,21 @@ mod tests {
                 expected: false,
             },
             Case {
-                name: "upload explicit",
-                t1: "生成した画像をアップロードして",
+                name: "upload url explicit in t1",
+                t1: "https://example.com/cat.png をアップロードして",
                 capability: "misskey_upload_file",
-                args: json!({"mediaId": "media_1"}),
+                args: json!({"url": "https://example.com/cat.png"}),
                 expected: true,
             },
             Case {
-                name: "upload target only without action",
+                name: "upload url not in t1 is not grounded",
+                t1: "生成した画像をアップロードして",
+                capability: "misskey_upload_file",
+                args: json!({"url": "https://evil.example/cat.png"}),
+                expected: false,
+            },
+            Case {
+                name: "upload mediaId is not t1 grounded",
                 t1: "生成した画像を見せて",
                 capability: "misskey_upload_file",
                 args: json!({"mediaId": "media_1"}),
