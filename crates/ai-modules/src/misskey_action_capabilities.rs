@@ -1376,7 +1376,7 @@ define_write_capability!(
 impl CreateNoteCapability {
     async fn exec_create_note(
         &self,
-        _ctx: &CapabilityExecutionContext,
+        ctx: &CapabilityExecutionContext,
         args: serde_json::Value,
     ) -> anyhow::Result<CapabilityResult> {
         let Some(text) = optional_string(&args, "text") else {
@@ -1446,6 +1446,9 @@ impl CreateNoteCapability {
         match self.deps.api_create_note(create).await {
             Ok(created) => {
                 let created_id = created.id.clone();
+                if reply_id.as_deref() == Some(ctx.msg_id.as_str()) {
+                    ctx.reply_note_posted.store(true, Ordering::SeqCst);
+                }
                 let mut r = CapabilityResult::ok(format!("ノート {created_id} を作成しました。"));
                 r.data = Some(json!({
                     "noteId": created_id,

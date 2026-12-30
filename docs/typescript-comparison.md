@@ -90,7 +90,7 @@ Gemini-Web2API の MCP サーバーを master 限定で利用できる（設計�
 
 ### Misskey メディアアップロードと添付
 
-MCP ツール結果の image / audio / resource blob はランタイム共有の `MediaStore` に保存し、結果テキストに `mediaId` を含める。`misskey_upload_file` は `mediaId` または URL から Misskey ドライブへアップロードし、`fileId` を返す。URL 取得はプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する SSRF 対策、5 回のリダイレクト上限、サイズ上限を持つ。`misskey_create_note` は `fileIds` を受け取り、`notes/create` の `fileIds` に渡す。アップロードは master 限定の private write で、`mediaId` は確認なし、URL は `gate_write` を通し、外部コンテンツを読んだターンでは T1 に同じ URL とアクションが明示された場合だけ確認なしにする。ノート作成は master の通常ターンで、現在の発言への返信、生成メディアの添付、または T1 の明示がある場合だけ確認なしにする。生成メディアは 1 時間の TTL で保持し、期限切れの `mediaId` はアップロードできない。LLM プロバイダーが 413 / 入力上限超過を返した場合は、インライン画像を外して再試行し、`mediaId` でアップロードを継続する。
+MCP ツール結果の image / audio / resource blob はランタイム共有の `MediaStore` に保存し、結果テキストに `mediaId` を含める。`misskey_upload_file` は `mediaId` または URL から Misskey ドライブへアップロードし、`fileId` を返す。URL 取得はプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する SSRF 対策、5 回のリダイレクト上限、サイズ上限を持つ。`misskey_create_note` は `fileIds` を受け取り、`notes/create` の `fileIds` に渡す。アップロードは master 限定の private write で、`mediaId` は確認なし、URL は `gate_write` を通し、外部コンテンツを読んだターンでは T1 に同じ URL とアクションが明示された場合だけ確認なしにする。ノート作成は master の通常ターンで、現在の発言への返信、生成メディアの添付、または T1 の明示がある場合だけ確認なしにする。capability が現在の発言への返信ノートを作成済みなら、最終応答の二重返信は投稿しない。生成メディアは 1 時間の TTL で保持し、期限切れの `mediaId` はアップロードできない。LLM プロバイダーが 413 / 入力上限超過を返した場合は、インライン画像を外して再試行し、`mediaId` でアップロードを継続する。
 
 ### InstaBox クラウド VM
 
