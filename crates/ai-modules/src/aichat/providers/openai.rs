@@ -327,20 +327,15 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
                 | "mcp__instabox__get_usage"
                 | "mcp__instabox__list_snapshots"
                 | "mcp__instabox__read_file"
-                | "mcp__aio_sandbox__sandbox_get_context"
-                | "mcp__aio_sandbox__sandbox_get_packages"
-                | "mcp__aio_sandbox__sandbox_convert_to_markdown"
+                | "mcp__gemini_web2api__web_search"
+                | "mcp__gemini_web2api__get_video_status"
+                | "mcp__gemini_web2api__get_deep_research"
         )
 }
 
 fn is_parallel_safe_tool(name: &str) -> bool {
     // レジストリ更新中に他ツールを並列実行しない
     if name == "mcp__agent_toolbox__reload_tools" {
-        return false;
-    }
-    // AIO の読み取りツールは同一応答内の書き込みでサンドボックスの状態が変わるため、
-    // 呼び出し順を保って直列実行する。
-    if name.starts_with("mcp__aio_sandbox__") {
         return false;
     }
     is_read_only_tool(name) || name == "misskey_search_users" || name.starts_with("mcp__kagi__")
@@ -1196,18 +1191,18 @@ mod tests {
         let calls = vec![
             tool_call(
                 "1",
-                "mcp__aio_sandbox__sandbox_execute_bash",
-                "{\"cmd\":\"ls\"}",
+                "mcp__gemini_web2api__generate_image",
+                "{\"prompt\":\"cat\"}",
             ),
             tool_call(
                 "2",
-                "mcp__aio_sandbox__sandbox_execute_bash",
-                "{ \"cmd\": \"ls\" }",
+                "mcp__gemini_web2api__generate_image",
+                "{ \"prompt\": \"cat\" }",
             ),
             tool_call(
                 "3",
-                "mcp__aio_sandbox__sandbox_execute_bash",
-                "{\"cmd\":\"pwd\"}",
+                "mcp__gemini_web2api__generate_image",
+                "{\"prompt\":\"dog\"}",
             ),
         ];
         let duplicates = duplicate_tool_call_ids(&calls);
@@ -1264,20 +1259,20 @@ mod tests {
     }
 
     #[test]
-    fn aio_sandbox_read_tools_are_read_only_and_writes_are_not() {
+    fn gemini_web2api_read_tools_are_read_only_and_writes_are_not() {
         for name in [
-            "mcp__aio_sandbox__sandbox_get_context",
-            "mcp__aio_sandbox__sandbox_get_packages",
-            "mcp__aio_sandbox__sandbox_convert_to_markdown",
+            "mcp__gemini_web2api__web_search",
+            "mcp__gemini_web2api__get_video_status",
+            "mcp__gemini_web2api__get_deep_research",
         ] {
             assert!(is_read_only_tool(name), "{name}");
-            assert!(!is_parallel_safe_tool(name), "{name}");
+            assert!(is_parallel_safe_tool(name), "{name}");
         }
         for name in [
-            "mcp__aio_sandbox__sandbox_execute_bash",
-            "mcp__aio_sandbox__sandbox_execute_code",
-            "mcp__aio_sandbox__sandbox_file_operations",
-            "mcp__aio_sandbox__sandbox_str_replace_editor",
+            "mcp__gemini_web2api__generate_image",
+            "mcp__gemini_web2api__generate_music",
+            "mcp__gemini_web2api__create_video_task",
+            "mcp__gemini_web2api__start_deep_research",
         ] {
             assert!(!is_read_only_tool(name), "{name}");
             assert!(!is_parallel_safe_tool(name), "{name}");

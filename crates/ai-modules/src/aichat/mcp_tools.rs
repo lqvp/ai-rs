@@ -220,9 +220,22 @@ fn content_block_summary(block: &serde_json::Value) -> serde_json::Value {
             "type": "image",
             "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
         }),
+        "audio" => serde_json::json!({
+            "type": "audio",
+            "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
+            "dataLength": block.get("data").and_then(|d| d.as_str()).map_or(0, str::len),
+        }),
         "resource" => serde_json::json!({
             "type": "resource",
             "uri": block.get("resource").and_then(|r| r.get("uri")).and_then(|u| u.as_str()).unwrap_or(""),
+            "mimeType": block.get("resource").and_then(|r| r.get("mimeType")).and_then(|m| m.as_str()).unwrap_or("unknown"),
+            "blobLength": block.get("resource").and_then(|r| r.get("blob")).and_then(|b| b.as_str()).map_or(0, str::len),
+        }),
+        "resource_link" => serde_json::json!({
+            "type": "resource_link",
+            "uri": block.get("uri").and_then(|u| u.as_str()).unwrap_or(""),
+            "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
+            "name": block.get("name").and_then(|n| n.as_str()).unwrap_or(""),
         }),
         other => serde_json::json!(format!("[{other} content]")),
     }
@@ -322,6 +335,18 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                         data: data.to_string(),
                     });
                     text_parts.push(format!("[image: {mime_type}]"));
+                }
+            }
+            Some("resource") => {
+                let resource = block.get("resource");
+                let text = resource
+                    .and_then(|r| r.get("text"))
+                    .and_then(|t| t.as_str());
+                if let Some(text) = text {
+                    text_parts.push(text.to_string());
+                }
+                if text.is_none() || resource.and_then(|r| r.get("blob")).is_some() {
+                    non_text.push(content_block_summary(block));
                 }
             }
             _ => non_text.push(content_block_summary(block)),
@@ -1208,6 +1233,44 @@ mod tests {
         assert!(out.text.contains("screenshot taken"));
         assert!(out.text.contains("[image: image/jpeg]"));
         assert_eq!(format_mcp_tool_result(&result), out.text);
+    }
+
+    #[test]
+    fn mcp_audio_and_resource_content_keeps_metadata() {
+        let result = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "track ready"},
+                {"type": "audio", "mimeType": "audio/mpeg", "data": "QUJD"},
+                {"type": "resource", "resource": {
+                    "uri": "gemini-web2api://music/1",
+                    "mimeType": "video/mp4",
+                    "blob": "QUJD",
+                }},
+            ]
+        });
+        let out = format_mcp_tool_output(&result);
+        assert!(out.images.is_empty());
+        assert!(out.text.contains("track ready"));
+        assert!(out.text.contains("\"type\":\"audio\""));
+        assert!(out.text.contains("audio/mpeg"));
+        assert!(out.text.contains("gemini-web2api://music/1"));
+        assert!(out.text.contains("video/mp4"));
+        assert!(out.text.contains("blobLength"));
+    }
+
+    #[test]
+    fn mcp_resource_text_is_included_in_output() {
+        let result = serde_json::json!({
+            "content": [
+                {"type": "resource", "resource": {
+                    "uri": "gemini-web2api://report/1",
+                    "mimeType": "text/plain",
+                    "text": "deep research result",
+                }},
+            ]
+        });
+        let out = format_mcp_tool_output(&result);
+        assert!(out.text.contains("deep research result"));
     }
 
     #[test]

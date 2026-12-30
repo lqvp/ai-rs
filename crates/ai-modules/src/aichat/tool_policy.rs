@@ -11,10 +11,14 @@ pub const MAX_ARGUMENT_CHARS: usize = 16_000;
 
 /// 同じ引数でも再実行に意味があるツール。プラグインを直した後に
 /// 同じターンで再ロードできるよう、dedupe の対象外にする。
-/// AIO Sandbox は状態を持つため、書き込みやページ遷移の後に同じ引数で
-/// 再実行できるよう、`mcp__aio_sandbox__` 全体も対象外にする。
+/// Gemini-Web2API の動画・Deep Research は同じ id を完了まで
+/// ポーリングするため、状態確認ツールも対象外にする。
 fn is_dedupe_exempt(name: &str) -> bool {
-    name == "mcp__agent_toolbox__reload_tools" || name.starts_with("mcp__aio_sandbox__")
+    name == "mcp__agent_toolbox__reload_tools"
+        || matches!(
+            name,
+            "mcp__gemini_web2api__get_video_status" | "mcp__gemini_web2api__get_deep_research"
+        )
 }
 
 #[derive(Debug, Default)]
@@ -196,17 +200,27 @@ mod tests {
     }
 
     #[test]
-    fn aio_sandbox_calls_can_repeat_in_same_turn() {
+    fn gemini_web2api_polling_can_repeat_in_same_turn() {
         let mut policy = ToolPolicy::new();
         for name in [
-            "mcp__aio_sandbox__sandbox_execute_bash",
-            "mcp__aio_sandbox__browser_get_text",
+            "mcp__gemini_web2api__get_video_status",
+            "mcp__gemini_web2api__get_deep_research",
         ] {
-            let args = "{\"cmd\":\"ls\"}";
+            let args = "{\"id\":\"task-1\"}";
             assert!(policy.check(name, args, false).is_ok(), "{name}");
             policy.record(name, args, "ok", false);
             assert!(policy.check(name, args, false).is_ok(), "{name}");
             policy.record(name, args, "ok", false);
         }
+    }
+
+    #[test]
+    fn gemini_web2api_generation_is_not_dedupe_exempt() {
+        let mut policy = ToolPolicy::new();
+        let name = "mcp__gemini_web2api__generate_image";
+        let args = "{\"prompt\":\"a cat\"}";
+        assert!(policy.check(name, args, false).is_ok());
+        policy.record(name, args, "ok", false);
+        assert!(policy.check(name, args, false).is_err());
     }
 }

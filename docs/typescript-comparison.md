@@ -84,9 +84,9 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 `AutonomySafetyController` と `PendingConfirmations` は `memoryDir` の JSON へ永続化し、`aichat-autonomy-state.stop` を置くと自律機能を停止できる。write は `ActionLedger` の `Sending` / `Confirmed` / `Unknown` / `Failed` 状態機械を通し、結果不明時は読み取り API で照合できない限り再送しない。`[aichat.llmGuard] maxCallsPerUserPerDay` (既定200) でユーザー別の LLM 日次上限も設ける。`run_auto_note` / `run_keyword_composition` は guardrail と dryRun を通し、`run_python` は parallel-safe から外して直列実行する。
 
-### エージェントサンドボックス（AIO Sandbox）
+### Gemini-Web2API MCP（検索・生成）
 
-本番のエージェントサンドボックスは AIO Sandbox（`aio_sandbox` MCP）に移行した（設計は `docs/adr/0007-aio-sandbox.md`）。bot は `sandbox_execute_bash` / `sandbox_execute_code` / `sandbox_file_operations` / `sandbox_str_replace_editor` と `scripts/` のスクリプトで作業し、定期実行はホスト cron に置く。旧 `agent-toolbox` のプラグイン機構（`/workspace/plugins/plugin_*.py` を `reload_tools` で読み込む）は比較とロールバックのために残しており、本番では使わない。
+Gemini-Web2API の MCP サーバーを master 限定・第三者コンテキスト無効で利用できる（設計は `docs/adr/0009-gemini-web2api-mcp.md`）。`web_search` / `generate_image` / `generate_music` / `create_video_task` / `get_video_status` / `start_deep_research` / `get_deep_research` を allowlist で公開し、画像は MCP の image content として LLM に渡す。`web_search` / `get_video_status` / `get_deep_research` は読み取りとして並列実行し、`get_video_status` と `get_deep_research` は同じ id を完了までポーリングできるよう重複排除の対象外にする。動画・音楽・Deep Research は生成に時間がかかるため、`timeoutMs` を長めに設定する。AIO Sandbox のサポートは削除した（`docs/adr/0007-aio-sandbox.md` は歴史記録）。
 
 ### InstaBox クラウド VM
 
