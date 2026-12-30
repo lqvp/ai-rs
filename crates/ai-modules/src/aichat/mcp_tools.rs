@@ -853,7 +853,11 @@ impl StreamableHttpMcpClient {
         }
 
         if !response.status().is_success() {
-            return Err(format!("MCP server returned status {}", response.status()));
+            let status = response.status();
+            if status.as_u16() == 524 {
+                return Err("MCP server returned status 524 (gateway timeout)".to_string());
+            }
+            return Err(format!("MCP server returned status {status}"));
         }
 
         let content_type = response
@@ -1155,6 +1159,7 @@ impl McpClientManager {
 pub struct ConnectedMcpToolRuntime {
     pub tools: Vec<ConnectedMcpTool>,
     pub manager: Arc<McpClientManager>,
+    server_configs: BTreeMap<String, McpServerConfig>,
     calls_per_server: Mutex<HashMap<String, usize>>,
     external_content_seen: Arc<AtomicBool>,
     media_store: Arc<MediaStore>,
@@ -1163,6 +1168,13 @@ pub struct ConnectedMcpToolRuntime {
 /// 成功後にツール一覧の再検出が必要な MCP ツールか
 fn invalidates_discovery_after_call(original_name: &str) -> bool {
     original_name == "reload_tools"
+}
+
+/// ツール呼び出しのエラーで MCP 接続自体を破棄すべきか。
+/// HTTP 4xx/5xx (Cloudflare 524 など) や JSON-RPC error は接続が生きている
+/// 可能性が高いので保持し、同じターンの後続ツール呼び出しを壊さない。
+fn mcp_error_invalidates_server(error: &str) -> bool {
+    !(error.starts_with("MCP server returned status ") || error.starts_with("MCP error:"))
 }
 
 impl ConnectedMcpToolRuntime {
@@ -1243,11 +1255,26 @@ impl ConnectedMcpToolRuntime {
             }
         }
 
-        match self
+        let mut result = self
             .manager
-            .call_tool(&tool.server_name, &tool.original_name, args)
-            .await
-        {
+            .call_tool(&tool.server_name, &tool.original_name, args.clone())
+            .await;
+        if matches!(&result, Err(error) if error == "MCP server is not connected") {
+            if let Some(config) = self.server_configs.get(&tool.server_name) {
+                if self
+                    .manager
+                    .discover(&tool.server_name, config)
+                    .await
+                    .is_ok()
+                {
+                    result = self
+                        .manager
+                        .call_tool(&tool.server_name, &tool.original_name, args)
+                        .await;
+                }
+            }
+        }
+        match result {
             Ok(result) => {
                 if invalidates_discovery_after_call(&tool.original_name) {
                     self.manager.invalidate_discovery(&tool.server_name).await;
@@ -1255,7 +1282,9 @@ impl ConnectedMcpToolRuntime {
                 format_mcp_tool_output_with_media(&result, Some(&self.media_store))
             }
             Err(e) => {
-                self.manager.invalidate_server(&tool.server_name).await;
+                if mcp_error_invalidates_server(&e) {
+                    self.manager.invalidate_server(&tool.server_name).await;
+                }
                 text_error(format!("Error: MCP tool call failed: {e}"))
             }
         }
@@ -1296,6 +1325,7 @@ pub async fn create_mcp_runtime(
     ConnectedMcpToolRuntime {
         tools: all_tools,
         manager: manager.clone(),
+        server_configs: servers_config.clone(),
         calls_per_server: Mutex::new(HashMap::new()),
         external_content_seen,
         media_store,
@@ -1311,6 +1341,20 @@ mod tests {
         let name = expose_mcp_tool_name("my-server", "do_thing", &|_| false);
         assert_eq!(name, "mcp__my-server__do_thing");
         assert!(name.len() <= 64);
+    }
+
+    #[test]
+    fn mcp_http_errors_keep_the_server_connection() {
+        assert!(!mcp_error_invalidates_server(
+            "MCP server returned status 524 <unknown status code>"
+        ));
+        assert!(!mcp_error_invalidates_server(
+            "MCP error: temporary failure"
+        ));
+        assert!(mcp_error_invalidates_server("MCP server is not connected"));
+        assert!(mcp_error_invalidates_server(
+            "MCP request failed: connection reset"
+        ));
     }
 
     #[test]
