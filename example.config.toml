@@ -108,7 +108,7 @@ poll = true
 # timeoutMs = 300000
 # allowTools = ["web_search", "generate_image", "generate_music", "create_video_task", "get_video_status", "start_deep_research", "get_deep_research"]
 # allowNonMaster = false
-# allowInThirdPartyContext = false
+# allowInThirdPartyContext = true   # 生成・ポーリングを複数ラウンドで続けるため（master 限定）
 # maxCallsPerTurn = 0          # 0 で無制限（未設定は既定 4）。検索・生成・状態確認を複数回呼べるようにするため
 # maxToolsPerServer = 16
 

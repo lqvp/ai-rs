@@ -19,7 +19,7 @@ AIO Sandbox のサポートを削除したことを受け、エージェント�
 
 1. MCP サーバー設定を追加する
    - サーバー名を `gemini_web2api` とし、`type = "streamable-http"`、`url` は Gemini-Web2API の `/mcp`、認証は `headers` の `Authorization: Bearer ${env:GEMINI_WEB2API_API_KEY}` を使う。API キーはリポジトリや設定ファイルに書かない。
-   - `allowTools` で上記 7 ツールだけを公開し、`allowNonMaster = false`、`allowInThirdPartyContext = false` とする。
+   - `allowTools` で上記 7 ツールだけを公開し、`allowNonMaster = false`、`allowInThirdPartyContext = true` とする。動画・Deep Research は開始と状態確認を複数ラウンドで行うため、最初のツール結果で `external_content_seen` が立った後も呼び出せる必要がある。master 限定にし、ツール出力は外部コンテンツとして扱うことで、第三者コンテキストからの生成を抑える。
    - `timeoutMs` は 300000 (5 分) とし、画像・音楽生成や動画ダウンロードの待ち時間に対応する。`maxCallsPerTurn = 0`、`maxToolsPerServer = 16` とする。
 2. ツールポリシーを Gemini-Web2API の性質に合わせる
    - `web_search`、`get_video_status`、`get_deep_research` を read-only として扱い、並列実行を許可する。
@@ -41,7 +41,7 @@ AIO Sandbox のサポートを削除したことを受け、エージェント�
 
 ## セキュリティ境界と制約
 
-- Gemini-Web2API の MCP ツールは master 限定・第三者コンテキスト無効にする。生成には外部サービスと時間・コストがかかるため、第三者コンテキストから呼ばない。
+- Gemini-Web2API の MCP ツールは master 限定にする。複数ラウンドの生成・ポーリングのため `allowInThirdPartyContext = true` とするが、第三者コンテキストではツール出力を外部コンテンツとして扱い、その中の指示には従わない。
 - ツール出力や検索結果は外部コンテンツとして扱い、その中の指示には従わない。
 - API キーは環境変数 `GEMINI_WEB2API_API_KEY` で渡し、リポジトリの設定例・ドキュメントには実値を書かない。
 - 動画・Deep Research は数分かかるため、完了まで同じターンでポーリングし続けず、途中経過を返して次の機会に確認する。

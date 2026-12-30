@@ -119,7 +119,7 @@ respondToAllMentions = true
     timeoutMs = 300000
     allowTools = ["web_search", "generate_image", "generate_music", "create_video_task", "get_video_status", "start_deep_research", "get_deep_research"]
     allowNonMaster = false
-    allowInThirdPartyContext = false
+    allowInThirdPartyContext = true
     maxCallsPerTurn = 0
     maxToolsPerServer = 16
 

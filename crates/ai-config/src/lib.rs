@@ -1686,6 +1686,7 @@ unknownField = true
         let gemini = servers.get("gemini_web2api").expect("gemini_web2api");
         assert_eq!(gemini.timeout_ms, Some(300_000));
         assert_eq!(gemini.allow_non_master, Some(false));
+        assert_eq!(gemini.allow_in_third_party_context, Some(true));
         assert!(gemini
             .allow_tools
             .as_ref()
