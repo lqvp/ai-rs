@@ -7,6 +7,7 @@ use crate::capability::CapabilityRegistry;
 use ai_config::Config;
 use ai_misskey::{ApiClient, StreamingClient};
 use ai_store::Store;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +19,8 @@ pub struct Runtime {
     pub api: ApiClient,
     pub stream: Arc<StreamingClient>,
     pub capabilities: Arc<CapabilityRegistry>,
+    /// MCP が生成したメディアをアップロードまで保持する一時ストア。
+    pub media_store: Arc<crate::media::MediaStore>,
     pub serifs: crate::serifs::Serifs,
     /// 認証済みボット自身のユーザー ID (自分の投稿を除外する判定用)。
     /// me() のリトライ成功が起動前提なので常に存在する。
@@ -62,12 +65,15 @@ impl Runtime {
         serifs: crate::serifs::Serifs,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        let media_dir = PathBuf::from(&config.bot.memory_dir).join("media");
+        tracing::info!(dir = %media_dir.display(), "media store directory configured");
         Arc::new(Self {
             config,
             store,
             api,
             stream,
             capabilities: Arc::new(CapabilityRegistry::new()),
+            media_store: Arc::new(crate::media::MediaStore::with_dir(media_dir)),
             serifs,
             module_states: std::sync::Mutex::new(Vec::new()),
             self_user_id: None,

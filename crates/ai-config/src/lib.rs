@@ -1679,5 +1679,17 @@ unknownField = true
         assert_eq!(kagi.workflow, Some(KagiSearchWorkflow::Search));
         assert_eq!(kagi.extract_count, Some(3));
         assert!(config.sentry.as_ref().unwrap().enabled);
+        let servers = config
+            .aichat_tools()
+            .and_then(|tools| tools.mcp_servers.clone())
+            .expect("mcpServers");
+        let gemini = servers.get("gemini_web2api").expect("gemini_web2api");
+        assert_eq!(gemini.timeout_ms, Some(300_000));
+        assert_eq!(gemini.allow_non_master, Some(false));
+        assert_eq!(gemini.allow_in_third_party_context, Some(true));
+        assert!(gemini
+            .allow_tools
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool == "generate_image")));
     }
 }

@@ -89,6 +89,192 @@ fn url_is_blocked(url: &reqwest::Url) -> bool {
     }
 }
 
+fn ipv4_in_prefix(ip: std::net::Ipv4Addr, network: [u8; 4], prefix: u8) -> bool {
+    let ip = u32::from(ip);
+    let net = u32::from(std::net::Ipv4Addr::new(
+        network[0], network[1], network[2], network[3],
+    ));
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    ip & mask == net & mask
+}
+
+fn ipv6_in_prefix(ip: std::net::Ipv6Addr, network: std::net::Ipv6Addr, prefix: u8) -> bool {
+    let ip = u128::from(ip);
+    let net = u128::from(network);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    ip & mask == net & mask
+}
+
+fn is_blocked_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ipv4_in_prefix(ip, [0, 0, 0, 0], 8)
+                || ipv4_in_prefix(ip, [100, 64, 0, 0], 10)
+                || ipv4_in_prefix(ip, [192, 0, 0, 0], 24)
+                || ipv4_in_prefix(ip, [192, 0, 2, 0], 24)
+                || ipv4_in_prefix(ip, [192, 88, 99, 0], 24)
+                || ipv4_in_prefix(ip, [198, 18, 0, 0], 15)
+                || ipv4_in_prefix(ip, [198, 51, 100, 0], 24)
+                || ipv4_in_prefix(ip, [203, 0, 113, 0], 24)
+                || ipv4_in_prefix(ip, [240, 0, 0, 0], 4)
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || ip.is_multicast()
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::UNSPECIFIED, 96)
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0),
+                    96,
+                )
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0),
+                    48,
+                )
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64)
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32)
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 0), 48)
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x2001, 0x10, 0, 0, 0, 0, 0, 0),
+                    28,
+                )
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x2001, 0x20, 0, 0, 0, 0, 0, 0),
+                    28,
+                )
+                || ipv6_in_prefix(
+                    ip,
+                    std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0),
+                    32,
+                )
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16)
+                || ipv6_in_prefix(ip, std::net::Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10)
+        }
+    }
+}
+
+fn url_is_blocked_public(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => is_blocked_public_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_blocked_public_ip(ip.into()),
+        None => true,
+    }
+}
+
+struct PublicMediaResolver;
+
+impl reqwest::dns::Resolve for PublicMediaResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let allowed: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| !is_blocked_public_ip(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                return Err(std::io::Error::other("no permitted media destination").into());
+            }
+            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub struct FetchedMedia {
+    pub data: Vec<u8>,
+    pub content_type: String,
+}
+
+/// アップロード用に URL からメディアを取得する。プライベートネットワーク宛ての
+/// URL とリダイレクトは拒否する (SSRF 対策)。
+pub async fn fetch_media_url(url: &str, max_bytes: usize) -> Result<FetchedMedia, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "URL が不正です。".to_string())?;
+    if url_is_blocked_public(&parsed) {
+        return Err("この URL からは取得できません。".to_string());
+    }
+    let client = ai_misskey::bundled_roots_client_builder()
+        .no_proxy()
+        .dns_resolver(PublicMediaResolver)
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if url_is_blocked_public(attempt.url()) {
+                attempt.error("refusing to follow redirect to local address")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|_| "HTTP クライアントを作成できませんでした。".to_string())?;
+    let response = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|_| "URL の取得に失敗しました。".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "URL の取得に失敗しました (status {})。",
+            response.status()
+        ));
+    }
+    let limit = max_bytes.max(1);
+    if response
+        .content_length()
+        .is_some_and(|length| length as usize > limit)
+    {
+        return Err("ファイルがサイズ上限を超えています。".to_string());
+    }
+    let content_type_header = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_lowercase())
+        .filter(|value| !value.is_empty());
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut data: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "URL の取得に失敗しました。".to_string())?;
+        if data.len() + chunk.len() > limit {
+            return Err("ファイルがサイズ上限を超えています。".to_string());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.is_empty() {
+        return Err("取得したファイルが空です。".to_string());
+    }
+    let content_type = content_type_header
+        .filter(|value| value != "application/octet-stream")
+        .or_else(|| detect_image_type(&data).map(std::string::ToString::to_string))
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    Ok(FetchedMedia { data, content_type })
+}
+
 struct MediaResolver;
 
 impl reqwest::dns::Resolve for MediaResolver {
@@ -128,7 +314,9 @@ async fn fetch_image_file(file: &ImageFileInfo, include_url: bool) -> Option<Bas
         .dns_resolver(MediaResolver)
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if url_is_blocked(attempt.url()) {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if url_is_blocked(attempt.url()) {
                 attempt.error("refusing to follow redirect to local address")
             } else {
                 attempt.follow()
@@ -328,6 +516,37 @@ mod tests {
             "https://example.org/",
         ] {
             assert!(!url_is_blocked(&reqwest::Url::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    #[test]
+    fn upload_url_address_policy_blocks_special_use_ranges() {
+        for url in [
+            "http://100.79.113.17/",
+            "http://100.100.100.200/",
+            "http://198.18.0.1/",
+            "http://192.0.0.1/",
+            "http://240.0.0.1/",
+            "http://0.1.2.3/",
+            "http://[64:ff9b::1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[100::1]/",
+            "http://[2001::1]/",
+            "http://[2001:db8::1]/",
+            "http://[2002::1]/",
+            "http://[fec0::1]/",
+            "http://[::ffff:100.79.113.17]/",
+        ] {
+            assert!(
+                url_is_blocked_public(&reqwest::Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+        for url in ["https://example.org/", "http://8.8.8.8/", "http://1.1.1.1/"] {
+            assert!(
+                !url_is_blocked_public(&reqwest::Url::parse(url).unwrap()),
+                "{url}"
+            );
         }
     }
 

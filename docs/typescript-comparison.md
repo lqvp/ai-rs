@@ -80,13 +80,17 @@ wander が有効なときは LLM 側に反応判断を任せ、レガシーの e
 
 `misskey_user_notes` は `acct` (`@user@host` / `user@host` / `@user`) または `username` + `host` を受け取り、`users/show` でリモートユーザーを解決してから `users/notes` を取得する。失敗時のみ `users/search` を host 完全一致でフォールバックし、ローカルの同名ユーザーへは誤って切り替えない。結果は `id` / `url` / `createdAt` / `text` / `cw` / `visibility` などの DTO に射影し、8000字を超えても valid JSON と `truncated` を保つ。読み取り API は 429/5xx をリトライする。
 
-ツール結果や URL プレビューを読んだターンは `external_content_seen` を立て、write capability の `gate_write` が T1 発言にアクションとターゲットが明示された参照系操作だけを確認なしで通す。T3 由来の target/action と、本文を生成する返信・引用・投稿は確認必須にする。確認待ちは `source_message_id` の上書きを禁止し、`source_is_chat` と確認文ノートへの返信を必須にし、3000字を超える本文は digest と文字数で実行内容を特定できるようにする。presence / Step2 / `[[REACT_ONLY]]` のリアクションは `allow_reaction` と同じ条件で止め、presence は元のリアクションを保存して clear 時に復元する。
+ツール結果や URL プレビューを読んだターンは `external_content_seen` を立て、write capability の `gate_write` が T1 発言にアクションとターゲットが明示された参照系操作だけを確認なしで通す。master の通常ターンでは、現在の発言への返信、生成メディアの添付、または T1 にノート作成・投稿・返信と対象が明示された `misskey_create_note` も確認なしで通す。第三者コンテキストや条件外の本文生成投稿は確認必須にする。確認待ちは `source_message_id` の上書きを禁止し、`source_is_chat` と確認文ノートへの返信を必須にし、3000字を超える本文は digest と文字数で実行内容を特定できるようにする。確認応答は「実行」/「キャンセル」に加えて approve / ok / cancel などの言い換えも受理し、確認語が確認文への返信でない場合は LLM に本文として投稿させずリマインダーを返す。presence / Step2 / `[[REACT_ONLY]]` のリアクションは `allow_reaction` と同じ条件で止め、presence は元のリアクションを保存して clear 時に復元する。
 
 `AutonomySafetyController` と `PendingConfirmations` は `memoryDir` の JSON へ永続化し、`aichat-autonomy-state.stop` を置くと自律機能を停止できる。write は `ActionLedger` の `Sending` / `Confirmed` / `Unknown` / `Failed` 状態機械を通し、結果不明時は読み取り API で照合できない限り再送しない。`[aichat.llmGuard] maxCallsPerUserPerDay` (既定200) でユーザー別の LLM 日次上限も設ける。`run_auto_note` / `run_keyword_composition` は guardrail と dryRun を通し、`run_python` は parallel-safe から外して直列実行する。
 
-### エージェントサンドボックス（AIO Sandbox）
+### Gemini-Web2API MCP（検索・生成）
 
-本番のエージェントサンドボックスは AIO Sandbox（`aio_sandbox` MCP）に移行した（設計は `docs/adr/0007-aio-sandbox.md`）。bot は `sandbox_execute_bash` / `sandbox_execute_code` / `sandbox_file_operations` / `sandbox_str_replace_editor` と `scripts/` のスクリプトで作業し、定期実行はホスト cron に置く。旧 `agent-toolbox` のプラグイン機構（`/workspace/plugins/plugin_*.py` を `reload_tools` で読み込む）は比較とロールバックのために残しており、本番では使わない。
+Gemini-Web2API の MCP サーバーを master 限定で利用できる（設計は `docs/adr/0009-gemini-web2api-mcp.md`）。`web_search` / `generate_image` / `generate_music` / `create_video_task` / `get_video_status` / `start_deep_research` / `get_deep_research` を allowlist で公開し、画像は MCP の image content として LLM に渡す。`web_search` / `get_video_status` / `get_deep_research` は読み取りとして並列実行し、`get_video_status` と `get_deep_research` は同じ id を再確認できるよう重複排除の対象外にする。動画・音楽・Deep Research は生成に時間がかかるため、`timeoutMs` を長めに設定する。複数ラウンドの生成・ポーリングのため `allowInThirdPartyContext = true` とし、ツール出力は外部コンテンツとして扱う。AIO Sandbox のサポートは削除した（`docs/adr/0007-aio-sandbox.md` は歴史記録）。
+
+### Misskey メディアアップロードと添付
+
+MCP ツール結果の image / audio / resource blob はランタイム共有の `MediaStore` に保存し、結果テキストに `mediaId` を含める。`MediaStore` はメタデータだけをメモリに置き、本体は `memoryDir/media` に保存して `get` 時に読み出す。ID は再起動後も既存ファイルを走査して継続する。`misskey_upload_file` は `mediaId` または URL から Misskey ドライブへアップロードし、`fileId` を返す。URL 取得はプライベートネットワーク・CGNAT・特殊用途レンジ宛てを拒否する SSRF 対策、5 回のリダイレクト上限、サイズ上限を持つ。`misskey_create_note` は `fileIds` を受け取り、`notes/create` の `fileIds` に渡す。アップロードは master 限定の private write で、`mediaId` は確認なし、URL は `gate_write` を通し、外部コンテンツを読んだターンでは T1 に同じ URL とアクションが明示された場合だけ確認なしにする。ノート作成は master の通常ターンで、現在の発言への返信、生成メディアの添付、または T1 の明示がある場合だけ確認なしにする。capability が現在の発言への返信ノートを作成済みなら、最終応答の二重返信は投稿しない。生成メディアは 1 時間の TTL で保持し、期限切れの `mediaId` はアップロードできない。LLM プロバイダーが 413 / 入力上限超過を返した場合は、インライン画像を外して再試行し、`mediaId` でアップロードを継続する。
 
 ### InstaBox クラウド VM
 

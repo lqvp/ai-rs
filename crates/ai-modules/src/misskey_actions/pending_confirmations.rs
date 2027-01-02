@@ -8,6 +8,15 @@ use std::sync::Mutex;
 
 pub const MISSKEY_ACTION_CONFIRM_TEXT: &str = "実行";
 pub const MISSKEY_ACTION_CANCEL_TEXT: &str = "キャンセル";
+/// 確認応答の言い換えを受理する。日本語の定型句に加えて、master が
+/// 自然に使う英語の approve / ok なども同じ操作として扱う。
+pub fn parse_confirmation_decision(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "実行" | "approve" | "ok" | "okay" | "yes" | "はい" | "承認" => Some(true),
+        "キャンセル" | "cancel" | "no" | "いいえ" | "やめて" => Some(false),
+        _ => None,
+    }
+}
 pub const MISSKEY_ACTION_CONFIRMATION_TTL_MS: i64 = 5 * 60 * 1000;
 /// 確認文ノートの最大文字数 (Misskey のノート上限)。
 pub const MAX_CONFIRMATION_NOTE_CHARS: usize = 3000;
@@ -238,10 +247,7 @@ impl PendingConfirmations {
         }
         let pending = map.get(user_id)?.clone();
 
-        let normalized = confirmation_text.trim();
-        if normalized != MISSKEY_ACTION_CONFIRM_TEXT && normalized != MISSKEY_ACTION_CANCEL_TEXT {
-            return None;
-        }
+        let confirmed = parse_confirmation_decision(confirmation_text)?;
         if pending.source_is_chat != source_is_chat {
             return None;
         }
@@ -251,7 +257,7 @@ impl PendingConfirmations {
         }
         map.remove(user_id);
         self.persist_locked(&map);
-        Some((normalized == MISSKEY_ACTION_CONFIRM_TEXT, pending))
+        Some((confirmed, pending))
     }
 
     pub async fn get(&self, user_id: &str) -> Option<PendingConfirmation> {
@@ -455,6 +461,20 @@ fn format_confirmation_item_with_limit(item: &PendingItem, body_limit: usize) ->
                     display_value(&serde_json::json!(rnid), 80)
                 ));
             }
+            if let Some(files) = args.get("fileIds").and_then(|v| v.as_array()) {
+                let ids: Vec<&str> = files
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                if !ids.is_empty() {
+                    details.push(format!(
+                        "添付: {}",
+                        display_value(&serde_json::json!(ids.join(", ")), 160)
+                    ));
+                }
+            }
             if args
                 .get("localOnly")
                 .and_then(serde_json::Value::as_bool)
@@ -463,6 +483,32 @@ fn format_confirmation_item_with_limit(item: &PendingItem, body_limit: usize) ->
                 details.push("ローカルのみ".to_string());
             }
             format!("ノートを作成（{}）", details.join("、"))
+        }
+        "misskey_upload_file" => {
+            let mut details = Vec::new();
+            if let Some(media_id) = args.get("mediaId").and_then(|v| v.as_str()) {
+                details.push(format!(
+                    "mediaId: {}",
+                    display_value(&serde_json::json!(media_id), 80)
+                ));
+            }
+            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+                details.push(format!(
+                    "URL: {}",
+                    display_value(&serde_json::json!(url), 160)
+                ));
+            }
+            if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+                details.push(format!(
+                    "名前: {}",
+                    display_value(&serde_json::json!(name), 80)
+                ));
+            }
+            if details.is_empty() {
+                "ファイルをアップロード".to_string()
+            } else {
+                format!("ファイルをアップロード（{}）", details.join("、"))
+            }
         }
         "misskey_delete_note" => format!("ノート {} を削除", note_id_label(args)),
         "misskey_renote_note" => format!("ノート {} をリノート", note_id_label(args)),
@@ -547,6 +593,19 @@ mod tests {
         let mut args = serde_json::Map::new();
         args.insert("text".to_string(), serde_json::json!(text));
         args
+    }
+
+    #[test]
+    fn parse_confirmation_decision_accepts_synonyms() {
+        for text in [
+            "実行", "approve", "Approve", "OK", "okay", "yes", "はい", "承認",
+        ] {
+            assert_eq!(parse_confirmation_decision(text), Some(true), "{text}");
+        }
+        for text in ["キャンセル", "cancel", "CANCEL", "no", "いいえ", "やめて"] {
+            assert_eq!(parse_confirmation_decision(text), Some(false), "{text}");
+        }
+        assert_eq!(parse_confirmation_decision("approve please"), None);
     }
 
     async fn store_with_pending(source_is_chat: bool, bind_note: bool) -> PendingConfirmations {
@@ -659,6 +718,35 @@ mod tests {
     }
 
     #[test]
+    fn format_confirmation_item_shows_upload_target_and_file_ids() {
+        let upload = PendingItem {
+            capability_name: "misskey_upload_file".to_string(),
+            args: serde_json::json!({
+                "url": "https://example.com/cat.png",
+                "name": "cat.png",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let formatted = format_confirmation_item(&upload);
+        assert!(formatted.contains("URL: https://example.com/cat.png"));
+        assert!(formatted.contains("名前: cat.png"));
+
+        let mut args = create_note_args("hello");
+        args.insert(
+            "fileIds".to_string(),
+            serde_json::json!(["file_1", "file_2"]),
+        );
+        let note = PendingItem {
+            capability_name: "misskey_create_note".to_string(),
+            args,
+        };
+        let formatted = format_confirmation_item(&note);
+        assert!(formatted.contains("添付: file_1, file_2"));
+    }
+
+    #[test]
     fn format_pending_confirmation_identifies_long_body() {
         let body = format!("{}@{}", "あ".repeat(1700), "い".repeat(1299));
         assert_eq!(body.chars().count(), 3000);
@@ -737,6 +825,17 @@ mod tests {
             .await
             .is_none());
         assert!(store.get("u1").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn consume_accepts_approve_synonym() {
+        let store = store_with_pending(true, true).await;
+        let (confirmed, _) = store
+            .consume("u1", "approve", Some("note-1"), false, true)
+            .await
+            .unwrap();
+        assert!(confirmed);
+        assert!(store.get("u1").await.is_none());
     }
 
     #[tokio::test]

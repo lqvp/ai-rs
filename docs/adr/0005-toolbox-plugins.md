@@ -1,6 +1,6 @@
 # ADR 0005: agent-toolbox のプラグイン機構
 
-> 2026-12-23: 本番は [ADR 0007](0007-aio-sandbox.md) の AIO Sandbox に移行済み。この ADR は当時の設計記録として残す。
+> 2026-12-30: AIO Sandbox への移行は撤回され、ai-rs の AIO Sandbox サポートは削除された（[ADR 0007](0007-aio-sandbox.md) は歴史記録）。この ADR は当時の設計記録として残す。
 
 - 日付: 2026-12-23
 - 状態: 採用

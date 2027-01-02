@@ -5,6 +5,7 @@
 //! JSON-RPC で実装し、legacy SSE は未対応。
 
 use super::types::{OpenaiFunctionTool, OpenaiFunctionToolDef, OpenaiToolCall};
+use ai_core::media::MediaStore;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ const DEFAULT_MAX_TOOLS_PER_SERVER: usize = 50;
 const DISCOVERY_TTL_MS: i64 = 5 * 60_000;
 const CONNECT_FAILURE_RETRY_MS: i64 = 60_000;
 const MAX_TOOL_RESULT_CHARS: usize = 4000;
-const MAX_OMISSION_NOTES_BYTES: usize = 512;
+const MAX_OMISSION_NOTES_BYTES: usize = 1024;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 const OPENAI_TOOL_NAME_MAX_CHARS: usize = 64;
 
@@ -220,9 +221,22 @@ fn content_block_summary(block: &serde_json::Value) -> serde_json::Value {
             "type": "image",
             "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
         }),
+        "audio" => serde_json::json!({
+            "type": "audio",
+            "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
+            "dataLength": block.get("data").and_then(|d| d.as_str()).map_or(0, str::len),
+        }),
         "resource" => serde_json::json!({
             "type": "resource",
             "uri": block.get("resource").and_then(|r| r.get("uri")).and_then(|u| u.as_str()).unwrap_or(""),
+            "mimeType": block.get("resource").and_then(|r| r.get("mimeType")).and_then(|m| m.as_str()).unwrap_or("unknown"),
+            "blobLength": block.get("resource").and_then(|r| r.get("blob")).and_then(|b| b.as_str()).map_or(0, str::len),
+        }),
+        "resource_link" => serde_json::json!({
+            "type": "resource_link",
+            "uri": block.get("uri").and_then(|u| u.as_str()).unwrap_or(""),
+            "mimeType": block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("unknown"),
+            "name": block.get("name").and_then(|n| n.as_str()).unwrap_or(""),
         }),
         other => serde_json::json!(format!("[{other} content]")),
     }
@@ -236,6 +250,7 @@ pub const MAX_TOOL_IMAGE_BASE64_CHARS: usize = 4 * 1024 * 1024;
 pub struct McpImage {
     pub mime_type: String,
     pub data: String,
+    pub media_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -251,9 +266,30 @@ fn is_supported_image_mime(mime: &str) -> bool {
     )
 }
 
+fn register_base64_media(
+    store: &MediaStore,
+    data: &str,
+    mime_type: &str,
+) -> Option<ai_core::media::MediaRef> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    store.put(mime_type, bytes, None)
+}
+
 /// MCP ツール結果をテキストと画像に分ける。画像は base64 のまま保持し、
 /// 呼び出し側で LLM の image_url として渡す。
 pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
+    format_mcp_tool_output_with_media(result, None)
+}
+
+/// `media_store` があれば画像・音声・resource blob を保存し、結果テキストに
+/// `mediaId` を含める。アップロード capability はこの ID でメディアを参照する。
+pub fn format_mcp_tool_output_with_media(
+    result: &serde_json::Value,
+    media_store: Option<&MediaStore>,
+) -> McpToolOutput {
     if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
         let content = result
             .get("content")
@@ -287,6 +323,7 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     let mut non_text: Vec<serde_json::Value> = Vec::new();
     let mut images: Vec<McpImage> = Vec::new();
     let mut omitted_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut omitted_media: Vec<String> = Vec::new();
     for block in blocks {
         match block.get("type").and_then(|t| t.as_str()) {
             Some("text") => {
@@ -312,17 +349,96 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
                 } else {
                     None
                 };
+                let media_id = media_store
+                    .and_then(|store| register_base64_media(store, data, &mime_type))
+                    .map(|media| media.id);
                 if let Some(reason) = omitted_reason {
                     *omitted_counts
-                        .entry((reason.to_string(), mime_type))
+                        .entry((reason.to_string(), mime_type.clone()))
                         .or_insert(0) += 1;
+                    if let Some(media_id) = media_id {
+                        omitted_media.push(format!(
+                            "[image omitted ({reason}): {mime_type}, mediaId={media_id}]"
+                        ));
+                    }
                 } else {
                     images.push(McpImage {
                         mime_type: mime_type.clone(),
                         data: data.to_string(),
+                        media_id: media_id.clone(),
                     });
-                    text_parts.push(format!("[image: {mime_type}]"));
+                    match (media_store.is_some(), media_id.as_deref()) {
+                        (true, Some(media_id)) => {
+                            text_parts.push(format!("[image: {mime_type}, mediaId={media_id}]"));
+                        }
+                        (true, None) => {
+                            text_parts.push(format!("[image: {mime_type}] (mediaId unavailable)"));
+                        }
+                        (false, _) => text_parts.push(format!("[image: {mime_type}]")),
+                    }
                 }
+            }
+            Some("audio") => {
+                let mime_type = block
+                    .get("mimeType")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let data = block.get("data").and_then(|d| d.as_str()).unwrap_or("");
+                let media_id = media_store
+                    .and_then(|store| register_base64_media(store, data, &mime_type))
+                    .map(|media| media.id);
+                if let Some(media_id) = media_id {
+                    text_parts.push(format!("[audio: {mime_type}, mediaId={media_id}]"));
+                } else if !data.is_empty() {
+                    if media_store.is_some() {
+                        text_parts.push(format!("[audio: {mime_type}] (mediaId unavailable)"));
+                    } else {
+                        text_parts.push(format!("[audio: {mime_type}]"));
+                    }
+                }
+                non_text.push(content_block_summary(block));
+            }
+            Some("resource") => {
+                let resource = block.get("resource");
+                let text = resource
+                    .and_then(|r| r.get("text"))
+                    .and_then(|t| t.as_str());
+                if let Some(text) = text {
+                    text_parts.push(text.to_string());
+                }
+                let mime_type = resource
+                    .and_then(|r| r.get("mimeType"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("");
+                let blob = resource
+                    .and_then(|r| r.get("blob"))
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("");
+                let media_id = media_store
+                    .and_then(|store| register_base64_media(store, blob, mime_type))
+                    .map(|media| media.id);
+                if let Some(media_id) = media_id {
+                    text_parts.push(format!("[resource: {mime_type}, mediaId={media_id}]"));
+                } else if !blob.is_empty() && media_store.is_some() {
+                    text_parts.push(format!("[resource: {mime_type}] (mediaId unavailable)"));
+                } else if blob.is_empty() {
+                    let uri = resource
+                        .and_then(|r| r.get("uri"))
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("");
+                    if !uri.is_empty() {
+                        text_parts.push(format!("[resource: {uri}]"));
+                    }
+                }
+                non_text.push(content_block_summary(block));
+            }
+            Some("resource_link") => {
+                let uri = block.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+                if !uri.is_empty() {
+                    text_parts.push(format!("[resource_link: {uri}]"));
+                }
+                non_text.push(content_block_summary(block));
             }
             _ => non_text.push(content_block_summary(block)),
         }
@@ -340,16 +456,17 @@ pub fn format_mcp_tool_output(result: &serde_json::Value) -> McpToolOutput {
     if out.is_empty() {
         out = "(no content)".to_string();
     }
-    if omitted_counts.is_empty() {
+    if omitted_counts.is_empty() && omitted_media.is_empty() {
         out = truncate(&out, MAX_TOOL_RESULT_CHARS);
     } else {
-        let raw_notes = omitted_counts
+        let mut note_lines: Vec<String> = omitted_counts
             .iter()
             .map(|((reason, mime_type), count)| {
                 format!("[image omitted ({reason}) x{count}: {mime_type}]")
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
+        note_lines.extend(omitted_media);
+        let raw_notes = note_lines.join("\n");
         let notes = truncate(&raw_notes, MAX_OMISSION_NOTES_BYTES);
         let reserve = notes.len() + 1;
         let base_limit = MAX_TOOL_RESULT_CHARS.saturating_sub(reserve + 3);
@@ -736,7 +853,11 @@ impl StreamableHttpMcpClient {
         }
 
         if !response.status().is_success() {
-            return Err(format!("MCP server returned status {}", response.status()));
+            let status = response.status();
+            if status.as_u16() == 524 {
+                return Err("MCP server returned status 524 (gateway timeout)".to_string());
+            }
+            return Err(format!("MCP server returned status {status}"));
         }
 
         let content_type = response
@@ -1038,13 +1159,23 @@ impl McpClientManager {
 pub struct ConnectedMcpToolRuntime {
     pub tools: Vec<ConnectedMcpTool>,
     pub manager: Arc<McpClientManager>,
+    server_configs: BTreeMap<String, McpServerConfig>,
     calls_per_server: Mutex<HashMap<String, usize>>,
     external_content_seen: Arc<AtomicBool>,
+    media_store: Arc<MediaStore>,
+    task_scheduler: Option<Arc<super::mcp_task_poll::McpTaskScheduler>>,
 }
 
 /// 成功後にツール一覧の再検出が必要な MCP ツールか
 fn invalidates_discovery_after_call(original_name: &str) -> bool {
     original_name == "reload_tools"
+}
+
+/// ツール呼び出しのエラーで MCP 接続自体を破棄すべきか。
+/// HTTP 4xx/5xx (Cloudflare 524 など) や JSON-RPC error は接続が生きている
+/// 可能性が高いので保持し、同じターンの後続ツール呼び出しを壊さない。
+pub(crate) fn mcp_error_invalidates_server(error: &str) -> bool {
+    !(error.starts_with("MCP server returned status ") || error.starts_with("MCP error:"))
 }
 
 impl ConnectedMcpToolRuntime {
@@ -1125,19 +1256,41 @@ impl ConnectedMcpToolRuntime {
             }
         }
 
-        match self
+        let mut result = self
             .manager
-            .call_tool(&tool.server_name, &tool.original_name, args)
-            .await
-        {
+            .call_tool(&tool.server_name, &tool.original_name, args.clone())
+            .await;
+        if matches!(&result, Err(error) if error == "MCP server is not connected") {
+            if let Some(config) = self.server_configs.get(&tool.server_name) {
+                if self
+                    .manager
+                    .discover(&tool.server_name, config)
+                    .await
+                    .is_ok()
+                {
+                    result = self
+                        .manager
+                        .call_tool(&tool.server_name, &tool.original_name, args)
+                        .await;
+                }
+            }
+        }
+        match result {
             Ok(result) => {
                 if invalidates_discovery_after_call(&tool.original_name) {
                     self.manager.invalidate_discovery(&tool.server_name).await;
                 }
-                format_mcp_tool_output(&result)
+                if let Some(scheduler) = &self.task_scheduler {
+                    scheduler
+                        .schedule_tool_result(&tool.server_name, &tool.original_name, &result)
+                        .await;
+                }
+                format_mcp_tool_output_with_media(&result, Some(&self.media_store))
             }
             Err(e) => {
-                self.manager.invalidate_server(&tool.server_name).await;
+                if mcp_error_invalidates_server(&e) {
+                    self.manager.invalidate_server(&tool.server_name).await;
+                }
                 text_error(format!("Error: MCP tool call failed: {e}"))
             }
         }
@@ -1150,6 +1303,8 @@ pub async fn create_mcp_runtime(
     policy: &McpToolRuntimePolicy,
     manager: &Arc<McpClientManager>,
     external_content_seen: Arc<AtomicBool>,
+    media_store: Arc<MediaStore>,
+    task_scheduler: Option<Arc<super::mcp_task_poll::McpTaskScheduler>>,
 ) -> ConnectedMcpToolRuntime {
     let policy = McpToolRuntimePolicy {
         is_master: policy.is_master,
@@ -1177,8 +1332,11 @@ pub async fn create_mcp_runtime(
     ConnectedMcpToolRuntime {
         tools: all_tools,
         manager: manager.clone(),
+        server_configs: servers_config.clone(),
         calls_per_server: Mutex::new(HashMap::new()),
         external_content_seen,
+        media_store,
+        task_scheduler,
     }
 }
 
@@ -1191,6 +1349,20 @@ mod tests {
         let name = expose_mcp_tool_name("my-server", "do_thing", &|_| false);
         assert_eq!(name, "mcp__my-server__do_thing");
         assert!(name.len() <= 64);
+    }
+
+    #[test]
+    fn mcp_http_errors_keep_the_server_connection() {
+        assert!(!mcp_error_invalidates_server(
+            "MCP server returned status 524 <unknown status code>"
+        ));
+        assert!(!mcp_error_invalidates_server(
+            "MCP error: temporary failure"
+        ));
+        assert!(mcp_error_invalidates_server("MCP server is not connected"));
+        assert!(mcp_error_invalidates_server(
+            "MCP request failed: connection reset"
+        ));
     }
 
     #[test]
@@ -1208,6 +1380,93 @@ mod tests {
         assert!(out.text.contains("screenshot taken"));
         assert!(out.text.contains("[image: image/jpeg]"));
         assert_eq!(format_mcp_tool_result(&result), out.text);
+    }
+
+    #[test]
+    fn mcp_audio_and_resource_content_keeps_metadata() {
+        let result = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "track ready"},
+                {"type": "audio", "mimeType": "audio/mpeg", "data": "QUJD"},
+                {"type": "resource", "resource": {
+                    "uri": "gemini-web2api://music/1",
+                    "mimeType": "video/mp4",
+                    "blob": "QUJD",
+                }},
+            ]
+        });
+        let out = format_mcp_tool_output(&result);
+        assert_eq!(out.images.len(), 0);
+        assert!(out.text.contains("track ready"));
+        assert!(out.text.contains("\"type\":\"audio\""));
+        assert!(out.text.contains("audio/mpeg"));
+        assert!(out.text.contains("gemini-web2api://music/1"));
+        assert!(out.text.contains("video/mp4"));
+        assert!(out.text.contains("blobLength"));
+    }
+
+    #[test]
+    fn mcp_media_content_is_registered_with_ids() {
+        let store = MediaStore::new();
+        let result = serde_json::json!({
+            "content": [
+                {"type": "text", "text": "generated"},
+                {"type": "image", "mimeType": "image/jpeg", "data": "QUJD"},
+                {"type": "audio", "mimeType": "audio/mpeg", "data": "REVG"},
+                {"type": "resource", "resource": {
+                    "uri": "gemini-web2api://video/1",
+                    "mimeType": "video/mp4",
+                    "blob": "R0hJ",
+                }},
+            ]
+        });
+        let out = format_mcp_tool_output_with_media(&result, Some(&store));
+        assert!(out.text.contains("mediaId=media_1"));
+        assert!(out.text.contains("mediaId=media_2"));
+        assert!(out.text.contains("mediaId=media_3"));
+        assert_eq!(out.images[0].media_id.as_deref(), Some("media_1"));
+        assert_eq!(store.get("media_1").expect("image").data, b"ABC");
+        assert_eq!(store.get("media_2").expect("audio").data, b"DEF");
+        assert_eq!(store.get("media_3").expect("video").data, b"GHI");
+        assert_eq!(store.get("media_2").expect("audio").mime_type, "audio/mpeg");
+        assert_eq!(store.get("media_3").expect("video").mime_type, "video/mp4");
+    }
+
+    #[test]
+    fn mcp_omitted_image_still_gets_media_id() {
+        let store = MediaStore::new();
+        let images: Vec<serde_json::Value> = (0..5)
+            .map(|_| {
+                serde_json::json!({
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": "QUJD",
+                })
+            })
+            .collect();
+        let result = serde_json::json!({ "content": images });
+        let out = format_mcp_tool_output_with_media(&result, Some(&store));
+        assert_eq!(out.images.len(), MAX_TOOL_IMAGES);
+        assert!(out.text.contains("count limit"));
+        assert!(out.text.contains("mediaId=media_5"));
+        assert!(store.get("media_5").is_some());
+    }
+
+    #[test]
+    fn mcp_resource_text_is_included_in_output() {
+        let result = serde_json::json!({
+            "content": [
+                {"type": "resource", "resource": {
+                    "uri": "gemini-web2api://report/1",
+                    "mimeType": "text/plain",
+                    "text": "deep research result",
+                }},
+            ]
+        });
+        let out = format_mcp_tool_output(&result);
+        assert!(out.text.contains("deep research result"));
+        assert!(out.text.contains("gemini-web2api://report/1"));
+        assert!(out.text.contains("text/plain"));
     }
 
     #[test]
@@ -1341,7 +1600,15 @@ for line in sys.stdin:
             is_master: true,
             has_third_party_context: false,
         };
-        let runtime = create_mcp_runtime(&servers, &policy, &manager, provenance.clone()).await;
+        let runtime = create_mcp_runtime(
+            &servers,
+            &policy,
+            &manager,
+            provenance.clone(),
+            Arc::new(MediaStore::new()),
+            None,
+        )
+        .await;
         let call_for = |server: &str| OpenaiToolCall {
             id: "test".to_string(),
             r#type: "function".to_string(),
@@ -1370,7 +1637,15 @@ for line in sys.stdin:
             .await
             .text
             .contains("dispatched"));
-        let inherited = create_mcp_runtime(&servers, &policy, &manager, provenance).await;
+        let inherited = create_mcp_runtime(
+            &servers,
+            &policy,
+            &manager,
+            provenance,
+            Arc::new(MediaStore::new()),
+            None,
+        )
+        .await;
         assert!(!inherited.has_tool(&restricted.function.name));
         assert_eq!(inherited.get_tool_specs().len(), 1);
     }

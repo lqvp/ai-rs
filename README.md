@@ -28,12 +28,13 @@
 - capability オーケストレーターによる自然言語のモジュール実行
 - Misskey 操作ツールと外部 MCP ツール呼び出し (streamable HTTP / stdio)
 - `@user@host` のリモートユーザー解決と直近投稿の要約、読み取り/書き込みの分離、T1 grounding、確認待ちの永続化と write の exactly-once 台帳、自律機能の kill switch
-- AIO Sandbox の MCP サーバー (`aio_sandbox`) による master 向けのシェル・Python・Node 実行とファイル操作、ブラウザ操作（DOM 操作と画面 computer use）。`/workspace` を共有し、`scripts/` に置いたスクリプトを実行できる。定期実行はホスト cron で行う
+- Gemini-Web2API の MCP サーバー (`gemini_web2api`) による master 向けの Web 検索・画像生成・音楽生成・動画生成・Deep Research
+- 生成メディアの汎用 Misskey アップロード (`misskey_upload_file`) と、`misskey_create_note` の `fileIds` による添付。生成メディアは `memoryDir/media` に 1 時間だけ一時保存する
 - InstaBox の hosted MCP によるクラウド Linux VM（root、Docker、apt、スナップショット）の利用。無料プランでは Linux のみで、macOS/Xcode は Pro が必要
 - 複数ツール呼び出しの並列実行、誤返信の自己削除・再返信 (`[[RETRACT_PREVIOUS]]`)
 - 定期的な自己振り返り (growth journal) で最近の会話・記憶・改善依頼から改善メモを生成
 - バックグラウンドのサブエージェントで長い調査・計算を任せ、先に返信して結果を後から投稿
-- master 確認付きの高権限 Misskey 操作
+- master 確認付きの高権限 Misskey 操作（通常の master ターンでのノート作成・生成メディア添付は確認なし）
 
 ### ゲーム・ユーティリティ
 
@@ -130,9 +131,9 @@ dsn = "https://public-key@rustrak.example.com/1"
 environment = "production"
 ```
 
-### 自然言語エージェント拡張 (aio_sandbox)
+### 生成・検索ツール (Gemini-Web2API MCP)
 
-本番の sidecar は AIO Sandbox (`ghcr.io/agent-infra/sandbox:1.11.0`) で、master 限定の MCP サーバー (streamable HTTP) としてシェル・コード実行・ファイル操作・ブラウザ操作（DOM 操作と画面 computer use）を提供します。`/workspace` を共有し、Markdown のメモ (`MEMORY.md` など) を読み書きできます。MCP の画像 content はツール結果の後に画像として LLM に渡されます。設計とセキュリティ境界は [docs/adr/0007-aio-sandbox.md](docs/adr/0007-aio-sandbox.md) を参照してください。旧 `tools/agent-toolbox/` は自作 MCP サーバーの実装として残しています。
+`gemini_web2api` の MCP サーバー (streamable HTTP) は master 限定で、`web_search` / `generate_image` / `generate_music` / `create_video_task` / `get_video_status` / `start_deep_research` / `get_deep_research` を allowlist で公開しています。画像は MCP の image content としてツール結果の後に LLM に渡され、音声・動画・resource は MIME タイプや長さなどのメタデータをテキストに残します。設定例は [example.config.toml](example.config.toml)、設計は [docs/adr/0009-gemini-web2api-mcp.md](docs/adr/0009-gemini-web2api-mcp.md) です。以前の AIO Sandbox サポートは削除済みで、[docs/adr/0007-aio-sandbox.md](docs/adr/0007-aio-sandbox.md) は歴史記録です。旧 `tools/agent-toolbox/` は自作 MCP サーバーの実装として残しています。
 
 ## 動かす
 

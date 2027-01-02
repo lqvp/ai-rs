@@ -753,6 +753,21 @@ impl Module for AichatModule {
         Ok(InstallOutcome::Active)
     }
 
+    async fn on_timeout(
+        &self,
+        ctx: &ModuleContext,
+        data: Option<&serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let Some(task) = data.cloned().and_then(|value| {
+            serde_json::from_value::<super::mcp_task_poll::PendingMcpTask>(value).ok()
+        }) else {
+            tracing::warn!("aichat timeout data is not a pending MCP task");
+            return Ok(());
+        };
+        super::mcp_task_poll::handle_timeout(&self.state, ctx, task).await;
+        Ok(())
+    }
+
     async fn on_mention(
         &self,
         ctx: &ModuleContext,

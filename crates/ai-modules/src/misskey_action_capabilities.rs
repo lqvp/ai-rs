@@ -3,7 +3,8 @@
 //! 第三者コンテキスト時は確認フロー (needs_confirmation) 経由のみ実行できる。
 
 use ai_core::capability::{
-    Capability, CapabilityExecutionContext, CapabilityResult, CapabilityRisk, CapabilityStatus,
+    Capability, CapabilityArtifact, CapabilityExecutionContext, CapabilityResult, CapabilityRisk,
+    CapabilityStatus,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -20,6 +21,102 @@ const MAX_CW_CHARS: usize = 100;
 const MAX_ID_CHARS: usize = 64;
 const MAX_NOTE_INPUT_CHARS: usize = 2048;
 const MAX_EMOJI_CHARS: usize = 100;
+const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_FILE_IDS: usize = 16;
+
+fn mime_extension(mime: &str) -> &'static str {
+    let lower = mime.to_ascii_lowercase();
+    match lower.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        _ => "bin",
+    }
+}
+
+fn sanitize_upload_filename(name: Option<&str>, fallback_stem: &str, mime: &str) -> String {
+    let raw = name.unwrap_or(fallback_stem);
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        cleaned = "upload".to_string();
+    }
+    let has_extension = cleaned
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty());
+    if !has_extension {
+        cleaned.push('.');
+        cleaned.push_str(mime_extension(mime));
+    }
+    cleaned.chars().take(200).collect()
+}
+
+fn url_filename_stem(url: &str) -> String {
+    let last = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next_back().map(str::to_string))
+        })
+        .unwrap_or_default();
+    let stem = last
+        .rsplit_once('.')
+        .map_or_default(|(stem, _)| stem)
+        .to_string();
+    if stem.is_empty() {
+        "upload".to_string()
+    } else {
+        stem
+    }
+}
+
+fn parse_file_ids(args: &serde_json::Value) -> Result<Vec<String>, String> {
+    let Some(value) = args.get("fileIds") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err("fileIds は配列で指定してください。".to_string());
+    };
+    if items.len() > MAX_FILE_IDS {
+        return Err(format!("fileIds は最大 {MAX_FILE_IDS} 件です。"));
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for item in items {
+        let Some(id) = item.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return Err("fileIds に空のIDが含まれています。".to_string());
+        };
+        if id.len() > MAX_ID_CHARS
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("fileIds に不正なIDが含まれています。".to_string());
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    Ok(ids)
+}
 
 fn optional_string(args: &serde_json::Value, key: &str) -> Option<String> {
     args.get(key)
@@ -378,10 +475,90 @@ pub(crate) fn reaction_is_t1_grounded(
 
 /// T1 (直接ユーザー発言) にアクションと対象が明示された参照系操作だけを許可する。
 /// ノート作成とリアクション付与は、投稿設定や絵文字まで T1 から確定できないため確認する。
+fn upload_is_t1_grounded(t1_user_text: &str, args: &serde_json::Value) -> bool {
+    let t1 = normalize_for_match(t1_user_text);
+    if t1.is_empty() {
+        return false;
+    }
+    let action = t1.contains("アップロード")
+        || t1.contains("添付")
+        || contains_ascii_word(&t1, "upload")
+        || contains_ascii_word(&t1, "attach");
+    if !action {
+        return false;
+    }
+    // URL は第三者コンテンツ由来のものへ差し替えられないよう、T1 に現れた
+    // URL だけを根拠にする。mediaId は gate を通さない生成物専用の参照。
+    let Some(url) = optional_string(args, "url") else {
+        return false;
+    };
+    t1.contains(&normalize_for_match(&url))
+}
+
+/// master の通常ターンでは、生成メディアの添付や現在の発言への返信まで
+/// 毎回確認を挟まない。現在の発言への返信、添付付きの新規ノート、または
+/// T1 にノート作成/投稿と対象が明示された場合だけ確認を省略する。
+fn create_note_is_t1_grounded(
+    t1_user_text: &str,
+    args: &serde_json::Value,
+    current_msg_id: &str,
+    server_host: &str,
+) -> bool {
+    let reply_is_current =
+        optional_note_id(args, "replyId", server_host).as_deref() == Some(current_msg_id);
+    let has_files = args
+        .get("fileIds")
+        .and_then(|v| v.as_array())
+        .is_some_and(|files| {
+            files
+                .iter()
+                .any(|v| v.as_str().is_some_and(|id| !id.trim().is_empty()))
+        });
+    let t1 = normalize_for_match(t1_user_text);
+    for key in ["replyId", "renoteId"] {
+        if args.get(key).and_then(|v| v.as_str()).is_some() {
+            let Some(id) = optional_note_id(args, key, server_host) else {
+                return false;
+            };
+            if key == "replyId" && id == current_msg_id {
+                continue;
+            }
+            if !t1.contains(&normalize_for_match(&id)) {
+                return false;
+            }
+        }
+    }
+    if reply_is_current {
+        return true;
+    }
+    if has_files {
+        return true;
+    }
+    if t1.is_empty() {
+        return false;
+    }
+    t1.contains("ノート")
+        || t1.contains("投稿")
+        || t1.contains("ポスト")
+        || t1.contains("ツイート")
+        || t1.contains("返信")
+        || t1.contains("リプライ")
+        || t1.contains("引用")
+        || t1.contains("リノート")
+        || contains_ascii_word(&t1, "note")
+        || contains_ascii_word(&t1, "post")
+        || contains_ascii_word(&t1, "tweet")
+        || contains_ascii_word(&t1, "reply")
+        || contains_ascii_word(&t1, "renote")
+}
+
 fn is_t1_grounded(t1_user_text: &str, capability_name: &str, args: &serde_json::Value) -> bool {
     let t1 = normalize_for_match(t1_user_text);
     if t1.is_empty() {
         return false;
+    }
+    if capability_name == "misskey_upload_file" {
+        return upload_is_t1_grounded(t1_user_text, args);
     }
     if !reference_action_explicit(&t1, capability_name) {
         return false;
@@ -475,6 +652,10 @@ fn reconcile_create_note_outcome(
     let expected_text = params.get("text").and_then(|v| v.as_str());
     let expected_renote = params.get("renoteId").and_then(|v| v.as_str());
     let expected_reply = params.get("replyId").and_then(|v| v.as_str());
+    let expected_files: Option<Vec<&str>> = params
+        .get("fileIds")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|id| id.as_str()).collect());
     if expected_text.is_none() && expected_renote.is_none() && expected_reply.is_none() {
         return ReconcileOutcome::Unknown;
     }
@@ -485,7 +666,19 @@ fn reconcile_create_note_outcome(
             .is_none_or(|expected| note.get("renoteId").and_then(|v| v.as_str()) == Some(expected));
         let reply_match = expected_reply
             .is_none_or(|expected| note.get("replyId").and_then(|v| v.as_str()) == Some(expected));
-        if text_match && renote_match && reply_match {
+        let files_match = expected_files.as_ref().is_none_or(|expected| {
+            let actual: Vec<&str> =
+                note.get("files")
+                    .and_then(|v| v.as_array())
+                    .map_or_default(|items| {
+                        items
+                            .iter()
+                            .filter_map(|file| file.get("id").and_then(|id| id.as_str()))
+                            .collect()
+                    });
+            expected.iter().all(|id| actual.contains(id))
+        });
+        if text_match && renote_match && reply_match && files_match {
             return ReconcileOutcome::Confirmed;
         }
     }
@@ -689,7 +882,12 @@ impl MisskeyActionDeps {
         if !ctx.has_third_party_context && !ctx.external_content_seen.load(Ordering::SeqCst) {
             return None;
         }
-        let grounded = if capability_name == "misskey_react_note" {
+        let grounded = if capability_name == "misskey_create_note"
+            && ctx.is_verified_master_user_id
+            && !ctx.has_third_party_context
+        {
+            create_note_is_t1_grounded(&ctx.t1_user_text, args, &ctx.msg_id, &self.server_host)
+        } else if capability_name == "misskey_react_note" {
             optional_note_id(args, "noteId", &self.server_host)
                 .zip(optional_string(args, "reaction"))
                 .is_some_and(|(note_id, reaction)| {
@@ -767,6 +965,181 @@ fn format_user_for_log(user: &serde_json::Value) -> String {
     match user.get("host").and_then(|v| v.as_str()) {
         Some(host) => format!("@{username}@{host}"),
         None => format!("@{username}"),
+    }
+}
+
+// ---- upload file ----
+
+pub struct UploadFileCapability {
+    pub deps: MisskeyActionDeps,
+}
+
+#[async_trait]
+impl Capability for UploadFileCapability {
+    fn name(&self) -> &'static str {
+        "misskey_upload_file"
+    }
+    fn module_name(&self) -> &'static str {
+        "misskey-actions"
+    }
+    fn risk(&self) -> CapabilityRisk {
+        CapabilityRisk::PrivateWrite
+    }
+    fn master_only(&self) -> bool {
+        true
+    }
+    fn requires_master_user_id(&self) -> bool {
+        true
+    }
+    fn description(&self) -> &str {
+        "botアカウントのMisskeyドライブにファイルをアップロードします。MCPツール結果に表示された mediaId か、取得可能なURLを指定します。返した fileId を misskey_create_note の fileIds に渡すとノートに添付できます。master本人が明示的にアップロードを頼んだときだけ使ってください。"
+    }
+    fn examples(&self) -> Vec<String> {
+        vec![
+            "この画像をアップロードして".to_string(),
+            "生成した動画をノートに添付して".to_string(),
+        ]
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "mediaId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_ID_CHARS,
+                    "description": "MCPツール結果に表示された mediaId（例: media_1）。",
+                },
+                "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048,
+                    "description": "アップロードするファイルのURL。mediaId の代わりに指定します。",
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "ファイル名。省略時は mediaId や MIME タイプから生成します。",
+                },
+            },
+            "required": [],
+        })
+    }
+    async fn execute(
+        &self,
+        ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        if let Some(denied) = unverified_master_result(ctx) {
+            return Ok(denied);
+        }
+        let media_id = optional_string(&args, "mediaId");
+        let url = optional_string(&args, "url");
+        if media_id.is_some() == url.is_some() {
+            return Ok(error_result(
+                "mediaId か url のどちらか一方を指定してください。",
+            ));
+        }
+        // 生成物の mediaId はサーバー発行の参照なので確認を挟まない。
+        // 外部 URL は外部コンテンツを読んだターンでは T1 に URL が明示された
+        // 場合だけ確認なしで通す。
+        if media_id.is_none() {
+            if let Some(confirmation) = self.deps.gate_write(ctx, self.name(), &args).await {
+                return Ok(confirmation);
+            }
+        }
+        self.exec_upload(ctx, args).await
+    }
+}
+
+impl UploadFileCapability {
+    async fn exec_upload(
+        &self,
+        ctx: &CapabilityExecutionContext,
+        args: serde_json::Value,
+    ) -> anyhow::Result<CapabilityResult> {
+        let media_id = optional_string(&args, "mediaId");
+        let url = optional_string(&args, "url");
+        if media_id.is_some() == url.is_some() {
+            return Ok(error_result(
+                "mediaId か url のどちらか一方を指定してください。",
+            ));
+        }
+        let max_file_size = self
+            .deps
+            .api
+            .meta()
+            .await
+            .ok()
+            .and_then(|meta| meta.max_file_size)
+            .unwrap_or(MAX_UPLOAD_BYTES as u64);
+        let limit = max_file_size.min(MAX_UPLOAD_BYTES as u64).max(1) as usize;
+        let (data, mime_type, fallback_stem) = if let Some(media_id) = media_id {
+            let Some(media) = ctx.media_store.get(&media_id) else {
+                return Ok(error_result(
+                    "mediaId が見つかりません。MCPツール結果の mediaId を確認してください（期限切れの可能性があります）。",
+                ));
+            };
+            if media.data.len() > limit {
+                return Ok(error_result(format!(
+                    "ファイルサイズが上限（{limit} bytes）を超えています。"
+                )));
+            }
+            (media.data, media.mime_type, media_id)
+        } else {
+            let Some(url) = url else {
+                return Ok(error_result(
+                    "mediaId か url のどちらか一方を指定してください。",
+                ));
+            };
+            let stem = url_filename_stem(&url);
+            match crate::aichat::media::fetch_media_url(&url, limit).await {
+                Ok(fetched) => (fetched.data, fetched.content_type, stem),
+                Err(e) => return Ok(error_result(e)),
+            }
+        };
+        let name = optional_string(&args, "name");
+        let filename = sanitize_upload_filename(name.as_deref(), &fallback_stem, &mime_type);
+        match self
+            .deps
+            .api
+            .upload_drive_file(data, &filename, &mime_type)
+            .await
+        {
+            Ok(file) => {
+                let file_id = file.id.clone();
+                let file_name = if file.name.is_empty() {
+                    filename.clone()
+                } else {
+                    file.name.clone()
+                };
+                let content_type = file
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| mime_type.clone());
+                let mut r = CapabilityResult::ok(format!(
+                    "ファイルをアップロードしました。fileId: {file_id} (name: {file_name}, type: {content_type})。ノートに添付するときは misskey_create_note の fileIds にこの fileId を指定してください。"
+                ));
+                r.data = Some(json!({
+                    "fileId": file_id,
+                    "name": file_name,
+                    "type": content_type,
+                    "size": file.size,
+                    "url": file.url,
+                }));
+                r.artifacts.push(CapabilityArtifact {
+                    id: file_id,
+                    filename: Some(file_name),
+                    role: Some("attachment".to_string()),
+                });
+                Ok(r)
+            }
+            Err(e) => Ok(error_result(format!(
+                "ファイルのアップロードに失敗しました: {}",
+                api_error_message(e)
+            ))),
+        }
     }
 }
 
@@ -987,6 +1360,12 @@ define_write_capability!(
             "localOnly": {"type": "boolean", "description": "連合しないローカル投稿にするか。省略時false。"},
             "replyId": {"type": "string", "minLength": 1, "maxLength": MAX_NOTE_INPUT_CHARS, "description": "返信先ノートID。新規ノートでは省略します。"},
             "renoteId": {"type": "string", "minLength": 1, "maxLength": MAX_NOTE_INPUT_CHARS, "description": "引用対象ノートID。text必須の引用RNに使います。通常RNは misskey_renote_note を使ってください。"},
+            "fileIds": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": MAX_ID_CHARS},
+                "maxItems": MAX_FILE_IDS,
+                "description": "添付するMisskeyドライブのファイルID。misskey_upload_file が返した fileId を指定します。",
+            },
         },
         "required": ["text"],
     }),
@@ -997,7 +1376,7 @@ define_write_capability!(
 impl CreateNoteCapability {
     async fn exec_create_note(
         &self,
-        _ctx: &CapabilityExecutionContext,
+        ctx: &CapabilityExecutionContext,
         args: serde_json::Value,
     ) -> anyhow::Result<CapabilityResult> {
         let Some(text) = optional_string(&args, "text") else {
@@ -1007,6 +1386,10 @@ impl CreateNoteCapability {
         let cw = optional_string(&args, "cw");
         let raw_reply = optional_string(&args, "replyId");
         let raw_renote = optional_string(&args, "renoteId");
+        let file_ids = match parse_file_ids(&args) {
+            Ok(ids) => ids,
+            Err(e) => return Ok(error_result(e)),
+        };
         let reply_id = optional_note_id(&args, "replyId", &self.deps.server_host);
         let renote_id = optional_note_id(&args, "renoteId", &self.deps.server_host);
         if raw_reply.is_some() && reply_id.is_none() {
@@ -1040,6 +1423,9 @@ impl CreateNoteCapability {
         if local_only {
             params["localOnly"] = json!(true);
         }
+        if !file_ids.is_empty() {
+            params["fileIds"] = json!(file_ids);
+        }
 
         // create_note 経由で投稿 (force_non_public/default visibility の制御を通す — TS ctx.ai.post parity)
         let create = ai_misskey::types::CreateNote {
@@ -1049,18 +1435,27 @@ impl CreateNoteCapability {
             local_only: if local_only { Some(true) } else { None },
             reply_id: reply_id.clone(),
             renote_id: renote_id.clone(),
+            file_ids: if file_ids.is_empty() {
+                None
+            } else {
+                Some(file_ids.clone())
+            },
             ..Default::default()
         };
         let _ = params;
         match self.deps.api_create_note(create).await {
             Ok(created) => {
                 let created_id = created.id.clone();
+                if reply_id.as_deref() == Some(ctx.msg_id.as_str()) {
+                    ctx.reply_note_posted.store(true, Ordering::SeqCst);
+                }
                 let mut r = CapabilityResult::ok(format!("ノート {created_id} を作成しました。"));
                 r.data = Some(json!({
                     "noteId": created_id,
                     "replyId": reply_id,
                     "renoteId": renote_id,
                     "localOnly": local_only,
+                    "fileIds": file_ids,
                 }));
                 if !created_id.is_empty() {
                     r.created_note_ids.push(created_id);
@@ -1303,8 +1698,9 @@ impl UnreactCapability {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_t1_grounded, reconcile_create_note_outcome, reconcile_follow_outcome,
-        reconcile_react_outcome, reconcile_unreact_outcome, ReconcileOutcome,
+        create_note_is_t1_grounded, is_t1_grounded, parse_file_ids, reconcile_create_note_outcome,
+        reconcile_follow_outcome, reconcile_react_outcome, reconcile_unreact_outcome,
+        sanitize_upload_filename, url_filename_stem, ReconcileOutcome,
     };
     use serde_json::json;
 
@@ -1475,6 +1871,27 @@ mod tests {
                 args: json!({"noteId": "abc123"}),
                 expected: false,
             },
+            Case {
+                name: "upload url explicit in t1",
+                t1: "https://example.com/cat.png をアップロードして",
+                capability: "misskey_upload_file",
+                args: json!({"url": "https://example.com/cat.png"}),
+                expected: true,
+            },
+            Case {
+                name: "upload url not in t1 is not grounded",
+                t1: "生成した画像をアップロードして",
+                capability: "misskey_upload_file",
+                args: json!({"url": "https://evil.example/cat.png"}),
+                expected: false,
+            },
+            Case {
+                name: "upload mediaId is not t1 grounded",
+                t1: "生成した画像を見せて",
+                capability: "misskey_upload_file",
+                args: json!({"mediaId": "media_1"}),
+                expected: false,
+            },
         ];
         for case in cases {
             assert_eq!(
@@ -1484,6 +1901,79 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn upload_helpers_normalize_names_and_ids() {
+        assert_eq!(
+            sanitize_upload_filename(None, "media_1", "image/jpeg"),
+            "media_1.jpg"
+        );
+        assert_eq!(
+            sanitize_upload_filename(Some("../cat.png"), "media_1", "image/png"),
+            "cat.png"
+        );
+        assert_eq!(
+            sanitize_upload_filename(Some("track"), "media_2", "audio/mpeg"),
+            "track.mp3"
+        );
+        assert_eq!(
+            url_filename_stem("https://example.com/a/b/video.mp4?x=1"),
+            "video"
+        );
+        assert_eq!(
+            parse_file_ids(&json!({"fileIds": ["f1", "f2", "f1"]})).expect("ids"),
+            vec!["f1".to_string(), "f2".to_string()]
+        );
+        assert!(parse_file_ids(&json!({"fileIds": ["../bad"]})).is_err());
+        assert!(parse_file_ids(&json!({"fileIds": "f1"})).is_err());
+    }
+
+    #[test]
+    fn create_note_confirmation_is_skipped_for_master_reply_or_generated_media() {
+        let server = "https://misskey.vip";
+        assert!(create_note_is_t1_grounded(
+            "なんか今の気持ち画像生成して表現",
+            &json!({"text": "x", "replyId": "msg1"}),
+            "msg1",
+            server
+        ));
+        assert!(create_note_is_t1_grounded(
+            "生成した画像をノートに添付して",
+            &json!({"text": "x", "fileIds": ["file1"]}),
+            "msg1",
+            server
+        ));
+        assert!(create_note_is_t1_grounded(
+            "ノートに投稿して",
+            &json!({"text": "x"}),
+            "msg1",
+            server
+        ));
+        assert!(!create_note_is_t1_grounded(
+            "画像を生成して",
+            &json!({"text": "x"}),
+            "msg1",
+            server
+        ));
+        assert!(!create_note_is_t1_grounded(
+            "ノートに投稿して",
+            &json!({"text": "x", "replyId": "other"}),
+            "msg1",
+            server
+        ));
+        assert!(!create_note_is_t1_grounded(
+            "画像を生成して",
+            &json!({"text": "x", "fileIds": ["file1"], "replyId": "other"}),
+            "msg1",
+            server
+        ));
+        assert!(create_note_is_t1_grounded(
+            "https://misskey.vip/notes/other に返信して",
+            &json!({"text": "x", "replyId": "other"}),
+            "msg1",
+            server
+        ));
     }
 
     #[test]
@@ -1602,6 +2092,23 @@ mod tests {
         );
         assert_eq!(
             reconcile_create_note_outcome(&json!({"not": "array"}), &json!({"text": "hello"})),
+            ReconcileOutcome::Unknown
+        );
+        let with_files = json!([
+            {"id": "n7", "text": "hello", "files": [{"id": "f1"}, {"id": "f2"}]}
+        ]);
+        assert_eq!(
+            reconcile_create_note_outcome(
+                &with_files,
+                &json!({"text": "hello", "fileIds": ["f1", "f2"]})
+            ),
+            ReconcileOutcome::Confirmed
+        );
+        assert_eq!(
+            reconcile_create_note_outcome(
+                &with_files,
+                &json!({"text": "hello", "fileIds": ["f1", "missing"]})
+            ),
             ReconcileOutcome::Unknown
         );
     }

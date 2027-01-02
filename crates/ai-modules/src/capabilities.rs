@@ -473,6 +473,9 @@ pub async fn register_all_capabilities(
         .register(Arc::new(mac::CreateNoteCapability { deps: deps.clone() }))
         .await;
     registry
+        .register(Arc::new(mac::UploadFileCapability { deps: deps.clone() }))
+        .await;
+    registry
         .register(Arc::new(mac::DeleteNoteCapability { deps: deps.clone() }))
         .await;
     registry

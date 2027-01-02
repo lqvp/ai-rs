@@ -258,6 +258,7 @@ async fn build_capability_state(
     is_master: bool,
     has_third_party_context: bool,
     external_content_seen: Arc<AtomicBool>,
+    reply_note_posted: Arc<AtomicBool>,
 ) -> (
     Option<std::sync::Arc<ai_core::capability::CapabilityRuntime>>,
     Vec<super::types::OpenaiFunctionTool>,
@@ -288,6 +289,8 @@ async fn build_capability_state(
                     visible_user_ids: msg.visible_user_ids.clone(),
                     external_content_seen,
                     t1_user_text: msg.text.clone().unwrap_or_default(),
+                    media_store: ctx.runtime.media_store.clone(),
+                    reply_note_posted,
                 };
                 let max_actions = ctx
                     .runtime
@@ -555,8 +558,7 @@ fn coalesce_session_key(
 fn is_pending_confirmation_command(text: Option<&str>) -> bool {
     let normalized = crate::util::extracted_text(text.unwrap_or(""));
     let trimmed = normalized.trim();
-    trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
-        || trimmed == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
+    crate::misskey_actions::pending_confirmations::parse_confirmation_decision(trimmed).is_some()
 }
 
 impl AichatModule {
@@ -1049,10 +1051,10 @@ impl AichatModule {
             if let Some(store) = pending_store {
                 let normalized = crate::util::extracted_text(msg.text.as_deref().unwrap_or(""));
                 let trimmed = normalized.trim();
-                if trimmed
-                    == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CONFIRM_TEXT
-                    || trimmed
-                        == crate::misskey_actions::pending_confirmations::MISSKEY_ACTION_CANCEL_TEXT
+                if crate::misskey_actions::pending_confirmations::parse_confirmation_decision(
+                    trimmed,
+                )
+                .is_some()
                 {
                     let decision = store
                         .consume(
@@ -1112,6 +1114,8 @@ impl AichatModule {
                             visible_user_ids: msg.visible_user_ids.clone(),
                             external_content_seen: Arc::new(AtomicBool::new(false)),
                             t1_user_text: String::new(),
+                            media_store: ctx.runtime.media_store.clone(),
+                            reply_note_posted: Arc::new(AtomicBool::new(false)),
                         };
                         // config maxActionsPerTurn は 0 で無制限 (未設定は既定 2)。
                         // 確認済みの保留操作は必ず全件実行できるようにする。
@@ -1206,6 +1210,25 @@ impl AichatModule {
                                 immediate: false,
                             }
                         });
+                    }
+                    // 確認語だが確認文への返信ではない場合、LLM に本文として
+                    // 投稿させず、確認文への返信を促す。リマインダー自体を
+                    // 新しい確認先にして、次の返信で確実に消費できるようにする。
+                    if let Some(pending) = store.get_pending(&msg.user_id).await {
+                        let reminder =
+                            "確認待ちのMisskey操作があります。このノートに返信して「実行」と送ってください。";
+                        if let Ok(note) =
+                            crate::util::reply_note(ctx, msg, reminder.to_string(), None).await
+                        {
+                            store
+                                .bind_confirmation_note(
+                                    &msg.user_id,
+                                    &pending.source_message_id,
+                                    &note.id,
+                                )
+                                .await;
+                        }
+                        return Some(MentionResult::handled());
                     }
                 }
             }
@@ -1616,6 +1639,7 @@ impl AichatModule {
         // オーケストレーター capability runtime (TS getModuleCapabilityRuntime parity) —
         // orchestrator.enabled 時だけモジュール capability を LLM ツールとして公開する
         let external_content_seen = Arc::new(AtomicBool::new(has_untrusted_stored_context));
+        let reply_note_posted = Arc::new(AtomicBool::new(false));
         let (capability_state, mut capability_specs, mut capability_names) =
             build_capability_state(
                 ctx,
@@ -1623,6 +1647,7 @@ impl AichatModule {
                 is_master,
                 has_third_party_context,
                 external_content_seen.clone(),
+                reply_note_posted.clone(),
             )
             .await;
         if capability_state.is_some()
@@ -1720,15 +1745,28 @@ impl AichatModule {
                             g.as_ref().map(|st| st.mcp_manager.clone())
                         };
                         match manager {
-                            Some(mgr) => Some(Arc::new(
-                                super::mcp_tools::create_mcp_runtime(
-                                    &map,
-                                    &policy,
-                                    &mgr,
-                                    external_content_seen.clone(),
-                                )
-                                .await,
-                            )),
+                            Some(mgr) => {
+                                let task_scheduler =
+                                    Arc::new(super::mcp_task_poll::McpTaskScheduler::new(
+                                        ctx.runtime.clone(),
+                                        msg.user_id.clone(),
+                                        msg.is_chat,
+                                        msg.id.clone(),
+                                        msg.visibility.clone(),
+                                        msg.visible_user_ids.clone(),
+                                    ));
+                                Some(Arc::new(
+                                    super::mcp_tools::create_mcp_runtime(
+                                        &map,
+                                        &policy,
+                                        &mgr,
+                                        external_content_seen.clone(),
+                                        ctx.runtime.media_store.clone(),
+                                        Some(task_scheduler),
+                                    )
+                                    .await,
+                                ))
+                            }
                             None => None,
                         }
                     }
@@ -1917,6 +1955,32 @@ impl AichatModule {
         } else {
             (false, display_text)
         };
+
+        // capability が現在の発言への返信ノートを作成済みなら、最終応答を
+        // もう一度返信として投稿しない (同じ発言への二重返信を防ぐ)。
+        if deterministic_confirmation.is_none() && reply_note_posted.load(Ordering::SeqCst) {
+            let call = super::step2_audit::build_presence_api_call(ctx.runtime.api.clone());
+            presence_signaler
+                .clear_presence_reaction(&msg.id, &call)
+                .await;
+            spawn_step2_audit(
+                ctx,
+                &step2_audit,
+                &affinity_store_arc,
+                &emoji_catalog,
+                &prompt_loader,
+                &guard,
+                &presence_signaler,
+                msg,
+                &audit_user_ref,
+                &raw_text,
+                is_master,
+                turn_seq,
+                initial_love_seed,
+                false,
+            );
+            return Ok(MentionResult::handled());
+        }
 
         // センチネル処理 (TS parity — [[IGNORE]] / [[REACT_ONLY]])
         // 決定論的確認プロンプトではスキップ — 確認対象の本文に sentinel 文字列が

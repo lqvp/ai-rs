@@ -98,6 +98,11 @@ pub struct CapabilityExecutionContext {
     pub external_content_seen: Arc<AtomicBool>,
     /// 直接ユーザー発言の生テキスト (T1 grounding 判定用)。
     pub t1_user_text: String,
+    /// MCP が生成したメディアの一時ストア (アップロード capability 用)。
+    pub media_store: Arc<crate::media::MediaStore>,
+    /// 現在の依頼メッセージへ返信するノートを capability が作成した場合 true。
+    /// 最終応答の重複投稿を避けるため chat_turn が参照する。
+    pub reply_note_posted: Arc<AtomicBool>,
 }
 
 impl CapabilityExecutionContext {
@@ -116,6 +121,8 @@ impl CapabilityExecutionContext {
             visible_user_ids: Vec::new(),
             external_content_seen: Arc::new(AtomicBool::new(false)),
             t1_user_text: String::new(),
+            media_store: Arc::new(crate::media::MediaStore::new()),
+            reply_note_posted: Arc::new(AtomicBool::new(false)),
         }
     }
 }
